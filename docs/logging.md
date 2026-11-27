@@ -51,8 +51,26 @@ after core-0 records of the same time, so `TimeUS` is not in order across types.
 | MSG | each STATUSTEXT | text (boot texts first) |
 | PARM | all 128 at open and after each change | the parameter table |
 | DSF, FDS | 1 Hz | drops and free space of the two rings |
+| LRN | every 80th step armed (about 10 Hz) | the shadow motor learner (below) |
+| LRNM | 12 records at each disarm | the shadow motor learner's whole map (below) |
 
 Encoders are in `crates/fw-core/src/dflog.rs`. Hands-off events appear as MSG text "HO ...".
+
+### Shadow motor learner (LRN, LRNM)
+
+The flight core runs the motor-map learner (`fw_flight::motor_learn`, design perf-learn-20261127 M3) in shadow, after the
+step's command is out: it learns theta = omega / V_pack per DShot line on 17 knots (levels 0, 125, ..., 2000) from the gate's
+command (MOT.C), the eRPM (`MOT_POLES`) and the pack voltage, and nothing it computes reaches the allocator, the sticks, the
+controllers, the hands-off state machine or a failsafe. It pauses while the pack voltage is older than 0.5 s or outside 10-17.5 V.
+
+| Record | Columns |
+|---|---|
+| LRN (159, 60 B) | `P0..P3` predicted and `M0..M3` measured speed of the latest learned sample (rad/s, 0 before the first); `T0..T3` the highest covered level (weight at least 200 samples; -1 none); `Pl` plateau bits (bit i: line i); `KF` the shadow K_F (N/(rad/s)^2); `V` the pack voltage used (0: paused) |
+| LRNM (160, 49 B) | `M` line, `K` first knot; then six knots of `T` theta (rad/s per volt) and `W` weight (samples, rounded); knots past 16 are 0. Three records per line (K = 0, 6, 12) |
+
+The learner keeps its map from boot to power-off (it is not reset at disarm), so a log's last LRNM set is the map
+`marv-learn` reproduces offline from the same log. Added volume: about 0.6 kB/s armed (LRN), plus 588 B and one MSG at each
+disarm.
 
 MSG texts of the station and hands-off path (logged only; a full ring drops them, never blocks):
 
@@ -66,6 +84,9 @@ MSG texts of the station and hands-off path (logged only; a full ring drops them
 | `FALL on` / `FALL off <why>` | the in-air restart's free-fall latch set (first sample below 0.25 g more than 150 ms after an in-air arm-OFF STOP), and why it ended: `impact` (a sample at or above 0.25 g), `f` (a non-finite sample), `late` (5 s passed); `FALL off ground` at an arm-OFF STOP on the ground (no restart) | flight core |
 | `ARM fall t=<ms> f=<x100> thr=<x100>` | an arming with the in-air restart latch set (any throttle): ms since the STOP, IMU1's specific force (m/s^2 x100) and the throttle (x100) of the edge | flight core |
 | `GCS HB <sys>,<comp>` | first time each ground-station HEARTBEAT sender is seen on the radio link since boot (at most 8); also sent as STATUSTEXT | core 0 (`rc`) |
+| `LRN top <l0>/<l1>/<l2>/<l3> plat <n> KF <k>` | each disarm: the learner's highest covered level by line (`-` none), its plateau events since arming and the shadow K_F | flight core |
+| `POS refused: <why>` | the pilot selects Position (armed, since lifted, not hands-off) and the step flies Altitude or Angle: `no height`, `no heading`, `no position`, `not airborne`; on each new reason, at most one per 2 s; also sent as STATUSTEXT (WARNING) | flight core, raised by core 0 |
+| `HOLD refused: <why>` | the mission switch asks for HOLD in PILOT and it is refused: `not airborne`, `tier`, `track`, `batt-crit`, `link-lost`, `arm-off`; same rate rule; also sent as STATUSTEXT (WARNING) | flight core, raised by core 0 |
 
 Reason tokens: `armed`, `arm-off`, `arm-gnd`, `arm-ms-off`, `disarmed`, `landed`, `rc-lost`, `rc-back`, `handover`, `ms-off`,
 `ms-on`, `tier`, `batt-crit`, `batt-low`, `track`, `link10s`, `plan`, `last-wp`, `stn-lost`, `home`, `start`, `pause`, `abort`, `rtl`,
