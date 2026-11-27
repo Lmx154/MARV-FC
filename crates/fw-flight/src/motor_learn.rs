@@ -360,7 +360,8 @@ impl Learner {
                 continue;
             }
             let i = k + j;
-            let mut v = mo.theta[i].clamp(CLAMP_LO * self.prior.0[i], CLAMP_HI * self.prior.0[i]);
+            // max/min, not clamp: clamp's panic on runtime bounds formats floats (core 1 runs this from SRAM).
+            let mut v = mo.theta[i].max(CLAMP_LO * self.prior.0[i]).min(CLAMP_HI * self.prior.0[i]);
             if i > 0 {
                 v = v.max(mo.theta[i - 1]);
             }
@@ -383,7 +384,7 @@ impl Learner {
         let raw = self.mg_n / s;
         let (lo, hi) = (self.kf_card * (1.0 - KF_BOUND), self.kf_card * (1.0 + KF_BOUND));
         let alpha = dt / (KF_TAU_S + dt);
-        self.kf_hat = (self.kf_hat + alpha * (raw - self.kf_hat)).clamp(lo, hi);
+        self.kf_hat = (self.kf_hat + alpha * (raw - self.kf_hat)).max(lo).min(hi);
     }
 }
 
