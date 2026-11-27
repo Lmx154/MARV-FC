@@ -170,7 +170,7 @@ pub const SURE_LIFTED_US: u64 = 500_000;
 /// The sure-lifted mark, for the POS refusal text and the shadow motor learner only: the low mark (`lifted`, unchanged,
 /// which other logic reads) and, since arming, the collective at `EVER_AIRBORNE_G` x m g for `SURE_LIFTED_US` without a
 /// break. Latched until a disarmed step, like the low mark.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct SureLifted {
     high_us: u64,
     set: bool,
