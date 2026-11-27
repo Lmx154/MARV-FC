@@ -121,7 +121,8 @@ pub struct Inputs {
 }
 
 /// A plateau: the motor ran more than 8 % below prediction for more than 100 ms with fresh eRPM, at a command whose
-/// knots are all covered (the check never runs on the prior alone: it false-fired at idle in logs 346 and 355).
+/// knots are all covered (the check never runs on the prior alone: it false-fired at idle in logs 346 and 355) and that
+/// was steady (within `STEADY_BAND` over `STEADY_US`) at every sample counted (it false-fired at spin-ups in log 358).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PlateauEvent {
     pub motor: usize,
@@ -314,13 +315,18 @@ impl Learner {
                 self.m[m].short_since = None;
                 continue;
             }
-            // Plateau: more than 8 % short of the prediction for more than 100 ms, only where the map is covered.
+            // Plateau: more than 8 % short of the prediction for more than 100 ms, only where the map is covered and at
+            // a steady command (learning's gate): a spin-up or a slew is the rotor lag, not a plateau (log 358).
             let covered = self.level_covered(m, c);
+            let short = ratio < 1.0 - PLATEAU_SHORT;
+            let steady = covered && short && self.steady(m, now);
             let mo = &mut self.m[m];
             if !covered {
                 mo.short_since = None;
                 mo.plateau = false;
-            } else if ratio < 1.0 - PLATEAU_SHORT {
+            } else if short && !steady {
+                mo.short_since = None;
+            } else if short {
                 let since = *mo.short_since.get_or_insert(now);
                 if now - since > PLATEAU_US && !mo.plateau {
                     mo.plateau = true;
@@ -750,6 +756,58 @@ mod tests {
     fn plateau_ignores_glitch_samples() {
         // 0.4 x prediction is a dropout/glitch, not a plateau.
         assert_eq!(plateau_run(0.6, 400, true).1, 0);
+    }
+
+    /// The spin-up of log 358 on a map covered at 800: the command ramps 600 -> 800 over 100 ms (5 ms calls) and holds; the
+    /// rotor lags at 85 % of prediction through the ramp, reaches 96 % 0.1 s after the ramp and 100 % at 0.3 s; then
+    /// `hold_ratio` for 400 ms. Returns the plateau events and the longest run of samples short by more than 8 %, ms.
+    fn spin_up(hold_ratio: f32) -> (usize, u64) {
+        let (mut l, t0) = covered_at_800();
+        let (mut n, mut run_ms, mut longest) = (0, 0u64, 0u64);
+        let mut t = t0;
+        let mut step = |l: &mut Learner, t: u64, level: u16, ratio: f32| {
+            let mut i = inp(t, level, ratio, 15.0);
+            i.lifted = false;
+            n += l.update(&i).iter().flatten().count();
+            run_ms = if ratio < 1.0 - PLATEAU_SHORT { run_ms + 5 } else { 0 };
+            longest = longest.max(run_ms);
+        };
+        for j in 0..=20u16 {
+            step(&mut l, t, 600 + 10 * j, 0.85);
+            t += 5_000;
+        }
+        for j in 1..=60u64 {
+            let s = j as f32 * 0.005;
+            let ratio = if s <= 0.1 { 0.85 + 0.11 * s / 0.1 } else { (0.96 + 0.04 * (s - 0.1) / 0.2).min(1.0) };
+            step(&mut l, t, 800, ratio);
+            t += 5_000;
+        }
+        for _ in 0..80 {
+            step(&mut l, t, 800, hold_ratio);
+            t += 5_000;
+        }
+        (n, longest)
+    }
+
+    #[test]
+    fn plateau_is_not_the_rotor_lag_of_a_spin_up() {
+        // The spin-up alone: short for well over 100 ms (it fired before the steady gate), no event.
+        let (n, longest) = spin_up(1.0);
+        assert!(longest > PLATEAU_US / 1000, "the fixture is short for {longest} ms");
+        assert_eq!(n, 0, "rotor lag at a slew is not a plateau");
+        // The control: the same spin-up, then a sustained 10 % shortfall at the steady command fires once per motor.
+        assert_eq!(spin_up(0.90).0, 4);
+        // A command jittering by more than 20 levels at 10 % short never counts.
+        let (mut l, t0) = covered_at_800();
+        let mut n = 0;
+        let mut t = t0;
+        for j in 0..200u16 {
+            let mut i = inp(t, 790 + (j % 2) * 30, 0.90, 15.0);
+            i.lifted = false;
+            n += l.update(&i).iter().flatten().count();
+            t += 5_000;
+        }
+        assert_eq!(n, 0);
     }
 
     #[test]
