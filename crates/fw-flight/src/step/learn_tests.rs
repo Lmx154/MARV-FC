@@ -28,6 +28,8 @@ enum Variant {
     Aged(u64),
     /// A pack voltage of this many volts, fresh.
     At(f32),
+    /// A fresh, valid pack voltage, the learner started from a saved map (M5).
+    Saved,
 }
 
 /// Everything one step put out that leaves the step, as text and bytes: the StepOut, its flight records, the hands-off
@@ -43,7 +45,11 @@ fn fly(variant: Variant) -> (Trace, TestFlight<'static>) {
     let cell: &'static Cell<NavState> = std::boxed::Box::leak(std::boxed::Box::new(Cell::new(nav_at(0.0, ALTITUDE))));
     let mut f = flight(cell, h, &tuning);
     if !matches!(variant, Variant::Off) {
-        f.set_learner(std::boxed::Box::leak(std::boxed::Box::new(TestFlight::card_learner())));
+        let l = std::boxed::Box::leak(std::boxed::Box::new(TestFlight::card_learner()));
+        if matches!(variant, Variant::Saved) {
+            assert!(matches!(crate::learn_store::start(l, &saved_map()), crate::learn_store::Start::Saved(n) if n > 8));
+        }
+        f.set_learner(l);
     }
     let prior = motor_learn::Learner::new(motor_learn::Prior::card(), 1.0, 1.0);
     let mut t = 1_000_000;
@@ -72,7 +78,7 @@ fn fly(variant: Variant) -> (Trace, TestFlight<'static>) {
                 (c > 0).then(|| (erpm_of(1.05 * prior.predict(m, c, 15.0)), t - 500))
             });
             i.pack_v = match variant {
-                Variant::Volts | Variant::Off => Some((15.0, t - 50_000)),
+                Variant::Volts | Variant::Off | Variant::Saved => Some((15.0, t - 50_000)),
                 Variant::Blank => None,
                 Variant::Aged(age) => Some((15.0, t.saturating_sub(age))),
                 Variant::At(v) => Some((v, t - 50_000)),
@@ -97,11 +103,27 @@ fn fly(variant: Variant) -> (Trace, TestFlight<'static>) {
     (trace, f)
 }
 
+/// A saved map with covered knots at 1.08 x the prior around the hover levels, as a save after a flight writes it.
+fn saved_map() -> crate::learn_store::Saved {
+    use crate::learn_store::{Saved, VERSION, card_hash, half};
+    let prior = motor_learn::Prior::card();
+    let mut s = Saved { version: VERSION, card: card_hash(), kf: 0.0, ..Saved::NONE };
+    for m in 0..4 {
+        for k in 2..9 {
+            s.set_knot(m, k, half(1.08 * prior.0[k], 4000.0, prior.0[k]));
+        }
+    }
+    s
+}
+
 #[test]
 fn the_learner_never_changes_the_step() {
     let (learning, fl) = fly(Variant::Volts);
     let (blank, fb) = fly(Variant::Blank);
     let (off, fo) = fly(Variant::Off);
+    let (saved, fs) = fly(Variant::Saved);
+    assert!(fs.learner().unwrap().learned.iter().all(|&n| n > 1000));
+    assert_ne!(fs.learner().unwrap().live_map(), fl.learner().unwrap().live_map(), "it did start elsewhere");
     // The learner did learn in the first run, and not in the others.
     let l = fl.learner().unwrap();
     assert!(l.learned.iter().all(|&n| n > 1000), "{:?}", l.learned);
@@ -114,6 +136,7 @@ fn the_learner_never_changes_the_step() {
     for n in 0..learning.len() {
         assert_eq!(learning[n], blank[n], "step {n}: the learner changed the step (blank)");
         assert_eq!(learning[n], off[n], "step {n}: the learner changed the step (off)");
+        assert_eq!(saved[n], off[n], "step {n}: the saved map changed the step");
     }
 }
 

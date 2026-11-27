@@ -90,7 +90,8 @@ pub fn saved<const N: usize>(p: &Params<N>) -> Saved {
 pub fn put<const N: usize>(p: &mut Params<N>, s: &Saved) -> Result<(), &'static str> {
     let values = [ParamValue::I32(s.version), ParamValue::I32(s.card), ParamValue::F32(s.kf)];
     let knots = s.pairs.iter().flatten().map(|&v| ParamValue::I32(v));
-    for (def, value) in TABLE.iter().zip(values.into_iter().chain(knots)) {
+    // The firmware's table, not `TABLE`: a runtime reference to `TABLE` would keep a second copy of it in SRAM.
+    for (def, value) in crate::TABLE.iter().skip(AT).zip(values.into_iter().chain(knots)) {
         let ok = mavlink_device::ParamName::new(def.name).ok().map(|name| p.load(&name, value));
         if !matches!(ok, Some(Ok(true))) {
             return Err(def.name);

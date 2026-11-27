@@ -545,8 +545,9 @@ pub fn push_gdn(why: &str) {
 pub static FLIGHT_PACK_V: TripleBuffer<Option<(f32, u64)>> = TripleBuffer::new(None);
 
 /// Flight core -> core 0: the shadow motor learner's map (M5), written at disarmed steps (about 10 Hz, and at the
-/// disarm); read by the station's `learn` commands (`crate::learn`). `None` before the first disarmed step.
-pub static LEARN_MAP: TripleBuffer<Option<LiveMap>> = TripleBuffer::new(None);
+/// disarm); read by the station's `learn` commands (`crate::learn`). `None` before the first disarmed step. A seqlock
+/// (one copy, about 0.55 kB of SRAM) rather than a triple buffer (three).
+pub static LEARN_MAP: Seqlock<Option<LiveMap>> = Seqlock::new(None);
 
 /// Flight core -> core 0: the refusal texts due, `POS refused` (index 0) and `HOLD refused` (index 1): a count in bits
 /// 8 and up, the `Refusal` code in bits 0-7 (stored by the [`Stepper`], raised as STATUSTEXT by [`refusal_texts`]).
@@ -610,7 +611,7 @@ pub struct Stepper {
     gdn: TripleReader<'static, GdnSet>,
     gains: TripleReader<'static, Gains>,
     pack: TripleReader<'static, Option<(f32, u64)>>,
-    learn_map: TripleWriter<'static, Option<LiveMap>>,
+    learn_map: SeqlockWriter<'static, Option<LiveMap>>,
     station: crate::station::Core1,
     log: LogProducer<'static, LOG_BYTES>,
     step: u32,

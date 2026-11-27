@@ -249,6 +249,74 @@ pub fn prior_knot(prior: &Prior, k: usize) -> i32 {
     prior.0.get(k).map_or(0, |&p| pack(p, 0.0))
 }
 
+/// Why a station `learn` command is refused (the board's `result_param2` codes 1-4, `docs/motor-learn.md`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// Armed, flight throttles sent or a motor-test spin: code 1.
+    Armed,
+    /// No live map from the flight core yet: code 2.
+    NoMap,
+    /// Unknown operation or index: code 3.
+    Bad,
+    /// An action (a calibration, a save) is running: code 4.
+    Busy,
+}
+
+/// What a save (`save`) or a clear writes, before the flash save: refused while `armed`, then while `busy`, a save
+/// without a live map; else the map to put in the parameters and the knots replaced.
+pub fn plan_write(save: bool, armed: bool, busy: bool, stored: &Saved, live: Option<&LiveMap>) -> Result<(Saved, usize), Refusal> {
+    if armed {
+        return Err(Refusal::Armed);
+    }
+    if busy {
+        return Err(Refusal::Busy);
+    }
+    if !save {
+        return Ok((Saved::NONE, 0));
+    }
+    let live = live.ok_or(Refusal::NoMap)?;
+    Ok(merge(stored, live, &Prior::card(), card_kf()))
+}
+
+/// The stored map's state for the station: 0 nothing saved, 1 usable, 2 schema version, 3 card changed, 4 a knot out of
+/// the form, 5 K_F out of range.
+pub fn status(s: &Saved, prior: &Prior) -> i32 {
+    match check(s, prior, card_kf()) {
+        Ok(false) => 0,
+        Ok(true) => 1,
+        Err("schema version") => 2,
+        Err("card changed") => 3,
+        Err("knot out of range") => 4,
+        Err(_) => 5,
+    }
+}
+
+/// One station read (refused while `armed`): 0..=67 live knot m*17+k, 68 live K_F (f32 bits), 100..=167 saved knot (0:
+/// nothing saved there, or the stored map not usable), 168 saved `LRN_KF` (f32 bits; 0 the card's), 169 the stored map's
+/// [`status`], 200..=216 the card prior's knot k (count 0), 217 the card's K_F (f32 bits), 218 [`card_hash`]. Knots in
+/// the readout form ([`pack`]).
+pub fn read(index: usize, armed: bool, stored: &Saved, live: Option<&LiveMap>) -> Result<i32, Refusal> {
+    if armed {
+        return Err(Refusal::Armed);
+    }
+    let prior = Prior::card();
+    let n = 4 * KNOTS;
+    let usable = || status(stored, &prior) == 1;
+    match index {
+        i if i < n => live.map(|l| live_knot(l, i / KNOTS, i % KNOTS)).ok_or(Refusal::NoMap),
+        68 => live.map(|l| l.kf.to_bits() as i32).ok_or(Refusal::NoMap),
+        i if (100..100 + n).contains(&i) => {
+            Ok(if usable() { saved_knot(stored, &prior, (i - 100) / KNOTS, (i - 100) % KNOTS) } else { 0 })
+        }
+        168 => Ok(stored.kf.to_bits() as i32),
+        169 => Ok(status(stored, &prior)),
+        i if (200..200 + KNOTS).contains(&i) => Ok(prior_knot(&prior, i - 200)),
+        217 => Ok(card_kf().to_bits() as i32),
+        218 => Ok(card_hash()),
+        _ => Err(Refusal::Bad),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -432,6 +500,50 @@ mod tests {
         assert_eq!(only_new.knot(0, 6), 0, "stale knot dropped");
         assert_ne!(only_new.knot(0, 4), 0);
         assert_eq!(only_new.card, card_hash());
+    }
+
+    #[test]
+    fn save_and_clear_are_refused_while_armed_or_busy_and_save_needs_a_live_map() {
+        let mut l = learner();
+        fly(&mut l, 0, 750, 1.05, 600);
+        let live = l.live_map();
+        let stored = merge(&Saved::NONE, &live, l.prior(), KF).0;
+        for save in [true, false] {
+            assert_eq!(plan_write(save, true, false, &stored, Some(&live)), Err(Refusal::Armed));
+            assert_eq!(plan_write(save, true, true, &stored, None), Err(Refusal::Armed), "armed first");
+            assert_eq!(plan_write(save, false, true, &stored, Some(&live)), Err(Refusal::Busy));
+        }
+        assert_eq!(plan_write(true, false, false, &stored, None), Err(Refusal::NoMap));
+        // Clear: every parameter to its default (nothing saved), also without a live map.
+        assert_eq!(plan_write(false, false, false, &stored, None), Ok((Saved::NONE, 0)));
+        // Save: the merge.
+        assert_eq!(plan_write(true, false, false, &Saved::NONE, Some(&live)), Ok(merge(&Saved::NONE, &live, l.prior(), KF)));
+    }
+
+    #[test]
+    fn reads_give_live_saved_prior_and_status_and_are_refused_while_armed() {
+        let mut l = learner();
+        fly(&mut l, 0, 750, 1.05, 600);
+        let live = l.live_map();
+        let (stored, _) = merge(&Saved::NONE, &live, l.prior(), KF);
+        let r = |i, armed, s: &Saved, live: Option<&LiveMap>| read(i, armed, s, live);
+        assert_eq!(r(6, true, &stored, Some(&live)), Err(Refusal::Armed));
+        assert_eq!(r(6, false, &stored, None), Err(Refusal::NoMap));
+        assert_eq!(r(6, false, &stored, Some(&live)), Ok(pack(live.theta[0][6], live.w[0][6])));
+        assert_eq!(r(68, false, &stored, Some(&live)), Ok(live.kf.to_bits() as i32));
+        let saved6 = r(100 + 6, false, &stored, None).unwrap();
+        assert!(covered(saved6));
+        assert!((unpack(saved6).unwrap().0 / live.theta[0][6] - 1.0).abs() < 2e-4);
+        assert_eq!(r(100 + 3, false, &stored, None), Ok(0), "nothing saved there");
+        assert_eq!(r(169, false, &stored, None), Ok(1));
+        assert_eq!(r(169, false, &Saved::NONE, None), Ok(0));
+        let stale = Saved { card: stored.card ^ 1, ..stored };
+        assert_eq!(r(169, false, &stale, None), Ok(3));
+        assert_eq!(r(100 + 6, false, &stale, None), Ok(0), "an unusable map reads as nothing saved");
+        assert_eq!(r(204, false, &stored, None), Ok(prior_knot(l.prior(), 4)));
+        assert_eq!(r(218, false, &stored, None), Ok(card_hash()));
+        assert_eq!(r(219, false, &stored, None), Err(Refusal::Bad));
+        assert_eq!(r(80, false, &stored, Some(&live)), Err(Refusal::Bad));
     }
 
     #[test]
