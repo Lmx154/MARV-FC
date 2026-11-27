@@ -162,12 +162,13 @@ ASSERT(DMA_IRQ_0 >= ORIGIN(RAM) && DMA_IRQ_0 < ORIGIN(RAM) + LENGTH(RAM), "ram-c
 ASSERT(IO_IRQ_BANK0 >= ORIGIN(RAM) && IO_IRQ_BANK0 < ORIGIN(RAM) + LENGTH(RAM), "ram-code: IO_IRQ_BANK0 not in RAM");
 ASSERT(__erodata == __srodata, "ram-code: constants left in flash");
 ASSERT(__siram_text % 4 == 0 && __eram_text % 4 == 0, "ram-code: .ram_text not word aligned");
-/* Core 0's stack: from _stack_start (the top of RAM) down to _stack_end, the end of the statics.
+/* Core 0's stack: from _stack_start (the top of SRAM9, 0x20082000; SRAM8/9 hold nothing else) down to _stack_end, the end of the statics.
  * cortex-m-rt's own PROVIDE(_stack_end = .) follows .uninit, but .end_block (above) is inserted after
  * .uninit and leaves the location counter in FLASH, so that default is a flash address. Defining the
  * symbol here makes the PROVIDE a no-op. embassy_rp::install_core0_stack_guard (src/main.rs) writes
  * it to MSPLIM; ALIGN(8) because MSPLIM bits 2:0 read as zero. */
 _stack_end = ALIGN(__euninit, 8);
+_stack_start = ORIGIN(SRAM9) + LENGTH(SRAM9);
 ASSERT(_stack_end >= ORIGIN(RAM) && _stack_end < ORIGIN(RAM) + LENGTH(RAM), "stack guard: _stack_end not in RAM");
 /* Core 0's stack budget: static call chains of the release ELF (push + sub sp along direct calls and tail calls, thunks resolved; interrupt priorities as set: SWI_IRQ_0 P3, SWI_IRQ_1 P1, the hardware interrupts P0; each nesting level adds a 104 B FP exception frame, counted as 108 B).
  * At boot, before rc::start and the watchdog monitor: the thread base 240 B (main, Executor::run, poll) + the main task's poll 4 384 B + the largest builder flight::steer_core()/vert() 16 668 B (run one after the other) + one P0 interrupt (TIMER0_IRQ_0, 224 + 108 B) = 21 624 B, plus 1 080 B for the difference between the two counting methods: 22 704 B.

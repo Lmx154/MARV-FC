@@ -190,7 +190,7 @@ the 32 KiB floor (the decision's 97 872 B started from the P4b figure and left o
 cell (`flight::LOG`, rule 8); no task, interrupt or DMA channel. `tools/check-ram-code.py` passes (roots 5, 195
 functions, 111 578 B, 256 data objects; 183, 106 536 B and 255 before).
 
-SRAM8 and SRAM9 (4 KB each) are unused.
+SRAM8 and SRAM9 (4 KB each) hold the top 8 KB of core 0's stack: `_stack_start` is 0x20082000 (memory.x), and the stack grows down from there into the main banks.
 
 ## Rules that follow
 
