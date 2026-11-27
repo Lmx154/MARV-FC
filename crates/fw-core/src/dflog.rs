@@ -175,6 +175,10 @@ pub const ID_NTCH: u8 = 155;
 pub const ID_BFS: u8 = 157;
 /// Type number of RCL (the RC port's counters).
 pub const ID_RCL: u8 = 158;
+/// Type number of LRN (the shadow motor learner, about 10 Hz armed; perf-learn M3).
+pub const ID_LRN: u8 = 159;
+/// Type number of LRNM (the shadow motor learner's map, at each disarm).
+pub const ID_LRNM: u8 = 160;
 
 /// FMT: describes a type (89 bytes).
 pub const FMT: RecordDef = def(ID_FMT, "FMT", "BBnNZ", "Type,Length,Name,Format,Columns");
@@ -283,6 +287,23 @@ pub const NTCH: RecordDef = def(
 pub const BFS: RecordDef = def(ID_BFS, "BFS", "QBBfB", "TimeUS,Level,Act,Volt,Cells");
 /// RCL: the RC port's counters while its link is up, once per second: mode (1 CRSF, 2 MAVLink), stick, CRSF link and RADIO_STATUS reports, bytes received, CRC errors, garbage bytes, UART errors, ms since the last ground-station HEARTBEAT (u32::MAX: none).
 pub const RCL: RecordDef = def(ID_RCL, "RCL", "QBIIIIIIII", "TimeUS,Mode,Stk,Lnk,Rad,Rx,Crc,Gar,Uer,Hb");
+/// LRN: the shadow motor learner by DShot line: the predicted (before its update) and measured speed of the latest
+/// learned sample (rad/s, 0 before the first), the highest covered level (-1: none), the plateau flags (bit i: line i),
+/// the shadow K_F (N/(rad/s)^2) and the pack voltage it used (V, 0: paused, stale or invalid).
+pub const LRN: RecordDef = def(
+    ID_LRN,
+    "LRN",
+    "QffffffffhhhhBff",
+    "TimeUS,P0,P1,P2,P3,M0,M1,M2,M3,T0,T1,T2,T3,Pl,KF,V",
+);
+/// LRNM: part of one line's learned map: line `M`, first knot `K` (level K x 125), then for six knots the map theta
+/// (rad/s per volt) and the weight (samples, rounded, saturating); knots past the 17th are 0.
+pub const LRNM: RecordDef = def(
+    ID_LRNM,
+    "LRNM",
+    "QBBfHfHfHfHfHfH",
+    "TimeUS,M,K,T0,W0,T1,W1,T2,W2,T3,W3,T4,W4,T5,W5",
+);
 
 /// NKF1: an estimator's state (decision-nav-eskf-20261120, 8c, B5): instance (0 the steering estimator, 1 the shadow), attitude quaternion, velocity and position NED (m/s, m), valid bits as NAV's.
 pub const NKF1: RecordDef = def(
@@ -312,9 +333,9 @@ pub const SPN: RecordDef = def(
 );
 
 /// Every record type of the file, FMT first, in the order of the header.
-pub const TYPES: [RecordDef; 30] = [
+pub const TYPES: [RecordDef; 32] = [
     FMT, PARM, MSG, IMU, BARO, MAG, GPS, BAT, RCIN, DEV, DSF, NAV, SETP, DMD, MOT, ESC, RCS, FDS,
-    GPA, GPV, NKF1, NKF2, NKI, MODE, SPN, PPS, PIDT, NTCH, BFS, RCL,
+    GPA, GPV, NKF1, NKF2, NKI, MODE, SPN, PPS, PIDT, NTCH, BFS, RCL, LRN, LRNM,
 ];
 
 /// Size of the header sequence: the FMT of FMT and one FMT for each other type.
@@ -913,6 +934,50 @@ pub fn encode_rcl(out: &mut [u8], time_us: u64, d: &Rcl) -> usize {
     w.pos
 }
 
+/// LRN: by line the predicted and measured speed of the latest learned sample (rad/s), the highest covered level (-1:
+/// none), the plateau bits, the shadow K_F and the pack voltage used (0: paused). 60 bytes.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_lrn(
+    out: &mut [u8],
+    time_us: u64,
+    predicted: [f32; 4],
+    measured: [f32; 4],
+    top: [i16; 4],
+    plateau: u8,
+    kf: f32,
+    volts: f32,
+) -> usize {
+    let Some(mut w) = Writer::start(out, &LRN) else {
+        return 0;
+    };
+    w.u64(time_us);
+    for v in predicted.into_iter().chain(measured) {
+        w.f32(v);
+    }
+    for v in top {
+        w.i16(v);
+    }
+    w.u8(plateau);
+    w.f32(kf);
+    w.f32(volts);
+    w.pos
+}
+
+/// LRNM: line `motor`, first knot `knot`, six knots' theta (rad/s per volt) and weight (samples). 49 bytes.
+pub fn encode_lrnm(out: &mut [u8], time_us: u64, motor: u8, knot: u8, theta: [f32; 6], weight: [u16; 6]) -> usize {
+    let Some(mut w) = Writer::start(out, &LRNM) else {
+        return 0;
+    };
+    w.u64(time_us);
+    w.u8(motor);
+    w.u8(knot);
+    for (t, n) in theta.into_iter().zip(weight) {
+        w.f32(t);
+        w.u16(n);
+    }
+    w.pos
+}
+
 /// PPS: the edge's board time, the latency in us, the edge count and the unpaired count. 31 bytes.
 pub fn encode_pps(out: &mut [u8], time_us: u64, edge_us: u64, latency_us: i32, pulses: u32, unpaired: u32) -> usize {
     let Some(mut w) = Writer::start(out, &PPS) else {
@@ -1173,6 +1238,10 @@ mod tests {
         out.push((ID_BFS, b[..n].to_vec()));
         let n = encode_rcl(&mut b, 1, &Rcl { mode: 1, sticks: 2, ..Rcl::default() });
         out.push((ID_RCL, b[..n].to_vec()));
+        let n = encode_lrn(&mut b, 1, [1.0; 4], [2.0; 4], [3; 4], 4, 5.0, 6.0);
+        out.push((ID_LRN, b[..n].to_vec()));
+        let n = encode_lrnm(&mut b, 1, 2, 6, [1.0; 6], [2; 6]);
+        out.push((ID_LRNM, b[..n].to_vec()));
         out
     }
 
@@ -1235,12 +1304,12 @@ mod tests {
     }
 
     #[test]
-    fn header_sequence_is_30_fmt_records() {
-        assert_eq!(TYPES.len(), 30);
-        assert_eq!(HEADER_SEQUENCE_LEN, 2670);
-        let mut buf = [0u8; 2680];
-        assert_eq!(write_header(&mut buf), 2670);
-        assert_eq!(write_header(&mut [0u8; 2669]), 0);
+    fn header_sequence_is_32_fmt_records() {
+        assert_eq!(TYPES.len(), 32);
+        assert_eq!(HEADER_SEQUENCE_LEN, 2848);
+        let mut buf = [0u8; 2858];
+        assert_eq!(write_header(&mut buf), 2848);
+        assert_eq!(write_header(&mut [0u8; 2847]), 0);
         for (i, def) in TYPES.iter().enumerate() {
             let rec = &buf[i * 89..(i + 1) * 89];
             assert_eq!(rec[..3], [0xA3, 0x95, 0x80]);
@@ -1328,7 +1397,9 @@ mod tests {
                 ("PIDT", 59),
                 ("NTCH", 40),
                 ("BFS", 18),
-                ("RCL", 44)
+                ("RCL", 44),
+                ("LRN", 60),
+                ("LRNM", 49)
             ]
         );
     }
@@ -1712,6 +1783,44 @@ mod tests {
         assert_eq!(b[44..], [0xEE; 2]);
         assert_eq!(encode_rcl(&mut [0u8; 43], 10, &d), 0);
         assert_eq!((ID_RCL, RCL.format, RCL.length), (158, "QBIIIIIIII", 44));
+    }
+
+    #[test]
+    fn golden_lrn_and_lrnm() {
+        let mut b = [0xEEu8; 62];
+        assert_eq!(encode_lrn(&mut b, 10, [1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0], [750, -1, 625, 0], 0b0101, 4.0e-6, 15.5), 60);
+        let mut want = std::vec::Vec::new();
+        want.extend_from_slice(&[0xA3, 0x95, 0x9F]);
+        want.extend_from_slice(&10u64.to_le_bytes());
+        for v in [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0] {
+            want.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [750i16, -1, 625, 0] {
+            want.extend_from_slice(&v.to_le_bytes());
+        }
+        want.push(0b0101);
+        want.extend_from_slice(&4.0e-6f32.to_le_bytes());
+        want.extend_from_slice(&15.5f32.to_le_bytes());
+        assert_eq!(b[..60], want[..]);
+        assert_eq!(b[60..], [0xEE; 2]);
+        assert_eq!(encode_lrn(&mut [0u8; 59], 10, [0.0; 4], [0.0; 4], [0; 4], 0, 0.0, 0.0), 0);
+        assert_eq!((ID_LRN, LRN.format, LRN.length), (159, "QffffffffhhhhBff", 60));
+
+        let mut b = [0xEEu8; 51];
+        assert_eq!(encode_lrnm(&mut b, 11, 3, 12, [1.0, 2.0, 3.0, 4.0, 5.0, 0.0], [1, 2, 3, 4, 65535, 0]), 49);
+        let mut want = std::vec::Vec::new();
+        want.extend_from_slice(&[0xA3, 0x95, 0xA0]);
+        want.extend_from_slice(&11u64.to_le_bytes());
+        want.extend_from_slice(&[3, 12]);
+        for (t, w) in [(1.0f32, 1u16), (2.0, 2), (3.0, 3), (4.0, 4), (5.0, 65535), (0.0, 0)] {
+            want.extend_from_slice(&t.to_le_bytes());
+            want.extend_from_slice(&w.to_le_bytes());
+        }
+        assert_eq!(b[..49], want[..]);
+        assert_eq!(b[49..], [0xEE; 2]);
+        assert_eq!(encode_lrnm(&mut [0u8; 48], 11, 0, 0, [0.0; 6], [0; 6]), 0);
+        assert_eq!((ID_LRNM, LRNM.format, LRNM.length), (160, "QBBfHfHfHfHfHfH", 49));
+        assert!(!FLIGHT_TYPES.iter().any(|d| d.type_id == ID_LRN || d.type_id == ID_LRNM), "not part of the per-step block");
     }
 
     #[test]
