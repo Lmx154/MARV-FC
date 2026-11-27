@@ -2,8 +2,8 @@
 
 Part of [MARV V2 firmware](../README.md)
 
-Every setting is a MAVLink parameter in one RAM store (`src/store.rs`). The full table is `fw_settings::TABLE` (`crates/fw-settings/src/lib.rs`, 128 entries), the concatenation
-of one table per device module: baro, mag, batt, imu, sd, rc, esc, led, gnss and flight. A write takes effect in RAM at once but reaches flash only through an explicit save.
+Every setting is a MAVLink parameter in one RAM store (`src/store.rs`). The full table is `fw_settings::TABLE` (`crates/fw-settings/src/lib.rs`, 155 entries, at most 169), the concatenation
+of one table per device module: baro, mag, batt, imu, sd, rc, esc, led, gnss, flight and the motor learner's saved map (`learn`). A write takes effect in RAM at once but reaches flash only through an explicit save.
 
 ## Life of a write
 
@@ -98,13 +98,19 @@ All `Live` `F32`; defaults are `Tuning::DEFAULT` (`crates/fw-flight/src/tuning.r
 | `MOT_POLES` | 14 | 2..64 | Motor pole count for eRPM ([esc](esc.md)) |
 | `LED_BRIGHT` | 1 | 0..3 | Status LED brightness |
 
+### Motor learner's saved map
+
+| Name | Default | Meaning |
+|---|---|---|
+| `LRN_VER`, `LRN_CARD`, `LRN_KF`, `LRN_M0_P0` .. `LRN_M3_P8` | 0 (nothing saved) | The learned motor map, two knots per `LRN_Mm_Pj`; written by `marv-cli learn save` / `learn clear`, read at boot as the shadow learner's starting point only. Format and decision: [motor-learn](motor-learn.md) |
+
 Device parameter tables (BARO, MAG offsets and calibration, IMU orientation, SD) are listed in the per-device modules of `crates/fw-settings/src`; see [device-layer](device-layer.md) and [calibration](calibration.md).
 
 ## Code
 
 | File | Role |
 |---|---|
-| `crates/fw-settings/src/lib.rs` | `TABLE`: all 116 definitions, in order |
+| `crates/fw-settings/src/lib.rs` | `TABLE`: all 155 definitions, in order |
 | `crates/fw-settings/src/flight.rs` | Flight, guidance and gain parameters |
 | `crates/fw-settings/src/{baro,mag,batt,imu,sd,rc,esc,led,gnss}.rs` | Per-device tables and validators |
 | `crates/fw-core/src/params.rs` | `Params` store, `ParamDef`, `Apply` |
