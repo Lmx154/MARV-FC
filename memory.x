@@ -125,6 +125,8 @@ SECTIONS {
         /* The RPM notch and its two records: fw_flight::notch, PIDT and NTCH. sinf and cosf are
          * libm::math (above). */
         *(.text.*9fw_flight5notch* .text.*7fw_core5dflog11encode_pidt* .text.*7fw_core5dflog11encode_ntch*)
+        /* The shadow motor learner (perf-learn M3), stepped by Flight::step, and its records LRN and LRNM. */
+        *(.text.*9fw_flight11motor_learn* .text.*7fw_core5dflog10encode_lrn* .text.*7fw_core5dflog11encode_lrnm*)
         /* The mission guidance: fw_flight::guidance (LegGuidance), run by the Stepper. */
         *(.text.*9fw_flight8guidance*)
         /* The station's flight commands: the Stepper takes and answers them; decode and exchange (core 0) stay in flash. */

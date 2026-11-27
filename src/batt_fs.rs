@@ -53,6 +53,8 @@ pub fn event(seen: &mut u32) -> Option<Event> {
 pub struct Watch {
     monitor: Monitor,
     descent_seen: u8,
+    /// The writer of `flight::FLIGHT_PACK_V`, taken at the first tick.
+    pack: Option<fw_core::xcore::TripleWriter<'static, Option<(f32, u64)>>>,
 }
 
 impl Watch {
@@ -60,13 +62,15 @@ impl Watch {
         Self {
             monitor: Monitor::new(),
             descent_seen: 0,
+            pack: None,
         }
     }
 
     pub fn tick(&mut self, now_us: u64) {
         let cfg = crate::store::batt_monitor_config();
         let armed = crate::settings::HANDSHAKE.armed();
-        let sample = match BATT.latest.try_get() {
+        let latest = BATT.latest.try_get();
+        let sample = match latest {
             Some(Sample {
                 reading: Reading::Batt { voltage_v, .. },
                 t_us,
@@ -77,6 +81,13 @@ impl Watch {
             }),
             _ => None,
         };
+        // The pack voltage and its reading's time for the flight core's shadow motor learner (it checks the age).
+        if self.pack.is_none() {
+            self.pack = crate::flight::FLIGHT_PACK_V.take_writer();
+        }
+        if let (Some(w), Some(Sample { reading: Reading::Batt { voltage_v, .. }, t_us, .. })) = (self.pack.as_mut(), latest) {
+            w.write(Some((voltage_v, t_us)));
+        }
         let update = self.monitor.step(&cfg, now_us / 1000, armed, sample);
         let known_ok = if self.monitor.known_not_critical() { CELL_KNOWN_OK } else { 0 };
         CELL.store(update.cell | known_ok, Ordering::Relaxed);

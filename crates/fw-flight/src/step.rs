@@ -11,6 +11,7 @@ use crate::gnc::{
     Sensors, Setpoint, ThrustTorque, Valid,
 };
 use crate::mahony::DT_MAX_US;
+use crate::motor_learn::{self, Learner, Prior};
 use crate::quat;
 use crate::tuning::{Gains, PILOT_SPEED_XY_MAX_MS, PILOT_SPEED_XY_MIN_MS, Tuning, full_thrust_n};
 use fw_core::calib::GRAVITY_MSS;
@@ -33,7 +34,18 @@ pub struct FlightInputs {
     /// The latest eRPM of each ESC and the board time it was captured, us, by DShot line (`EscLine::erpm`); `None` for
     /// a line without one, and for every line when the ESC status is not available.
     pub erpm: [Option<(u32, u64)>; LINES],
+    /// The pack voltage from core 0's battery monitor, V, and the board time of its reading, us; `None` when there is
+    /// none. Read only by the shadow motor learner (M3): nothing else in the step uses it.
+    pub pack_v: Option<(f32, u64)>,
 }
+
+/// The pack voltage is used by the motor learner only while its reading is at most this old, us (the battery sample
+/// every 100 ms, handed over by core 0's 10 Hz tick); older, the learner pauses.
+pub const PACK_V_MAX_AGE_US: u64 = 500_000;
+
+/// The pack voltage is valid within this range, V (a 4S pack; `marv-learn`'s `V_VALID`); outside it the learner
+/// pauses.
+pub const PACK_V_VALID: (f32, f32) = (10.0, 17.5);
 
 /// Everything one step decided, by value: the ESC command plus what the log records.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -660,6 +672,23 @@ pub struct Flight<E: Estimator, C: Controller, A: Allocator> {
     battery_ok: bool,
     /// The state machine's battery LOW: the monitor's LOW (or CRITICAL) level (`set_battery_cell`); false until set.
     battery_low: bool,
+    /// The motor learner, in shadow (M3), when one is attached ([`Flight::set_learner`]; held by reference so its 3 KB
+    /// live in one static, not in every copy of the flight code): it learns from the gate's command, the eRPM and the
+    /// pack voltage and is only read by the log; nothing in the step reads it back.
+    learner: Option<&'static mut Learner>,
+    /// The eRPM time stamps by line the learner saw at the previous step (a later one is a new sample).
+    learn_erpm_t: [u64; LINES],
+    /// The pack voltage the learner used at the latest step, V; `None` when stale or invalid (the learner paused).
+    learn_volts: Option<f32>,
+    /// Plateau events of the learner since the latest arming.
+    learn_plateaus: u16,
+    /// The latest step's flight state for the learner (BLIND, TD held, the hover learner's condition), taken by
+    /// [`Flight::learn`]; `None` once taken.
+    learn_ctx: Option<(bool, bool, bool)>,
+    /// Why the pilot's Position was not flown at the latest step (text only).
+    pos_refused: Option<hands_off::Refusal>,
+    /// Why the mission switch's HOLD was refused at the latest step (text only).
+    hold_refused: Option<hands_off::Refusal>,
 }
 
 impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
@@ -786,7 +815,45 @@ impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
             battery_critical: false,
             battery_ok: false,
             battery_low: false,
+            learner: None,
+            learn_erpm_t: [0; LINES],
+            learn_volts: None,
+            learn_plateaus: 0,
+            learn_ctx: None,
+            pos_refused: None,
+            hold_refused: None,
         }
+    }
+
+    /// A motor learner with the card's prior, K_F and m g, for [`Flight::set_learner`].
+    pub fn card_learner() -> Learner {
+        Learner::new(Prior::card(), marv_card::K_F, MASS * GRAVITY_MSS)
+    }
+
+    /// Attaches the shadow motor learner: from the next step it learns; without one the step is the same.
+    pub fn set_learner(&mut self, learner: &'static mut Learner) {
+        self.learner = Some(learner);
+    }
+
+    /// The shadow motor learner, read only (the LRN records and the disarm summary); `None` when none is attached.
+    pub fn learner(&self) -> Option<&Learner> {
+        self.learner.as_deref()
+    }
+
+    /// The pack voltage the learner used at the latest step, V; `None` when it paused (stale or invalid).
+    pub fn learn_volts(&self) -> Option<f32> {
+        self.learn_volts
+    }
+
+    /// The learner's plateau events since the latest arming.
+    pub fn learn_plateaus(&self) -> u16 {
+        self.learn_plateaus
+    }
+
+    /// Why the pilot's Position (selected, armed, since lifted, not hands-off) was not flown at the latest step, and
+    /// why the mission switch's HOLD was refused; text only.
+    pub fn refusals(&self) -> (Option<hands_off::Refusal>, Option<hands_off::Refusal>) {
+        (self.pos_refused, self.hold_refused)
     }
 
     /// The newest value of the runtime parameter `PILOT_SPEED_XY`, m/s.
@@ -1115,6 +1182,12 @@ impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
             (true, Demand::Altitude, Mode::Position) => Mode::Altitude,
             _ => mode,
         };
+        // Why the pilot's Position is not flown, and why the mission switch's HOLD was refused (text only: nothing
+        // below reads them).
+        self.pos_refused = (self.gate.armed() && lifted_in && !ho.synthetic_sticks && self.selected == Mode::Position)
+            .then(|| pos_refusal(mode, &nav.valid, self.airborne))
+            .flatten();
+        self.hold_refused = self.hands_off.hold_refused();
         // Hands-off laws: centred synthetic sticks, no real stick reaching the shaper; LAND's descent in LAND and in
         // TAKEOVER's descent; BLIND's collective below hover.
         let hover_valid = self.hover_us >= HOVER_VALID_US;
@@ -1443,6 +1516,7 @@ impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
         }
         // The hover learner (ArduCopter Attitude.cpp:32-67, also in Angle): on an armed step with a finite commanded
         // collective, the low mark set and TD not held (as the state machine read them)
+        let mut hover_ok = false;
         if !self.gate.armed() {
             self.hover_n = MASS * GRAVITY_MSS;
             self.hover_us = 0;
@@ -1461,6 +1535,7 @@ impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
             let level = cos_part > 0.0
                 && libm::fabsf(2.0 * (w * x + y * z)) < HOVER_TAN_ROLL_MAX * cos_part
                 && libm::fabsf(2.0 * (w * y - x * z)) < HOVER_SIN_PITCH_MAX;
+            hover_ok = level;
             if level {
                 let dt_s = dt_us as f32 * 1e-6;
                 let mg = MASS * GRAVITY_MSS;
@@ -1469,6 +1544,12 @@ impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
                 self.hover_us = self.hover_us.saturating_add(dt_us);
             }
         }
+        // The motor learner in shadow (M3) runs in `learn`, after the command is out; this step leaves it its flight
+        // state.
+        if !was_armed && self.gate.armed() {
+            self.learn_plateaus = 0;
+        }
+        self.learn_ctx = Some((blind, self.still_us >= self.land_detect_us, hover_ok));
         StepOut {
             t_us,
             motors,
@@ -1482,6 +1563,77 @@ impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
             attitude_sp,
             rate,
         }
+    }
+}
+
+impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
+    /// The shadow motor learner for the step just made: call once after [`Flight::step`] with the same `inputs` and its
+    /// output, after the command is out (the board publishes first, as for the shadow estimator). A second call, or
+    /// no learner attached, does nothing; it changes nothing the next step reads.
+    pub fn learn(&mut self, inputs: &FlightInputs, out: &StepOut) {
+        if let Some((blind, td, hover_ok)) = self.learn_ctx.take() {
+            self.learn_step(out.t_us, inputs, &out.motors, blind, td, hover_ok);
+        }
+    }
+
+    /// One call of the shadow motor learner: the gate's command (MOT.C), the eRPM in rad/s with `MOT_POLES` in force,
+    /// a line's new sample when its time stamp is later than at the previous step, the pack voltage while fresh and
+    /// valid, the low mark, BLIND and TD after this step. O(1): the learner's steady scan covers 60 ms of steps.
+    fn learn_step(&mut self, t_us: u64, inputs: &FlightInputs, motors: &MotorCommand, blind: bool, td: bool, hover_ok: bool) {
+        let cmd = motors.throttles().map_or([0; LINES], |th| th.map(|x| x.level()));
+        let rad_per_erpm = 2.0 / self.notch as f32 * core::f32::consts::TAU / 60.0;
+        let mut omega = [0.0; LINES];
+        let mut omega_t_us = [0; LINES];
+        let mut new_omega = [false; LINES];
+        for (m, e) in inputs.erpm.iter().enumerate().take(LINES) {
+            if let Some((erpm, t)) = *e
+                && let (Some(w), Some(wt), Some(n), Some(prev)) =
+                    (omega.get_mut(m), omega_t_us.get_mut(m), new_omega.get_mut(m), self.learn_erpm_t.get_mut(m))
+            {
+                *w = erpm as f32 * rad_per_erpm;
+                *wt = t;
+                *n = t > *prev;
+                *prev = t;
+            }
+        }
+        self.learn_volts = inputs
+            .pack_v
+            .filter(|&(v, tv)| {
+                v.is_finite() && v > PACK_V_VALID.0 && v < PACK_V_VALID.1 && t_us.saturating_sub(tv) <= PACK_V_MAX_AGE_US
+            })
+            .map(|(v, _)| v);
+        let Some(learner) = self.learner.as_deref_mut() else {
+            return;
+        };
+        let events = learner.update(&motor_learn::Inputs {
+            t_us,
+            cmd,
+            omega,
+            omega_t_us,
+            new_omega,
+            volts: self.learn_volts.unwrap_or(0.0),
+            volts_valid: self.learn_volts.is_some(),
+            lifted: self.lifted,
+            blind,
+            touchdown: td,
+            hover_ok,
+        });
+        let n = events.iter().flatten().count() as u16;
+        self.learn_plateaus = self.learn_plateaus.saturating_add(n);
+    }
+}
+
+/// Why the pilot's Position is not flown in `mode`: Angle for want of height; else the first of heading, horizontal
+/// position and velocity, the airborne latch that Position needs; `None` when Position is flown.
+fn pos_refusal(mode: Mode, valid: &Valid, airborne: bool) -> Option<hands_off::Refusal> {
+    use hands_off::Refusal;
+    match mode {
+        Mode::Position => None,
+        Mode::Angle | Mode::Acro => Some(Refusal::NoHeight),
+        Mode::Altitude if !valid.heading => Some(Refusal::NoHeading),
+        Mode::Altitude if !(valid.position_ne && valid.velocity_ne) => Some(Refusal::NoPosition),
+        Mode::Altitude if !airborne => Some(Refusal::NotAirborne),
+        Mode::Altitude => Some(Refusal::Tier),
     }
 }
 
@@ -1844,6 +1996,91 @@ pub fn fall_msg(note: FallNote) -> [u8; 16] {
     m
 }
 
+/// The shortest time between two texts of one kind (`POS refused`, `HOLD refused`), us.
+pub const REFUSAL_TEXT_GAP_US: u64 = 2_000_000;
+
+/// When to raise a refusal text: edge-triggered (a refusal other than the one last raised; a step with none re-arms it)
+/// and at most one per `REFUSAL_TEXT_GAP_US`; a refusal that lasts is raised once the gap has passed.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RefusalText {
+    sent: Option<hands_off::Refusal>,
+    last_us: Option<u64>,
+}
+
+impl RefusalText {
+    /// Nothing raised yet.
+    pub const fn new() -> Self {
+        Self { sent: None, last_us: None }
+    }
+
+    /// This step's refusal `r` at `t_us`: true when its text is due now.
+    pub fn due(&mut self, r: Option<hands_off::Refusal>, t_us: u64) -> bool {
+        match r {
+            None => {
+                self.sent = None;
+                false
+            }
+            Some(r) if self.sent == Some(r) => false,
+            Some(_) if self.last_us.is_some_and(|t| t_us.saturating_sub(t) < REFUSAL_TEXT_GAP_US) => false,
+            Some(r) => {
+                self.sent = Some(r);
+                self.last_us = Some(t_us);
+                true
+            }
+        }
+    }
+}
+
+/// The refusal text: "POS refused: no heading", "HOLD refused: not airborne" (`hold`); NUL padded.
+pub fn refusal_msg(hold: bool, r: hands_off::Refusal) -> [u8; 32] {
+    let mut m = [0u8; 32];
+    let n = put(&mut m, 0, if hold { b"HOLD refused: ".as_slice() } else { b"POS refused: ".as_slice() });
+    put(&mut m, n, r.token().as_bytes());
+    m
+}
+
+/// The learner's summary at disarm: "LRN top 750/750/625/750 plat 0 KF 3.9e-6" (top: the highest covered level by
+/// DShot line, `-` for none; plat: plateau events since arming; KF: the shadow K_F, 2 digits); NUL padded.
+pub fn learn_msg(top: [Option<u16>; LINES], plateaus: u16, kf: f32) -> [u8; 48] {
+    let mut m = [0u8; 48];
+    let mut n = put(&mut m, 0, b"LRN top ");
+    for (i, t) in top.iter().enumerate() {
+        if i > 0 {
+            n = put(&mut m, n, b"/");
+        }
+        n = match t {
+            Some(l) => put_dec(&mut m, n, u32::from(*l)),
+            None => put(&mut m, n, b"-"),
+        };
+    }
+    n = put(&mut m, n, b" plat ");
+    n = put_dec(&mut m, n, u32::from(plateaus));
+    n = put(&mut m, n, b" KF ");
+    // mantissa x 10 and exponent of kf (a finite positive value; the shadow stays within the card's +-12 %)
+    let (mut v, mut e) = (kf, 0i32);
+    if v.is_finite() && v > 0.0 {
+        while v < 1.0 && e > -30 {
+            v *= 10.0;
+            e -= 1;
+        }
+        while v >= 10.0 && e < 30 {
+            v /= 10.0;
+            e += 1;
+        }
+    }
+    let mut d = (v * 10.0 + 0.5) as u32;
+    if d >= 100 {
+        d = 10;
+        e += 1;
+    }
+    n = put_dec(&mut m, n, d / 10);
+    n = put(&mut m, n, b".");
+    n = put_dec(&mut m, n, d % 10);
+    n = put(&mut m, n, if e < 0 { b"e-".as_slice() } else { b"e".as_slice() });
+    put_dec(&mut m, n, e.unsigned_abs());
+    m
+}
+
 /// When to write MODE: at the first step and at every change of the selected or the effective mode.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ModeLog {
@@ -1990,6 +2227,7 @@ mod tests {
             },
             rc: None,
             erpm: [None; LINES],
+            pack_v: None,
         }
     }
 
@@ -2805,7 +3043,7 @@ mod tests {
                 flight.estimator.inject_tilt(2.0_f32.to_radians());
             }
             let before = flight.estimator.core().stats().yaw_resets;
-            let out = flight.step(&FlightInputs { sensors, rc, erpm: [None; LINES] });
+            let out = flight.step(&FlightInputs { sensors, rc, erpm: [None; LINES], pack_v: None });
             if flight.estimator.core().stats().yaw_resets > before && t_us > 20_000_000 {
                 reset_at = Some(k);
             }
@@ -2898,7 +3136,7 @@ mod tests {
             if Some(k) == poison_at {
                 poison(flight.estimator.vert_mut());
             }
-            let out = flight.step(&FlightInputs { sensors, rc, erpm: [None; LINES] });
+            let out = flight.step(&FlightInputs { sensors, rc, erpm: [None; LINES], pack_v: None });
             let z = flight.estimator.vert();
             recs.push(MixRec {
                 t_us,
@@ -3026,7 +3264,7 @@ mod tests {
                 mission: false,
                 t_us,
             });
-            let out = flight.step(&FlightInputs { sensors, rc, erpm: [None; LINES] });
+            let out = flight.step(&FlightInputs { sensors, rc, erpm: [None; LINES], pack_v: None });
             recs.push(P2Rec {
                 t_us,
                 mode: out.mode,
@@ -3104,3 +3342,6 @@ mod descent_tests;
 
 #[cfg(test)]
 mod restart_tests;
+
+#[cfg(test)]
+mod learn_tests;

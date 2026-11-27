@@ -26,9 +26,10 @@ use fw_flight::eskf_out::{EskfSteer, SteerMix};
 use fw_flight::gate::MotorCommand;
 use fw_flight::gnc::{NavState, Sensors, Setpoint};
 use fw_flight::imu::{ImuSample, SampleSink};
+use fw_flight::motor_learn::Learner;
 use fw_flight::pid::CascadedPid;
 use fw_flight::step::{
-    Flight, FlightInputs, ModeLog, StepOut, encode_mode, encode_nkf, encode_spn, encode_step, log_due,
+    Flight, FlightInputs, ModeLog, RefusalText, StepOut, encode_mode, encode_nkf, encode_spn, encode_step, log_due,
 };
 use fw_flight::tuning::{GAIN_COUNT, GAIN_NAMES, Gains, Tuning};
 use static_cell::StaticCell;
@@ -74,6 +75,17 @@ static VERT: StaticCell<Result<Eskf, EskfError>> = StaticCell::new();
 #[inline(never)]
 pub fn vert() -> Option<&'static mut Eskf> {
     VERT.try_init_with(|| Eskf::with_gps_vd(&Tuning::DEFAULT))?.as_mut().ok()
+}
+
+/// The shadow motor learner's storage (about 3 KB), in `.bss`: the flight code holds a reference, so no copy of the
+/// flight code on core 1's stack or in IMU1's task carries it.
+static LEARNER: StaticCell<Learner> = StaticCell::new();
+
+/// Builds the shadow motor learner into [`LEARNER`] with the card's prior; call once on core 0 before core 1 starts.
+/// `None` on a second call; the board then flies without the learner (it is shadow only).
+#[inline(never)]
+pub fn learner() -> Option<&'static mut Learner> {
+    LEARNER.try_init_with(BoardFlight::card_learner)
 }
 
 /// The steering estimator's storage (the output predictor's ring and the two references), in `.bss`.
@@ -512,6 +524,44 @@ pub fn push_gdn(why: &str) {
     );
 }
 
+/// Core 0 -> flight core: the pack voltage, V, and the board time of its reading, us (writer: core 0's battery tick,
+/// `batt_fs`; reader: IMU1's [`Stepper`]). Read only by the shadow motor learner, which pauses on a stale or invalid value.
+pub static FLIGHT_PACK_V: TripleBuffer<Option<(f32, u64)>> = TripleBuffer::new(None);
+
+/// Flight core -> core 0: the refusal texts due, `POS refused` (index 0) and `HOLD refused` (index 1): a count in bits
+/// 8 and up, the `Refusal` code in bits 0-7 (stored by the [`Stepper`], raised as STATUSTEXT by [`refusal_texts`]).
+pub static REFUSAL_TEXT: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+
+/// Core 0, from the supervisor's 10 Hz tick: raises each refusal text the flight core made due since `seen`.
+pub fn refusal_texts(seen: &mut [u32; 2]) {
+    use fw_flight::hands_off::Refusal;
+    const ALL: [Refusal; 9] = [
+        Refusal::NoHeight,
+        Refusal::NoHeading,
+        Refusal::NoPosition,
+        Refusal::NotAirborne,
+        Refusal::Tier,
+        Refusal::Track,
+        Refusal::BattCrit,
+        Refusal::LinkLost,
+        Refusal::ArmOff,
+    ];
+    for (kind, (cell, last)) in REFUSAL_TEXT.iter().zip(seen.iter_mut()).enumerate() {
+        let word = cell.load(Ordering::Acquire);
+        if word == *last {
+            continue;
+        }
+        *last = word;
+        if let Some(&r) = ALL.iter().find(|r| **r as u32 == word & 0xFF) {
+            let text = fw_flight::step::refusal_msg(kind == 1, r);
+            let n = text.iter().position(|&c| c == 0).unwrap_or(text.len());
+            if let Ok(line) = core::str::from_utf8(text.get(..n).unwrap_or_default()) {
+                crate::text(mavlink_device::dialect::MavSeverity::MAV_SEVERITY_WARNING, line);
+            }
+        }
+    }
+}
+
 pub const LOG_BYTES: usize = 16384;
 pub static LOG: LogRing<LOG_BYTES> = LogRing::new();
 
@@ -539,6 +589,7 @@ pub struct Stepper {
     notch: TripleReader<'static, i32>,
     gdn: TripleReader<'static, GdnSet>,
     gains: TripleReader<'static, Gains>,
+    pack: TripleReader<'static, Option<(f32, u64)>>,
     station: crate::station::Core1,
     log: LogProducer<'static, LOG_BYTES>,
     step: u32,
@@ -557,6 +608,10 @@ pub struct Stepper {
     /// The card check's MSG was written in this arming (cleared on a disarmed step).
     card_logged: bool,
     plan_logged: Option<(Option<u32>, u8)>,
+    /// The refusal texts' edge and rate limit: `POS refused`, `HOLD refused`.
+    refusal_text: [RefusalText; 2],
+    /// The gate was armed after the previous step (the learner's map and summary are written at the disarm).
+    was_armed: bool,
 }
 
 impl Stepper {
@@ -567,16 +622,22 @@ impl Stepper {
     pub fn new(
         rc: Option<TripleReader<'static, RcSample>>,
         steer: Option<&'static mut BoardMix>,
+        learner: Option<&'static mut Learner>,
         period_us: u32,
     ) -> Option<Self> {
+        let mut flight = Flight::new(
+            steer?,
+            CascadedPid::new(&Tuning::DEFAULT, 1_000_000.0 / period_us.max(1) as f32),
+            CardAllocator::new(),
+            &Tuning::DEFAULT,
+            &crate::settings::HANDSHAKE,
+        );
+        // The shadow motor learner: without it (never expected) the board flies the same, without LRN records.
+        if let Some(l) = learner {
+            flight.set_learner(l);
+        }
         Some(Self {
-            flight: Flight::new(
-                steer?,
-                CascadedPid::new(&Tuning::DEFAULT, 1_000_000.0 / period_us.max(1) as f32),
-                CardAllocator::new(),
-                &Tuning::DEFAULT,
-                &crate::settings::HANDSHAKE,
-            ),
+            flight,
             out: OUT.take_writer()?,
             rc: rc?,
             baro: FLIGHT_BARO.take_reader()?,
@@ -586,6 +647,7 @@ impl Stepper {
             notch: FLIGHT_NOTCH.take_reader()?,
             gdn: FLIGHT_GDN.take_reader()?,
             gains: FLIGHT_GAINS.take_reader()?,
+            pack: FLIGHT_PACK_V.take_reader()?,
             station: crate::station::Core1::new()?,
             log: LOG.take_producer()?,
             step: 0,
@@ -599,6 +661,8 @@ impl Stepper {
             k_logged: false,
             card_logged: false,
             plan_logged: None,
+            refusal_text: [RefusalText::new(); 2],
+            was_armed: false,
         })
     }
 
@@ -717,7 +781,8 @@ impl SampleSink for Stepper {
         // The low-battery monitor's one byte (core 0): the descent request (CRITICAL with `BATT_FS_CRT_ACT` 1) and the
         // hands-off state machine's battery_critical and battery_ok.
         self.flight.set_battery_cell(crate::batt_fs::CELL.load(Ordering::Relaxed));
-        let out = self.flight.step(&FlightInputs {
+        let (pack_v, _) = self.pack.read();
+        let inputs = FlightInputs {
             sensors: Sensors {
                 imu1: *sample,
                 imu2: None,
@@ -728,15 +793,21 @@ impl SampleSink for Stepper {
             },
             rc: fresh.then_some(report),
             erpm,
-        });
+            pack_v,
+        };
+        let out = self.flight.step(&inputs);
         let answered = crate::station::after_step(&mut self.flight, command);
         self.out.write(FlightOut {
             t_us: out.t_us,
             motors: out.motors,
         });
         crate::batt_fs::DESCENT.store(self.flight.batt_descent() as u8, Ordering::Relaxed);
+        // The shadow motor learner, after the command is out.
+        self.flight.learn(&inputs, &out);
         // The log, after the command is out. A record that does not fit is dropped and counted by the ring.
         let due = log_due(self.step, out.armed);
+        // LRN every 80th step while armed (about 10 Hz).
+        let lrn_due = out.armed && self.step % 80 == 0;
         self.step = self.step.wrapping_add(1);
         if due.imu {
             let r = &sample.reading;
@@ -849,5 +920,71 @@ impl SampleSink for Stepper {
             });
         }
         self.log_nav(&out);
+        self.log_learner(&out, lrn_due);
+        self.refusals(&out);
+    }
+}
+
+impl Stepper {
+    /// The shadow motor learner's records: LRN when `due`; at the disarm its whole map (LRNM, 12 records) and the
+    /// "LRN top ..." MSG. Records that do not fit are dropped and counted by the ring.
+    fn log_learner(&mut self, out: &StepOut, due: bool) {
+        use fw_flight::motor_learn::KNOTS;
+        let disarmed = self.was_armed && !out.armed;
+        self.was_armed = out.armed;
+        let Some(l) = self.flight.learner() else {
+            return;
+        };
+        let top = core::array::from_fn::<_, LINES, _>(|m| l.highest_covered_level(m));
+        if due {
+            let last = core::array::from_fn::<_, LINES, _>(|m| l.last_sample(m));
+            let plateau = (0..LINES).fold(0u8, |b, m| b | u8::from(l.plateau(m)) << m);
+            let (kf, volts) = (l.kf_hat(), self.flight.learn_volts().unwrap_or(0.0));
+            self.log.push_with(dflog::LRN.length.into(), |b| {
+                dflog::encode_lrn(
+                    b,
+                    out.t_us,
+                    last.map(|s| s.0),
+                    last.map(|s| s.1),
+                    top.map(|t| t.map_or(-1, |v| v as i16)),
+                    plateau,
+                    kf,
+                    volts,
+                )
+            });
+        }
+        if !disarmed {
+            return;
+        }
+        let kf = l.kf_hat();
+        for m in 0..LINES {
+            for k0 in [0usize, 6, 12] {
+                let Some(l) = self.flight.learner() else {
+                    return;
+                };
+                let theta = core::array::from_fn(|j| l.theta(m).get(k0 + j).copied().unwrap_or(0.0));
+                let weight = core::array::from_fn(|j| l.weights(m).get(k0 + j).map_or(0, |w| (w + 0.5) as u16));
+                self.log.push_with(dflog::LRNM.length.into(), |b| {
+                    dflog::encode_lrnm(b, out.t_us, m as u8, k0 as u8, theta, weight)
+                });
+            }
+        }
+        const _: () = assert!(KNOTS <= 18, "LRNM's three records per line hold 18 knots");
+        let text = fw_flight::step::learn_msg(top, self.flight.learn_plateaus(), kf);
+        self.push_msg(out.t_us, &text);
+    }
+
+    /// The refusal texts: hands each one due (edge-triggered, at most one per 2 s per kind) to core 0 through
+    /// [`REFUSAL_TEXT`].
+    fn refusals(&mut self, out: &StepOut) {
+        let (pos, hold) = self.flight.refusals();
+        for ((gate, r), cell) in self.refusal_text.iter_mut().zip([pos, hold]).zip(REFUSAL_TEXT.iter()) {
+            if gate.due(r, out.t_us)
+                && let Some(r) = r
+            {
+                let count = (cell.load(Ordering::Relaxed) >> 8).wrapping_add(1);
+                cell.store(count << 8 | r as u32, Ordering::Release);
+            }
+        }
     }
 }

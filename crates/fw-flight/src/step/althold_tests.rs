@@ -105,6 +105,7 @@ pub(super) fn input(t_us: u64, rc: Option<RcSample>) -> FlightInputs {
         },
         rc,
         erpm: [None; LINES],
+        pack_v: None,
     }
 }
 

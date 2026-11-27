@@ -329,6 +329,48 @@ impl Events {
     };
 }
 
+/// Why a mode the pilot asked for is not flown: the pilot's Position flown as Altitude or Angle, or the mission
+/// switch's HOLD refused (the texts `POS refused: <token>` and `HOLD refused: <token>`). Text only: nothing reads it
+/// back into the flight.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// The estimate does not cover Altitude (no height): Angle is flown.
+    NoHeight = 1,
+    /// The estimate has no heading.
+    NoHeading = 2,
+    /// The estimate has no horizontal position or velocity.
+    NoPosition = 3,
+    /// The airborne latch is not set.
+    NotAirborne = 4,
+    /// HOLD: the debounced tier is not T3 (the estimate's flags may already be back).
+    Tier = 5,
+    /// HOLD: the track fault is latched.
+    Track = 6,
+    /// HOLD: the battery is critical.
+    BattCrit = 7,
+    /// HOLD: the link is lost.
+    LinkLost = 8,
+    /// HOLD: the newest report has arm OFF.
+    ArmOff = 9,
+}
+
+impl Refusal {
+    /// The text's last word(s).
+    pub fn token(self) -> &'static str {
+        match self {
+            Refusal::NoHeight => "no height",
+            Refusal::NoHeading => "no heading",
+            Refusal::NoPosition => "no position",
+            Refusal::NotAirborne => "not airborne",
+            Refusal::Tier => "tier",
+            Refusal::Track => "track",
+            Refusal::BattCrit => "batt-crit",
+            Refusal::LinkLost => "link-lost",
+            Refusal::ArmOff => "arm-off",
+        }
+    }
+}
+
 /// Why the present state was entered: one per rule of the state table that changes the state.
 /// MAVLink-flight table and of the other has the same reason)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -518,6 +560,8 @@ pub struct HandsOff {
     /// The LOW battery return is used for this arming: it fired, or a step began in RETURN, LAND or BLIND with LOW;
     /// cleared on a disarmed step.
     low_done: bool,
+    /// Why the mission switch's HOLD was refused at the latest step (`None`: not asked for, or entered). Text only.
+    hold_refused: Option<Refusal>,
 }
 
 impl HandsOff {
@@ -547,7 +591,14 @@ impl HandsOff {
             anchor_pending: false,
             reason: None,
             low_done: false,
+            hold_refused: None,
         }
+    }
+
+    /// Why the mission switch's HOLD was refused at the latest step: in PILOT, a live report with the mission switch
+    /// ON and switch6 High, and HOLD not entered. Text only; `None` otherwise.
+    pub fn hold_refused(&self) -> Option<Refusal> {
+        self.hold_refused
     }
 
     /// Why the present state was entered; `None` before the first change.
@@ -590,6 +641,7 @@ impl HandsOff {
             .is_some_and(|r| i.now_us.saturating_sub(r.t_us) <= self.stick_loss_us);
         let mut ev = Events::NONE;
         let was = self.state;
+        self.hold_refused = None;
         self.update_home(i);
         if !i.armed {
             self.source = None;
@@ -876,12 +928,23 @@ impl HandsOff {
                     }
                 }
             }
-            if self.state == State::Pilot
-                && live.is_some_and(|r| r.mission && r.switch6 == Switch3::High)
-                && i.airborne
-                && self.hold_entry_check(i).is_none()
-            {
-                self.go(State::Hold, Reason::MsOn, i, ev);
+            if self.state == State::Pilot && live.is_some_and(|r| r.mission && r.switch6 == Switch3::High) {
+                // The same rule as before (airborne and `hold_entry_check` clear), keeping why it refused.
+                let refused = if !i.airborne {
+                    Some(Refusal::NotAirborne)
+                } else {
+                    self.hold_entry_check(i).map(|d| match d {
+                        DenyReason::NotT3 if self.track_fault => Refusal::Track,
+                        DenyReason::BatteryCritical => Refusal::BattCrit,
+                        DenyReason::LinkLost => Refusal::LinkLost,
+                        DenyReason::ArmSwitchOff => Refusal::ArmOff,
+                        _ => Refusal::Tier,
+                    })
+                };
+                match refused {
+                    None => self.go(State::Hold, Reason::MsOn, i, ev),
+                    Some(r) => self.hold_refused = Some(r),
+                }
             }
         }
         if self.state == State::Takeover && (i.battery_critical || self.track_fault) {
@@ -3893,6 +3956,48 @@ mod tests {
         assert_eq!(column(&mut r, 2).state, State::Pilot, "the mission switch OFF");
         let mut r = Rig::pilot();
         assert_eq!(column(&mut r, 1).state, State::Hold, "control: all met");
+    }
+
+    /// The same conjuncts give the HOLD refusal text's reason; none when not asked for or when HOLD is entered.
+    #[test]
+    fn hold_refused_names_the_conjunct_that_failed() {
+        type Case = (&'static str, fn(&mut Rig), Option<Refusal>);
+        let cases: [Case; 5] = [
+            ("not Position", |_| {}, None),
+            (
+                "latch false",
+                |r| {
+                    r.i.airborne = false;
+                    r.i.td_held = false;
+                },
+                Some(Refusal::NotAirborne),
+            ),
+            (
+                "tier T2 for 1 s",
+                |r| {
+                    r.i.tier = Tier::T2;
+                    r.step();
+                    let t = r.now() + TIER_DEBOUNCE_US;
+                    assert_eq!(r.report(t, Switch3::High).state, State::Pilot);
+                },
+                Some(Refusal::Tier),
+            ),
+            ("track fault", |r| r.h.track_fault = true, Some(Refusal::Track)),
+            ("battery critical", |r| r.i.battery_critical = true, Some(Refusal::BattCrit)),
+        ];
+        for (name, set, want) in cases {
+            let mut r = Rig::pilot();
+            set(&mut r);
+            let t = r.now() + 1_000;
+            let switch6 = if name == "not Position" { Switch3::Middle } else { Switch3::High };
+            let out = r.report_full(t, CENTRED, switch6, true, true);
+            assert_eq!(out.state, State::Pilot, "{name}");
+            assert_eq!(r.h.hold_refused(), want, "{name}");
+        }
+        let mut r = Rig::pilot();
+        assert_eq!(column(&mut r, 1).state, State::Hold, "control: all met");
+        assert_eq!(r.h.hold_refused(), None);
+        assert_eq!(Refusal::NotAirborne.token(), "not airborne");
     }
 
     /// Columns 4 and 5 read the newest report even when it is stale.

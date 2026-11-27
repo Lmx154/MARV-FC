@@ -232,6 +232,7 @@ fn core1_main(
     esc_test: fw_core::xcore::TripleReader<'static, fw_core::esc::TestCmd>,
     flight_rc: Option<fw_core::xcore::TripleReader<'static, fw_core::rc::RcSample>>,
     steer: Option<&'static mut crate::flight::BoardMix>,
+    learner: Option<&'static mut fw_flight::motor_learn::Learner>,
 ) -> ! {
     let table = CORE1_VECTOR_TABLE.0.get() as u32;
     // SAFETY: the executing core's own VTOR; the table is 512-aligned and core 0 filled it before this core started.
@@ -268,7 +269,7 @@ fn core1_main(
         if let Ok(token) = fbeat() {
             spawner.spawn(token);
         }
-        if let Ok(token) = imu1::task(imu1, imu1_period_us, flight_rc, steer) {
+        if let Ok(token) = imu1::task(imu1, imu1_period_us, flight_rc, steer, learner) {
             spawner.spawn(token);
         }
         if let Ok(token) = imu2::task(imu2, imu2_period_us) {
@@ -914,6 +915,7 @@ async fn supervise() -> ! {
     let mut answering = true;
     let mut devices = Supervision::new(Instant::now());
     let mut battery = batt_fs::Watch::new();
+    let mut refusal_seen = [0u32; 2];
     let (mut stalls_begun, mut stalls_ended) = (0, 0);
     loop {
         ticker.next().await;
@@ -969,6 +971,7 @@ async fn supervise() -> ! {
 
         if tick.is_multiple_of(10) {
             battery.tick(now.as_micros());
+            flight::refusal_texts(&mut refusal_seen);
             PING.store(ping.wrapping_add(1), Ordering::Release);
             KICK.kick(KICK_PING);
             first_ping_at.get_or_insert(now);
@@ -1263,6 +1266,7 @@ async fn main(spawner: Spawner) {
     let steer_core = flight::steer_core();
     let vert = flight::vert();
     let steer = flight::steer(steer_core, vert);
+    let learner = flight::learner();
     unsafe extern "C" {
         static __vector_table: u32;
         static __vector_table_end: u32;
@@ -1285,6 +1289,7 @@ async fn main(spawner: Spawner) {
             esc_test,
             flight_rc,
             steer,
+            learner,
         )
     });
 

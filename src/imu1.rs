@@ -299,10 +299,11 @@ pub async fn task(
     period_us: u32,
     rc: Option<TripleReader<'static, fw_core::rc::RcSample>>,
     steer: Option<&'static mut crate::flight::BoardMix>,
+    learner: Option<&'static mut fw_flight::motor_learn::Learner>,
 ) -> ! {
     // The flight code is built here, inside the task, on core 1, and owned by it (the steering estimator by
     // reference).
-    let task = crate::flight::Stepper::new(rc, steer, period_us).and_then(|stepper| {
+    let task = crate::flight::Stepper::new(rc, steer, learner, period_us).and_then(|stepper| {
         ImuTask::new(
             &CELLS,
             adapter,
