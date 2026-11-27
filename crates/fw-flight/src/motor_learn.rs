@@ -57,6 +57,14 @@ pub const KF_BOUND: f32 = 0.12;
 
 const HIST: usize = 128;
 
+/// The learner's map, its knot weights and its K_F, as core 1 hands them to core 0 for the station (M5, `learn_store`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LiveMap {
+    pub theta: [[f32; KNOTS]; 4],
+    pub w: [[f32; KNOTS]; 4],
+    pub kf: f32,
+}
+
 /// The card's prior map, rad/s per volt at each knot.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Prior(pub [f32; KNOTS]);
@@ -240,6 +248,27 @@ impl Learner {
     /// Shadow K_F, N/(rad/s)^2.
     pub fn kf_hat(&self) -> f32 {
         self.kf_hat
+    }
+
+    /// The map, its weights and the shadow K_F (M5).
+    pub fn live_map(&self) -> LiveMap {
+        LiveMap { theta: self.m.map(|mo| mo.theta), w: self.m.map(|mo| mo.w), kf: self.kf_hat }
+    }
+
+    /// The start value of knot `k` of motor `m` (a saved knot, M5): theta and weight, before the first update.
+    pub fn start_knot(&mut self, m: usize, k: usize, theta: f32, w: f32) {
+        self.m[m].theta[k] = theta;
+        self.m[m].w[k] = w;
+    }
+
+    /// The start value of the shadow K_F (a saved one, M5), before the first update.
+    pub fn start_kf(&mut self, kf: f32) {
+        self.kf_hat = kf;
+    }
+
+    /// The K_F of the card the learner was built with, N/(rad/s)^2.
+    pub fn kf_card(&self) -> f32 {
+        self.kf_card
     }
 
     /// The per-motor fault: the mean over knots covered by motor `m` and at least one other motor of

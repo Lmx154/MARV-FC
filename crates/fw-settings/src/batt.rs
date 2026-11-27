@@ -34,8 +34,8 @@ pub const FS_CRT_ACT: &str = "BATT_FS_CRT_ACT";
 /// The number of low-battery monitor parameters.
 pub const FS_COUNT: usize = 5;
 
-/// Where [`FS_TABLE`] starts in `fw_settings::TABLE`: appended last.
-pub const FS_AT: usize = crate::COUNT - FS_COUNT;
+/// Where [`FS_TABLE`] starts in `fw_settings::TABLE`: appended, before the learner's `crate::learn::TABLE`.
+pub const FS_AT: usize = crate::COUNT - crate::learn::COUNT - FS_COUNT;
 /// The battery monitor's parameter table; the defaults are the `adc-battery` crate's configuration (no gain correction, 20 000 uV/A placeholder, zero at 0 V).
 pub static TABLE: [ParamDef; COUNT] = [
     ParamDef::f32(V_SCALE, DEVICE, 1.0, 0.1, 10.0, Apply::Live),

@@ -27,6 +27,7 @@ pub mod esc;
 pub mod flight;
 pub mod gnss;
 pub mod imu;
+pub mod learn;
 pub mod led;
 pub mod mag;
 pub mod rc;
@@ -51,9 +52,10 @@ pub const COUNT: usize = baro::COUNT
     + mag::CAL_COUNT
     + gnss::SET_COUNT
     + flight::COUNT
-    + batt::FS_COUNT;
+    + batt::FS_COUNT
+    + learn::COUNT;
 
-/// The firmware's one parameter table: every device's table in the order BARO, MAG, BATT, IMU, SD, RC, then the IMUs' chip settings, `AHRS_ORIENTATION`, `MAG_ORIENT`, `MOT_POLES`, `LED_BRIGHT`, `GPS_RATE_MS` and the compass's soft-iron matrix and calibration record (`mag::CAL_TABLE`), `GPS_GNSS`, `PILOT_SPEED_XY`, `GDN_RADIUS`, the 14 `ATC_*` gains, `GDN_ALT_MIN` and `GDN_ALT_MAX`, then the five low-battery monitor parameters `BATT_CELLS` to `BATT_FS_CRT_ACT` (appended, so the first 81 indices did not change).
+/// The firmware's one parameter table: every device's table in the order BARO, MAG, BATT, IMU, SD, RC, then the IMUs' chip settings, `AHRS_ORIENTATION`, `MAG_ORIENT`, `MOT_POLES`, `LED_BRIGHT`, `GPS_RATE_MS` and the compass's soft-iron matrix and calibration record (`mag::CAL_TABLE`), `GPS_GNSS`, `PILOT_SPEED_XY`, `GDN_RADIUS`, the 14 `ATC_*` gains, `GDN_ALT_MIN` and `GDN_ALT_MAX`, then the five low-battery monitor parameters `BATT_CELLS` to `BATT_FS_CRT_ACT` (appended, so the first 81 indices did not change), then the motor learner's saved map `LRN_*` (`learn::TABLE`, appended).
 pub static TABLE: [ParamDef; COUNT] = concat();
 
 /// A device whose stored settings the boot refused: its `Configure`- and `Reboot`-class parameters (settings) go back to their defaults in RAM; its `Live` parameters (the calibration offsets) are kept.
@@ -172,6 +174,12 @@ const fn concat() -> [ParamDef; COUNT] {
         n += 1;
         i += 1;
     }
+    i = 0;
+    while i < learn::COUNT {
+        out[n] = learn::TABLE[i];
+        n += 1;
+        i += 1;
+    }
     out
 }
 
@@ -221,7 +229,8 @@ mod tests {
             .chain(mag::CAL_TABLE.iter())
             .chain(gnss::SET_TABLE.iter())
             .chain(flight::TABLE.iter())
-            .chain(batt::FS_TABLE.iter());
+            .chain(batt::FS_TABLE.iter())
+            .chain(learn::TABLE.iter());
         for def in &TABLE {
             assert_eq!(def.name, expected.next().unwrap().name);
         }
