@@ -26,7 +26,7 @@ use fw_flight::eskf_out::{EskfSteer, SteerMix};
 use fw_flight::gate::MotorCommand;
 use fw_flight::gnc::{NavState, Sensors, Setpoint};
 use fw_flight::imu::{ImuSample, SampleSink};
-use fw_flight::motor_learn::Learner;
+use fw_flight::motor_learn::{Learner, LiveMap};
 use fw_flight::pid::CascadedPid;
 use fw_flight::step::{
     Flight, FlightInputs, ModeLog, RefusalText, StepOut, encode_mode, encode_nkf, encode_spn, encode_step, log_due,
@@ -81,11 +81,27 @@ pub fn vert() -> Option<&'static mut Eskf> {
 /// flight code on core 1's stack or in IMU1's task carries it.
 static LEARNER: StaticCell<Learner> = StaticCell::new();
 
-/// Builds the shadow motor learner into [`LEARNER`] with the card's prior; call once on core 0 before core 1 starts.
-/// `None` on a second call; the board then flies without the learner (it is shadow only).
+/// Builds the shadow motor learner into [`LEARNER`] with the card's prior, then starts it from the saved map (`LRN_*`,
+/// M5) when that is usable; a saved map that is not (schema version, card hash, a malformed knot, K_F) is ignored with a
+/// WARNING text. Call once on core 0 after the settings boot and before core 1 starts. `None` on a second call; the
+/// board then flies without the learner (it is shadow only). The saved map reaches nothing but the learner.
 #[inline(never)]
 pub fn learner() -> Option<&'static mut Learner> {
-    LEARNER.try_init_with(BoardFlight::card_learner)
+    use fw_flight::learn_store::{self, Saved, Start};
+    let l = LEARNER.try_init_with(BoardFlight::card_learner)?;
+    let saved = crate::store::with(|p| fw_settings::learn::saved(p)).unwrap_or(Saved::NONE);
+    match learn_store::start(l, &saved) {
+        Start::Prior => defmt::info!("[INFO] learner: no saved map, the card prior"),
+        Start::Saved(n) => defmt::info!("[INFO] learner: from the saved map, {=usize} knots", n),
+        Start::Ignored(why) => {
+            defmt::warn!("[INFO] learner: saved map ignored ({=str}), the card prior", why);
+            crate::text_sticky(
+                mavlink_device::dialect::MavSeverity::MAV_SEVERITY_WARNING,
+                crate::device::TextLine::new(format_args!("LRN saved map ignored: {}", why)).as_str(),
+            );
+        }
+    }
+    Some(l)
 }
 
 /// The steering estimator's storage (the output predictor's ring and the two references), in `.bss`.
@@ -528,6 +544,10 @@ pub fn push_gdn(why: &str) {
 /// `batt_fs`; reader: IMU1's [`Stepper`]). Read only by the shadow motor learner, which pauses on a stale or invalid value.
 pub static FLIGHT_PACK_V: TripleBuffer<Option<(f32, u64)>> = TripleBuffer::new(None);
 
+/// Flight core -> core 0: the shadow motor learner's map (M5), written at disarmed steps (about 10 Hz, and at the
+/// disarm); read by the station's `learn` commands (`crate::learn`). `None` before the first disarmed step.
+pub static LEARN_MAP: TripleBuffer<Option<LiveMap>> = TripleBuffer::new(None);
+
 /// Flight core -> core 0: the refusal texts due, `POS refused` (index 0) and `HOLD refused` (index 1): a count in bits
 /// 8 and up, the `Refusal` code in bits 0-7 (stored by the [`Stepper`], raised as STATUSTEXT by [`refusal_texts`]).
 pub static REFUSAL_TEXT: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
@@ -590,6 +610,7 @@ pub struct Stepper {
     gdn: TripleReader<'static, GdnSet>,
     gains: TripleReader<'static, Gains>,
     pack: TripleReader<'static, Option<(f32, u64)>>,
+    learn_map: TripleWriter<'static, Option<LiveMap>>,
     station: crate::station::Core1,
     log: LogProducer<'static, LOG_BYTES>,
     step: u32,
@@ -648,6 +669,7 @@ impl Stepper {
             gdn: FLIGHT_GDN.take_reader()?,
             gains: FLIGHT_GAINS.take_reader()?,
             pack: FLIGHT_PACK_V.take_reader()?,
+            learn_map: LEARN_MAP.take_writer()?,
             station: crate::station::Core1::new()?,
             log: LOG.take_producer()?,
             step: 0,
@@ -808,6 +830,8 @@ impl SampleSink for Stepper {
         let due = log_due(self.step, out.armed);
         // LRN every 80th step while armed (about 10 Hz).
         let lrn_due = out.armed && self.step % 80 == 0;
+        // The learner's map to core 0 every 80th disarmed step (and at the disarm, in `log_learner`).
+        let map_due = !out.armed && self.step % 80 == 0;
         self.step = self.step.wrapping_add(1);
         if due.imu {
             let r = &sample.reading;
@@ -920,7 +944,7 @@ impl SampleSink for Stepper {
             });
         }
         self.log_nav(&out);
-        self.log_learner(&out, lrn_due);
+        self.log_learner(&out, lrn_due, map_due);
         self.refusals(&out);
     }
 }
@@ -928,13 +952,16 @@ impl SampleSink for Stepper {
 impl Stepper {
     /// The shadow motor learner's records: LRN when `due`; at the disarm its whole map (LRNM, 12 records) and the
     /// "LRN top ..." MSG. Records that do not fit are dropped and counted by the ring.
-    fn log_learner(&mut self, out: &StepOut, due: bool) {
+    fn log_learner(&mut self, out: &StepOut, due: bool, map_due: bool) {
         use fw_flight::motor_learn::KNOTS;
         let disarmed = self.was_armed && !out.armed;
         self.was_armed = out.armed;
         let Some(l) = self.flight.learner() else {
             return;
         };
+        if !out.armed && (map_due || disarmed) {
+            self.learn_map.write(Some(l.live_map()));
+        }
         let top = core::array::from_fn::<_, LINES, _>(|m| l.highest_covered_level(m));
         if due {
             let last = core::array::from_fn::<_, LINES, _>(|m| l.last_sample(m));

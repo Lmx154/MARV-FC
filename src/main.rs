@@ -25,6 +25,7 @@ mod imu2;
 mod imu_inject;
 #[cfg(any(feature = "inject", feature = "inject-mag"))]
 mod inject;
+mod learn;
 mod led;
 mod logdl;
 mod logger;

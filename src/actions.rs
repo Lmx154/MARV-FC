@@ -57,6 +57,11 @@ pub fn motor_spin() -> bool {
     })
 }
 
+/// An action of the book is running (core 0): the motor learner's save and clear wait for it (`learn`).
+pub fn busy(now_ms: u64) -> bool {
+    BOOK.lock(|b| b.borrow_mut().busy(now_ms))
+}
+
 /// The pre-arm reasons the supervisor tick last found (`fw_core::arming::Reasons` bits), for the
 /// refusal text of the radio's arm-switch edge (core 0 only).
 static PREARM: AtomicU8 = AtomicU8::new(fw_core::arming::Reasons::BOOTING.bits());
@@ -147,6 +152,9 @@ pub fn command_deferrable(req: &CommandRequest, link: u8, now_ms: u64) -> Option
 pub fn command(req: &CommandRequest, link: u8, now_ms: u64) -> CommandOutcome {
     if req.command == MavCmd::MAV_CMD_DO_MOTOR_TEST {
         return motor_test(req, link, now_ms);
+    }
+    if req.command == MavCmd::MAV_CMD_USER_1 {
+        return crate::learn::command(req, now_ms);
     }
     // While armed, while flight throttles are sent or while a motor-test spin runs, every other action is refused.
     // The permit is cleared before ARMED is loaded (the Dekker pair with the gate, `fw_core::handshake`); no await from here to the action's state.

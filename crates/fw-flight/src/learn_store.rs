@@ -115,6 +115,11 @@ pub enum Start {
     Ignored(&'static str),
 }
 
+/// The card's K_F, N/(rad/s)^2 (the K_F shadow's bound is around it).
+pub fn card_kf() -> f32 {
+    marv_card::K_F
+}
+
 /// FNV-1a, 32 bits, then folded to 24 bits (exact as the f32 of a PARM record); never 0.
 pub fn card_hash() -> i32 {
     use marv_card::{K_F, LEVEL_MAX, LEVEL_MIN, MASS, MAX_ROTOR_SPEED, SPEED_AT_LEVEL_MIN};
