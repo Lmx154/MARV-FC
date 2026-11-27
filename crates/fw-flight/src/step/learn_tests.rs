@@ -230,3 +230,90 @@ fn learn_msg_is_the_disarm_summary() {
     assert_eq!(text(learn_msg([None, Some(0), Some(2000), None], 12, 4.04e-6)), "LRN top -/0/2000/- plat 12 KF 4.0e-6");
     assert_eq!(text(learn_msg([None; 4], 0, 9.96e-6)), "LRN top -/-/-/- plat 0 KF 1.0e-5");
 }
+
+/// The low mark and the sure-lifted mark over log 358's arm transient: armed with the collective at 3.51 N, decaying
+/// linearly to 0.82 N in 1.07 s (the DMD rows 113.43-114.5), then idle for 3 s. Returns (low mark, sure-lifted mark) at
+/// the end.
+fn marks_over(collective: impl Fn(f32) -> f32, seconds: f32) -> (bool, bool) {
+    let mut s = SureLifted::new();
+    let mut lifted = false;
+    let threshold = EVER_AIRBORNE_G * MASS * GRAVITY_MSS;
+    let steps = (seconds * 1e6 / DT_US as f32) as u32;
+    for k in 0..steps {
+        let c = collective(k as f32 * DT_US as f32 * 1e-6);
+        lifted = lifted || c >= threshold;
+        s.step(true, lifted, c >= threshold, DT_US);
+    }
+    (lifted, s.get())
+}
+
+#[test]
+fn the_arm_transient_of_log_358_is_not_sure_lifted() {
+    let transient = |t: f32| if t < 1.07 { 3.51 - (3.51 - 0.82) * t / 1.07 } else { 0.82 };
+    let (lifted, sure) = marks_over(transient, 4.0);
+    assert!(lifted, "the shared low mark latches on the transient (unchanged)");
+    assert!(!sure, "the sure-lifted mark does not");
+    // A take-off: the collective from idle to hover (8.97 N) in 0.5 s and held: sure-lifted 0.5 s after 3.07 N.
+    let takeoff = |t: f32| (0.82 + (8.97 - 0.82) * t / 0.5).min(8.97);
+    assert_eq!(marks_over(takeoff, 0.6), (true, false), "not yet");
+    assert_eq!(marks_over(takeoff, 1.0), (true, true));
+    // A break below the threshold restarts the count; a disarmed step clears the mark.
+    let mut s = SureLifted::new();
+    for k in 0..800u64 {
+        s.step(true, true, k % 300 != 299, DT_US);
+    }
+    assert!(!s.get(), "never 0.5 s without a break");
+    for _ in 0..400 {
+        s.step(true, true, true, DT_US);
+    }
+    assert!(s.get());
+    s.step(true, true, false, DT_US);
+    assert!(s.get(), "latched while armed");
+    s.step(false, false, true, DT_US);
+    assert!(!s.get(), "cleared at a disarmed step");
+}
+
+/// Arms at stick 0 in Position with a full estimate, the low mark forced (as log 358's arm transient set it), the
+/// learner attached and eRPM at the prior, for 3 s; returns the POS refusals seen, the samples learned and the flight.
+fn ground_after_arm(throttle: f32) -> (usize, [u32; 4]) {
+    let h: &'static Handshake = std::boxed::Box::leak(std::boxed::Box::new(Handshake::new()));
+    h.set_permit(true);
+    let tuning = Tuning::DEFAULT;
+    let cell: &'static Cell<NavState> = std::boxed::Box::leak(std::boxed::Box::new(Cell::new(nav_at(0.0, ALTITUDE))));
+    let mut f = flight(cell, h, &tuning);
+    f.timer_off = true;
+    f.set_learner(std::boxed::Box::leak(std::boxed::Box::new(TestFlight::card_learner())));
+    let prior = motor_learn::Learner::new(motor_learn::Prior::card(), 1.0, 1.0);
+    let mut t = 1_000_000;
+    let mut cmd = [0u16; LINES];
+    let mut refused = 0;
+    for (n, arm, thr) in [(3u32, false, 0.0), (2, true, 0.0), (2400, true, throttle)] {
+        for _ in 0..n {
+            t += DT_US;
+            let mut i = input(t, Some(report(t, arm, thr, Switch3::High)));
+            i.erpm = core::array::from_fn(|m| (cmd[m] > 0).then(|| (erpm_of(prior.predict(m, cmd[m], 15.0)), t - 500)));
+            i.pack_v = Some((15.0, t - 50_000));
+            if f.gate.armed() {
+                f.lifted = true;
+            }
+            let out = f.step(&i);
+            f.learn(&i, &out);
+            cmd = out.motors.throttles().map_or([0; LINES], |th| th.map(|x| x.level()));
+            refused += usize::from(f.refusals().0.is_some());
+        }
+    }
+    assert!(f.lifted);
+    (refused, f.learner().unwrap().learned)
+}
+
+#[test]
+fn a_low_mark_set_on_the_ground_raises_no_pos_text_and_teaches_nothing() {
+    let (refused, learned) = ground_after_arm(0.0);
+    assert_eq!(refused, 0, "no POS refusal on the ground");
+    assert_eq!(learned, [0; 4], "nothing learned on the ground");
+    // The control: the collective held up (throttle 0.6) makes the vehicle sure-lifted: refusals (no position in
+    // Altitude) and learning resume.
+    let (refused, learned) = ground_after_arm(0.6);
+    assert!(refused > 0);
+    assert!(learned.iter().all(|&n| n > 100), "{learned:?}");
+}

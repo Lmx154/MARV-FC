@@ -111,7 +111,7 @@ pub struct Inputs {
     /// Pack voltage, V, and whether the reading is valid.
     pub volts: f32,
     pub volts_valid: bool,
-    /// Armed and lifted (the firmware's low mark).
+    /// Armed and sure-lifted (`step::SureLifted`: the low mark and the collective held up 0.5 s; not the low mark alone).
     pub lifted: bool,
     pub blind: bool,
     pub touchdown: bool,

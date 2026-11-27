@@ -162,6 +162,40 @@ const GAIN_MIN: f32 = 0.62;
 /// hover/2 (ArduCopter Attitude.cpp:120) at the strongest end of the spread, 0.5 / `GAIN_MAX` = 0.34.
 pub const EVER_AIRBORNE_G: f32 = 0.5 / GAIN_MAX;
 
+/// The sure-lifted mark needs the collective at `EVER_AIRBORNE_G` x m g for this long without a break, us. Log 358's
+/// arm transient (3.51 N at arming, decaying to 0.82 N in about 1 s with the stick at 0) was above 3.07 N for 0.17 s;
+/// its command stayed above the idle level for about 1.1 s, so an above-idle rule would not have rejected it.
+pub const SURE_LIFTED_US: u64 = 500_000;
+
+/// The sure-lifted mark, for the POS refusal text and the shadow motor learner only: the low mark (`lifted`, unchanged,
+/// which other logic reads) and, since arming, the collective at `EVER_AIRBORNE_G` x m g for `SURE_LIFTED_US` without a
+/// break. Latched until a disarmed step, like the low mark.
+#[derive(Clone, Copy, Debug)]
+pub struct SureLifted {
+    high_us: u64,
+    set: bool,
+}
+
+impl SureLifted {
+    /// Clear, as at construction.
+    pub const fn new() -> Self {
+        Self { high_us: 0, set: false }
+    }
+
+    /// One step: `lifted` is the low mark after this step, `high` the collective at `EVER_AIRBORNE_G` x m g, `dt_us`
+    /// the step's length. Returns the mark.
+    pub fn step(&mut self, armed: bool, lifted: bool, high: bool, dt_us: u64) -> bool {
+        self.high_us = if armed && high { self.high_us.saturating_add(dt_us) } else { 0 };
+        self.set = armed && lifted && (self.set || self.high_us >= SURE_LIFTED_US);
+        self.set
+    }
+
+    /// The mark after the latest step.
+    pub fn get(&self) -> bool {
+        self.set
+    }
+}
+
 /// The card check reports H when it differs from the card's m g by more than this fraction: the measured thrust gain
 /// spread, +-12 %.
 pub const CARD_CHECK_FRAC: f32 = 0.12;
@@ -542,6 +576,9 @@ pub struct Flight<E: Estimator, C: Controller, A: Allocator> {
     /// The low mark: an armed step's collective has reached `EVER_AIRBORNE_G` x m g since arming; false after any
     /// disarmed step.
     lifted: bool,
+    /// The sure-lifted mark of the POS refusal text and the motor learner only ([`SureLifted`]); nothing that flies
+    /// reads it.
+    sure_lifted: SureLifted,
     /// The time the collective must stay low before the latch clears, us (`land_detect_us`)
     land_detect_us: u64,
     /// The previous step's time, us; `None` before the first.
@@ -747,6 +784,7 @@ impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
             airborne: false,
             low_us: 0,
             lifted: false,
+            sure_lifted: SureLifted::new(),
             land_detect_us: tuning.land_detect_us,
             last_us: None,
             ground_thrust_n: tuning.ground_thrust_g * MASS * GRAVITY_MSS,
@@ -1128,6 +1166,7 @@ impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
         let was = self.hands_off.state();
         // The low mark and TD as the state machine reads them at this step.
         let (lifted_in, td_in) = (self.lifted, self.still_us >= self.land_detect_us);
+        let sure_lifted_in = self.sure_lifted.get();
         let command = self.command.take();
         let start = command.is_some_and(|c| c.command == hands_off::Command::Start);
         let mission = mission_facts(&self.mission, self.hands_off.home(), self.estimator.origin(), start);
@@ -1184,7 +1223,13 @@ impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
         };
         // Why the pilot's Position is not flown, and why the mission switch's HOLD was refused (text only: nothing
         // below reads them).
-        self.pos_refused = (self.gate.armed() && lifted_in && !ho.synthetic_sticks && self.selected == Mode::Position)
+        // The text's own condition is the sure-lifted mark and TD not held, not the low mark (log 358: an arm transient
+        // set the low mark on the ground and the texts fired there).
+        self.pos_refused = (self.gate.armed()
+            && sure_lifted_in
+            && !td_in
+            && !ho.synthetic_sticks
+            && self.selected == Mode::Position)
             .then(|| pos_refusal(mode, &nav.valid, self.airborne))
             .flatten();
         self.hold_refused = self.hands_off.hold_refused();
@@ -1384,6 +1429,8 @@ impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
         // The low mark, set by an armed step's collective at `EVER_AIRBORNE_G` x m g, cleared on a disarmed step.
         self.lifted = self.gate.armed()
             && (self.lifted || demand.is_ok_and(|d| d.thrust_n >= EVER_AIRBORNE_G * MASS * GRAVITY_MSS));
+        let high = demand.is_ok_and(|d| d.thrust_n >= EVER_AIRBORNE_G * MASS * GRAVITY_MSS);
+        self.sure_lifted.step(self.gate.armed(), self.lifted, high, dt_us);
         if !self.gate.armed() {
             self.airborne = false;
             self.low_us = 0;
@@ -1613,7 +1660,7 @@ impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
             new_omega,
             volts: self.learn_volts.unwrap_or(0.0),
             volts_valid: self.learn_volts.is_some(),
-            lifted: self.lifted,
+            lifted: self.sure_lifted.get(),
             blind,
             touchdown: td,
             hover_ok,

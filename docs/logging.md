@@ -62,6 +62,9 @@ The flight core runs the motor-map learner (`fw_flight::motor_learn`, design per
 step's command is out: it learns theta = omega / V_pack per DShot line on 17 knots (levels 0, 125, ..., 2000) from the gate's
 command (MOT.C), the eRPM (`MOT_POLES`) and the pack voltage, and nothing it computes reaches the allocator, the sticks, the
 controllers, the hands-off state machine or a failsafe. It pauses while the pack voltage is older than 0.5 s or outside 10-17.5 V.
+It learns only while sure-lifted (`step::SureLifted`: the low mark and, since arming, the collective at 0.34 m g for 0.5 s
+without a break; log 358's arm transient set the low mark on the ground), not in BLIND and not with TD held. A plateau counts
+only samples at a steady command (within 20 levels over 60 ms), so a spin-up's rotor lag is not one (log 358).
 
 | Record | Columns |
 |---|---|
@@ -85,7 +88,7 @@ MSG texts of the station and hands-off path (logged only; a full ring drops them
 | `ARM fall t=<ms> f=<x100> thr=<x100>` | an arming with the in-air restart latch set (any throttle): ms since the STOP, IMU1's specific force (m/s^2 x100) and the throttle (x100) of the edge | flight core |
 | `GCS HB <sys>,<comp>` | first time each ground-station HEARTBEAT sender is seen on the radio link since boot (at most 8); also sent as STATUSTEXT | core 0 (`rc`) |
 | `LRN top <l0>/<l1>/<l2>/<l3> plat <n> KF <k>` | each disarm: the learner's highest covered level by line (`-` none), its plateau events since arming and the shadow K_F | flight core |
-| `POS refused: <why>` | the pilot selects Position (armed, since lifted, not hands-off) and the step flies Altitude or Angle: `no height`, `no heading`, `no position`, `not airborne`; on each new reason, at most one per 2 s; also sent as STATUSTEXT (WARNING) | flight core, raised by core 0 |
+| `POS refused: <why>` | the pilot selects Position (armed, sure-lifted, TD not held, not hands-off) and the step flies Altitude or Angle: `no height`, `no heading`, `no position`, `not airborne`; on each new reason, at most one per 2 s; also sent as STATUSTEXT (WARNING) | flight core, raised by core 0 |
 | `HOLD refused: <why>` | the mission switch asks for HOLD in PILOT and it is refused: `not airborne`, `tier`, `track`, `batt-crit`, `link-lost`, `arm-off`; same rate rule; also sent as STATUSTEXT (WARNING) | flight core, raised by core 0 |
 
 Reason tokens: `armed`, `arm-off`, `arm-gnd`, `arm-ms-off`, `disarmed`, `landed`, `rc-lost`, `rc-back`, `handover`, `ms-off`,
