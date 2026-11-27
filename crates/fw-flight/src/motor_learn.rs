@@ -2,7 +2,8 @@
 //! speed map theta_m(L) = omega / V_pack (rad/s per volt) on 17 knots every 125 command levels over 0..=2000, learned
 //! from the ESC eRPM stream, plus a shadow estimate of K_F and the plateau detector.
 //!
-//! Pure and `no_std`; NOT wired into `step.rs` or the allocator (M3 puts it in shadow, M4 lets the allocator use it).
+//! Pure and `no_std`. M3 runs it in shadow in `step.rs` (it learns and logs; nothing it computes reaches the allocator,
+//! the stick mapping, the controllers, the hands-off state machine or a failsafe); M4 lets the allocator use it.
 //! The caller supplies time, the gate's command levels, the eRPM already converted to rad/s with its time stamp, the pack
 //! voltage and the flight-state flags. Units: rad/s, V, us, N.
 
@@ -20,10 +21,9 @@ pub const CARD_LINE_V: f32 = 15.4;
 pub const VENDOR_SPEED: f32 = 2126.0;
 /// See `VENDOR_SPEED`.
 pub const VENDOR_V: f32 = 16.8;
-/// Up to this level the prior is the card line unchanged; above it the derated lower of line and vendor figure.
+/// Up to this level the prior is the card line unchanged; above it the lower of line and vendor figure (no derate:
+/// the 10 % derate of the design read 8-13 % low against the logs, M1 and log 355).
 pub const PRIOR_KNEE_LEVEL: u16 = 615;
-/// The derate above the knee.
-pub const PRIOR_DERATE: f32 = 0.9;
 /// ESC samples per second the weights are counted in (every 4th step at 803 Hz).
 pub const ESC_HZ: f32 = 201.0;
 /// Weight cap, about 30 s of ESC samples: forgetting factor lambda = 1 - 1/W_CAP on an excited knot.
@@ -63,7 +63,7 @@ pub struct Prior(pub [f32; KNOTS]);
 
 impl Prior {
     /// From the card's line `w = a + b * level` (measured at `CARD_LINE_V`): the line / 15.4 V up to level 615; above,
-    /// min(line / 15.4 V, 2126 / 16.8 V) derated 10 %.
+    /// min(line / 15.4 V, 2126 / 16.8 V), not derated.
     pub fn from_line(a: f32, b: f32) -> Prior {
         let mut k = [0.0; KNOTS];
         for (i, v) in k.iter_mut().enumerate() {
@@ -72,7 +72,7 @@ impl Prior {
             *v = if (i as u16 * KNOT_STEP) <= PRIOR_KNEE_LEVEL {
                 line
             } else {
-                PRIOR_DERATE * line.min(VENDOR_SPEED / VENDOR_V)
+                line.min(VENDOR_SPEED / VENDOR_V)
             };
         }
         Prior(k)
@@ -120,7 +120,8 @@ pub struct Inputs {
     pub hover_ok: bool,
 }
 
-/// A plateau: the motor ran more than 8 % below prediction for more than 100 ms with fresh eRPM.
+/// A plateau: the motor ran more than 8 % below prediction for more than 100 ms with fresh eRPM, at a command whose
+/// knots are all covered (the check never runs on the prior alone: it false-fired at idle in logs 346 and 355).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PlateauEvent {
     pub motor: usize,
@@ -134,11 +135,10 @@ pub struct PlateauEvent {
 struct Motor {
     theta: [f32; KNOTS],
     w: [f32; KNOTS],
-    hist: [(u64, u16); HIST],
-    hist_n: usize,
-    hist_head: usize,
     short_since: Option<u64>,
     plateau: bool,
+    /// The latest learned sample: predicted (before the update) and measured speed, rad/s.
+    last: (f32, f32),
 }
 
 /// The learner.
@@ -146,6 +146,11 @@ struct Motor {
 pub struct Learner {
     prior: Prior,
     m: [Motor; 4],
+    /// The command history of the steady gate, one row per call for all four lines (time, command by line).
+    hist_t: [u64; HIST],
+    hist_c: [[u16; 4]; HIST],
+    hist_n: usize,
+    hist_head: usize,
     kf_card: f32,
     mg_n: f32,
     kf_hat: f32,
@@ -160,13 +165,23 @@ impl Learner {
         let m = Motor {
             theta: prior.0,
             w: [0.0; KNOTS],
-            hist: [(0, 0); HIST],
-            hist_n: 0,
-            hist_head: 0,
             short_since: None,
             plateau: false,
+            last: (0.0, 0.0),
         };
-        Learner { prior, m: [m; 4], kf_card, mg_n, kf_hat: kf_card, last_t_us: None, learned: [0; 4] }
+        Learner {
+            prior,
+            m: [m; 4],
+            hist_t: [0; HIST],
+            hist_c: [[0; 4]; HIST],
+            hist_n: 0,
+            hist_head: 0,
+            kf_card,
+            mg_n,
+            kf_hat: kf_card,
+            last_t_us: None,
+            learned: [0; 4],
+        }
     }
 
     pub fn prior(&self) -> &Prior {
@@ -198,6 +213,22 @@ impl Learner {
     /// Knot `k` of motor `m` is covered (weight at least 200 samples).
     pub fn covered(&self, m: usize, k: usize) -> bool {
         self.m[m].w[k] >= W_COVERED
+    }
+
+    /// Every knot `level` interpolates between (hat weight above 0) is covered for motor `m`.
+    pub fn level_covered(&self, m: usize, level: u16) -> bool {
+        let (k, a) = hat(level);
+        self.covered(m, k) && (a <= 0.0 || self.covered(m, k + 1))
+    }
+
+    /// Motor `m`'s plateau flag (set at its event, cleared when the speed is back within 8 % of prediction).
+    pub fn plateau(&self, m: usize) -> bool {
+        self.m[m].plateau
+    }
+
+    /// Motor `m`'s latest learned sample: (predicted before the update, measured), rad/s; zeros before the first.
+    pub fn last_sample(&self, m: usize) -> (f32, f32) {
+        self.m[m].last
     }
 
     /// The level of the highest covered knot of motor `m`, if any.
@@ -239,17 +270,22 @@ impl Learner {
         if self.fault(m) { self.prior.0 } else { self.m[m].theta }
     }
 
+    /// The command of line `m` stayed within `STEADY_BAND` over the last `STEADY_US`, and the history reaches back that
+    /// far. Scans newest to oldest and stops at the first row older than `STEADY_US` (the rows are in time order, so
+    /// every older row is older still): about `STEADY_US` of rows, not the whole history.
     fn steady(&self, m: usize, now: u64) -> bool {
-        let mo = &self.m[m];
         let (mut lo, mut hi, mut spans) = (u16::MAX, 0u16, false);
-        for i in 0..mo.hist_n {
-            let (t, c) = mo.hist[i];
-            let age = now.saturating_sub(t);
-            if age <= STEADY_US {
-                lo = lo.min(c);
-                hi = hi.max(c);
+        for j in 0..self.hist_n {
+            let i = (self.hist_head + HIST - 1 - j) % HIST;
+            let age = now.saturating_sub(self.hist_t[i]);
+            if age > STEADY_US {
+                spans = true;
+                break;
             }
-            if age >= STEADY_US {
+            let c = self.hist_c[i][m];
+            lo = lo.min(c);
+            hi = hi.max(c);
+            if age == STEADY_US {
                 spans = true;
             }
         }
@@ -261,12 +297,10 @@ impl Learner {
     pub fn update(&mut self, inp: &Inputs) -> [Option<PlateauEvent>; 4] {
         let now = inp.t_us;
         let mut events = [None; 4];
-        for m in 0..4 {
-            let mo = &mut self.m[m];
-            mo.hist[mo.hist_head] = (now, inp.cmd[m]);
-            mo.hist_head = (mo.hist_head + 1) % HIST;
-            mo.hist_n = (mo.hist_n + 1).min(HIST);
-        }
+        self.hist_t[self.hist_head] = now;
+        self.hist_c[self.hist_head] = inp.cmd;
+        self.hist_head = (self.hist_head + 1) % HIST;
+        self.hist_n = (self.hist_n + 1).min(HIST);
         let fresh = |m: usize| now.saturating_sub(inp.omega_t_us[m]) < ERPM_FRESH_US && inp.omega[m] > 0.0;
         for m in 0..4 {
             let c = inp.cmd[m];
@@ -280,9 +314,13 @@ impl Learner {
                 self.m[m].short_since = None;
                 continue;
             }
-            // Plateau: more than 8 % short of the prediction for more than 100 ms.
+            // Plateau: more than 8 % short of the prediction for more than 100 ms, only where the map is covered.
+            let covered = self.level_covered(m, c);
             let mo = &mut self.m[m];
-            if ratio < 1.0 - PLATEAU_SHORT {
+            if !covered {
+                mo.short_since = None;
+                mo.plateau = false;
+            } else if ratio < 1.0 - PLATEAU_SHORT {
                 let since = *mo.short_since.get_or_insert(now);
                 if now - since > PLATEAU_US && !mo.plateau {
                     mo.plateau = true;
@@ -294,6 +332,7 @@ impl Learner {
             }
             // Learning gates.
             if inp.new_omega[m] && inp.lifted && !inp.blind && !inp.touchdown && self.steady(m, now) {
+                self.m[m].last = (pred, inp.omega[m]);
                 self.learn(m, c, inp.omega[m] / inp.volts);
             }
         }
@@ -396,10 +435,25 @@ mod tests {
         let p = prior().0;
         // line / 15.4 V up to the knee.
         assert!((p[4] - (A + B * 500.0) / 15.4).abs() < 1e-4);
-        // above it: derated, capped by the vendor figure (line at 2000 = 2506 > 2126 at 16.8 V).
-        assert!((p[16] - 0.9 * 2126.0 / 16.8).abs() < 1e-3);
-        assert!((p[5] - 0.9 * (A + B * 625.0) / 15.4).abs() < 1e-4);
+        // above it: the card line, capped by the vendor figure (line at 2000 = 2506 > 2126 at 16.8 V), not derated.
+        assert!((p[16] - 2126.0 / 16.8).abs() < 1e-3);
+        assert!((p[5] - (A + B * 625.0) / 15.4).abs() < 1e-4);
         assert!(p.windows(2).all(|w| w[1] >= w[0]), "monotone");
+    }
+
+    #[test]
+    fn prior_above_615_is_the_line_capped_by_the_vendor_figure_without_derate() {
+        let p = prior().0;
+        let cap = 2126.0 / 16.8;
+        for (i, &v) in p.iter().enumerate() {
+            let level = i as f32 * 125.0;
+            let line = (A + B * level) / 15.4;
+            let want = if level <= 615.0 { line } else { line.min(cap) };
+            assert!((v - want).abs() < 1e-4, "knot {i}: {v} vs {want}");
+        }
+        // The line crosses the vendor cap between levels 1500 and 1625: below the line there, the cap above.
+        assert!((p[12] - (A + B * 1500.0) / 15.4).abs() < 1e-4);
+        assert!((p[13] - cap).abs() < 1e-4);
     }
 
     #[test]
@@ -564,17 +618,25 @@ mod tests {
         assert!((0..4).all(|m| !l.fault(m)));
     }
 
-    /// Runs the plateau input: 8 % or more short of prediction for `ms`.
-    fn plateau_run(short: f32, ms: u64, fresh: bool) -> ([Option<PlateauEvent>; 8], usize) {
+    /// A learner whose knots around level 800 (6 and 7) are covered at the prior; returns the next time.
+    fn covered_at_800() -> (Learner, u64) {
         let mut l = learner();
+        let t = run(&mut l, 0, 600, |t| inp(t, 800, 1.0, 15.0));
+        assert!((0..4).all(|m| l.level_covered(m, 800)));
+        (l, t)
+    }
+
+    /// Runs the plateau input on a map covered at level 800: 8 % or more short of prediction for `ms`.
+    fn plateau_run(short: f32, ms: u64, fresh: bool) -> ([Option<PlateauEvent>; 8], usize) {
+        let (mut l, t0) = covered_at_800();
         let mut ev = [None; 8];
         let mut n = 0;
-        let mut t = 0;
-        while t <= ms * 1000 {
+        let mut t = t0;
+        while t <= t0 + ms * 1000 {
             let mut i = inp(t, 800, 1.0 - short, 15.0);
             i.lifted = false; // the plateau check does not need learning's flags
             if !fresh {
-                i.omega_t_us = [0; 4];
+                i.omega_t_us = [t0; 4];
             }
             for e in l.update(&i).into_iter().flatten() {
                 ev[n] = Some(e);
@@ -615,9 +677,9 @@ mod tests {
     fn plateau_stops_with_stale_erpm_and_recovers() {
         assert_eq!(plateau_run(0.10, 400, false).1, 0);
         // Short, then recovered, then short again: a second event.
-        let mut l = learner();
+        let (mut l, t0) = covered_at_800();
         let mut n = 0;
-        let mut t = 0;
+        let mut t = t0;
         for phase in [0.10, 0.0, 0.10] {
             for _ in 0..60 {
                 let mut i = inp(t, 800, 1.0 - phase, 15.0);
@@ -627,6 +689,60 @@ mod tests {
             }
         }
         assert_eq!(n, 8);
+    }
+
+    #[test]
+    fn plateau_never_fires_on_uncovered_knots() {
+        // Idle-like level 111 and level 800, never learned, 15 % short for 1 s: the prior alone never fires (logs 346
+        // and 355 false-fired at idle).
+        for level in [111u16, 800] {
+            let mut l = learner();
+            let mut n = 0;
+            let mut t = 0;
+            while t < 1_000_000 {
+                let mut i = inp(t, level, 0.85, 15.0);
+                i.lifted = false;
+                n += l.update(&i).iter().flatten().count();
+                t += 5_000;
+            }
+            assert_eq!(n, 0, "level {level}");
+            assert!(!(0..4).any(|m| l.plateau(m)));
+        }
+        // Covered at the lower knot only (level 750 = knot 6 exactly) and short at 800 (knots 6 and 7): still none.
+        let mut l = learner();
+        let t = run(&mut l, 0, 600, |t| inp(t, 750, 1.0, 15.0));
+        assert!(l.covered(0, 6) && !l.covered(0, 7));
+        let mut n = 0;
+        let mut t = t;
+        for _ in 0..200 {
+            let mut i = inp(t, 800, 0.85, 15.0);
+            i.lifted = false;
+            n += l.update(&i).iter().flatten().count();
+            t += 5_000;
+        }
+        assert_eq!(n, 0);
+        // The same once both knots are covered: it fires (the control).
+        assert_eq!(plateau_run(0.15, 200, true).1, 4);
+    }
+
+    #[test]
+    fn last_sample_is_the_latest_learned_prediction_and_measurement() {
+        let mut l = learner();
+        assert_eq!(l.last_sample(0), (0.0, 0.0));
+        run(&mut l, 0, 40, |t| inp(t, 500, 1.1, 15.0));
+        let (pred, meas) = l.last_sample(0);
+        let w = 1.1 * 15.0 * prior().0[4];
+        assert!((meas - w).abs() < 1e-3, "{meas} vs {w}");
+        // The first learned sample sets an empty knot to it, so later predictions equal the measurement.
+        assert!((pred - w).abs() < 1e-2, "{pred}");
+        // The first learned sample's prediction is the prior's.
+        let mut l = learner();
+        let mut t = 0;
+        while l.learned[0] == 0 {
+            l.update(&inp(t, 500, 1.1, 15.0));
+            t += 5_000;
+        }
+        assert!((l.last_sample(0).0 - 15.0 * prior().0[4]).abs() < 1e-3, "{:?}", l.last_sample(0));
     }
 
     #[test]
