@@ -90,3 +90,4 @@ pub mod notch;
 pub mod guidance;
 pub mod hands_off;
 pub mod station;
+pub mod motor_learn;

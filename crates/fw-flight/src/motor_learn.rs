@@ -1,0 +1,681 @@
+//! Offline motor-map learner (design `perf-learn-20261127` section 1, milestone M1): per motor m the voltage-normalised
+//! speed map theta_m(L) = omega / V_pack (rad/s per volt) on 17 knots every 125 command levels over 0..=2000, learned
+//! from the ESC eRPM stream, plus a shadow estimate of K_F and the plateau detector.
+//!
+//! Pure and `no_std`; NOT wired into `step.rs` or the allocator (M3 puts it in shadow, M4 lets the allocator use it).
+//! The caller supplies time, the gate's command levels, the eRPM already converted to rad/s with its time stamp, the pack
+//! voltage and the flight-state flags. Units: rad/s, V, us, N.
+
+#![allow(missing_docs, clippy::indexing_slicing)] // fixed-size arrays; every index is bounded by KNOTS, 4 or HIST
+
+/// Knots over command levels 0..=2000.
+pub const KNOTS: usize = 17;
+/// Level spacing of the knots.
+pub const KNOT_STEP: u16 = 125;
+/// Highest level the map covers.
+pub const LEVEL_TOP: u16 = 2000;
+/// Voltage of the card's measured line (15.2-15.6 V), V.
+pub const CARD_LINE_V: f32 = 15.4;
+/// The vendor's full-throttle speed and its pack voltage (`marv.toml`): 2126 rad/s at 16.8 V.
+pub const VENDOR_SPEED: f32 = 2126.0;
+/// See `VENDOR_SPEED`.
+pub const VENDOR_V: f32 = 16.8;
+/// Up to this level the prior is the card line unchanged; above it the derated lower of line and vendor figure.
+pub const PRIOR_KNEE_LEVEL: u16 = 615;
+/// The derate above the knee.
+pub const PRIOR_DERATE: f32 = 0.9;
+/// ESC samples per second the weights are counted in (every 4th step at 803 Hz).
+pub const ESC_HZ: f32 = 201.0;
+/// Weight cap, about 30 s of ESC samples: forgetting factor lambda = 1 - 1/W_CAP on an excited knot.
+pub const W_CAP: f32 = 30.0 * ESC_HZ;
+/// A knot is covered at this weight (1 s of ESC samples).
+pub const W_COVERED: f32 = 200.0;
+/// eRPM older than this does not learn and does not feed the plateau check, us.
+pub const ERPM_FRESH_US: u64 = 10_000;
+/// The command must stay within `STEADY_BAND` levels over `STEADY_US`.
+pub const STEADY_BAND: u16 = 20;
+/// See `STEADY_BAND`, us.
+pub const STEADY_US: u64 = 60_000;
+/// Measured / predicted speed accepted for learning (rejects the glitch eRPMs).
+pub const RATIO_MIN: f32 = 0.5;
+/// See `RATIO_MIN`.
+pub const RATIO_MAX: f32 = 1.5;
+/// Each knot stays inside [CLAMP_LO, CLAMP_HI] x its prior.
+pub const CLAMP_LO: f32 = 0.7;
+/// See `CLAMP_LO`.
+pub const CLAMP_HI: f32 = 1.15;
+/// A motor whose map differs from the mean of the others by more than this fraction is faulted.
+pub const FAULT_FRAC: f32 = 0.15;
+/// Plateau: speed this fraction below prediction ...
+pub const PLATEAU_SHORT: f32 = 0.08;
+/// ... for longer than this, us, with fresh eRPM.
+pub const PLATEAU_US: u64 = 100_000;
+/// K_F shadow low-pass time constant, s.
+pub const KF_TAU_S: f32 = 10.0;
+/// K_F shadow bound around the card value (the measured spread, `marv.toml`).
+pub const KF_BOUND: f32 = 0.12;
+
+const HIST: usize = 128;
+
+/// The card's prior map, rad/s per volt at each knot.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Prior(pub [f32; KNOTS]);
+
+impl Prior {
+    /// From the card's line `w = a + b * level` (measured at `CARD_LINE_V`): the line / 15.4 V up to level 615; above,
+    /// min(line / 15.4 V, 2126 / 16.8 V) derated 10 %.
+    pub fn from_line(a: f32, b: f32) -> Prior {
+        let mut k = [0.0; KNOTS];
+        for (i, v) in k.iter_mut().enumerate() {
+            let level = (i as u16 * KNOT_STEP) as f32;
+            let line = (a + b * level) / CARD_LINE_V;
+            *v = if (i as u16 * KNOT_STEP) <= PRIOR_KNEE_LEVEL {
+                line
+            } else {
+                PRIOR_DERATE * line.min(VENDOR_SPEED / VENDOR_V)
+            };
+        }
+        Prior(k)
+    }
+
+    /// From the vehicle card's own constants (the line through (LEVEL_MIN, SPEED_AT_LEVEL_MIN) and (LEVEL_MAX,
+    /// MAX_ROTOR_SPEED), as `alloc.rs` reads it).
+    pub fn card() -> Prior {
+        use marv_card::{LEVEL_MAX, LEVEL_MIN, MAX_ROTOR_SPEED, SPEED_AT_LEVEL_MIN};
+        let (l0, l1) = (f32::from(LEVEL_MIN), f32::from(LEVEL_MAX));
+        let b = (MAX_ROTOR_SPEED - SPEED_AT_LEVEL_MIN) / (l1 - l0);
+        Prior::from_line(SPEED_AT_LEVEL_MIN - b * l0, b)
+    }
+}
+
+/// Knot index and weight of the upper knot for `level`: phi = [1 - a, a] on knots k, k + 1.
+pub fn hat(level: u16) -> (usize, f32) {
+    let l = level.min(LEVEL_TOP);
+    let k = usize::from(l / KNOT_STEP).min(KNOTS - 2);
+    (k, (f32::from(l) - (k as u16 * KNOT_STEP) as f32) / f32::from(KNOT_STEP))
+}
+
+/// One call's inputs. The command is the gate's `MOT.C`, not the allocator's `A`.
+#[derive(Clone, Copy, Debug)]
+pub struct Inputs {
+    /// Time of this call, us.
+    pub t_us: u64,
+    /// Gate command level by DShot line (0 = Stop).
+    pub cmd: [u16; 4],
+    /// Rotor speed from the latest eRPM by line, rad/s.
+    pub omega: [f32; 4],
+    /// Time stamp of that eRPM, us.
+    pub omega_t_us: [u64; 4],
+    /// True once per new eRPM sample of the line (each counts as one sample of weight).
+    pub new_omega: [bool; 4],
+    /// Pack voltage, V, and whether the reading is valid.
+    pub volts: f32,
+    pub volts_valid: bool,
+    /// Armed and lifted (the firmware's low mark).
+    pub lifted: bool,
+    pub blind: bool,
+    pub touchdown: bool,
+    /// The hover learner's condition (step.rs 1449-1465: not saturated, vertical speed < 0.6 m/s, roll and pitch within
+    /// 5 deg); used only for the K_F shadow.
+    pub hover_ok: bool,
+}
+
+/// A plateau: the motor ran more than 8 % below prediction for more than 100 ms with fresh eRPM.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlateauEvent {
+    pub motor: usize,
+    pub t_us: u64,
+    pub level: u16,
+    pub omega: f32,
+    pub predicted: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Motor {
+    theta: [f32; KNOTS],
+    w: [f32; KNOTS],
+    hist: [(u64, u16); HIST],
+    hist_n: usize,
+    hist_head: usize,
+    short_since: Option<u64>,
+    plateau: bool,
+}
+
+/// The learner.
+#[derive(Clone, Debug)]
+pub struct Learner {
+    prior: Prior,
+    m: [Motor; 4],
+    kf_card: f32,
+    mg_n: f32,
+    kf_hat: f32,
+    last_t_us: Option<u64>,
+    /// Samples learned per motor (for reports).
+    pub learned: [u32; 4],
+}
+
+impl Learner {
+    /// `kf_card` N/(rad/s)^2 and `mg_n` N for the K_F shadow.
+    pub fn new(prior: Prior, kf_card: f32, mg_n: f32) -> Learner {
+        let m = Motor {
+            theta: prior.0,
+            w: [0.0; KNOTS],
+            hist: [(0, 0); HIST],
+            hist_n: 0,
+            hist_head: 0,
+            short_since: None,
+            plateau: false,
+        };
+        Learner { prior, m: [m; 4], kf_card, mg_n, kf_hat: kf_card, last_t_us: None, learned: [0; 4] }
+    }
+
+    pub fn prior(&self) -> &Prior {
+        &self.prior
+    }
+
+    /// Motor `m`'s knots, rad/s per volt.
+    pub fn theta(&self, m: usize) -> &[f32; KNOTS] {
+        &self.m[m].theta
+    }
+
+    /// Motor `m`'s knot weights (samples).
+    pub fn weights(&self, m: usize) -> &[f32; KNOTS] {
+        &self.m[m].w
+    }
+
+    /// theta_m(level), rad/s per volt (piecewise linear).
+    pub fn theta_at(&self, m: usize, level: u16) -> f32 {
+        let (k, a) = hat(level);
+        let t = &self.m[m].theta;
+        (1.0 - a) * t[k] + a * t[k + 1]
+    }
+
+    /// Predicted speed at `level` and pack voltage `volts`, rad/s.
+    pub fn predict(&self, m: usize, level: u16, volts: f32) -> f32 {
+        volts * self.theta_at(m, level)
+    }
+
+    /// Knot `k` of motor `m` is covered (weight at least 200 samples).
+    pub fn covered(&self, m: usize, k: usize) -> bool {
+        self.m[m].w[k] >= W_COVERED
+    }
+
+    /// The level of the highest covered knot of motor `m`, if any.
+    pub fn highest_covered_level(&self, m: usize) -> Option<u16> {
+        (0..KNOTS).rev().find(|&k| self.covered(m, k)).map(|k| k as u16 * KNOT_STEP)
+    }
+
+    /// Shadow K_F, N/(rad/s)^2.
+    pub fn kf_hat(&self) -> f32 {
+        self.kf_hat
+    }
+
+    /// The per-motor fault: the mean over knots covered by motor `m` and at least one other motor of
+    /// |theta_m - mean of the covered others| / mean, above 15 %. A faulted motor's map is not adopted.
+    pub fn fault(&self, m: usize) -> bool {
+        let (mut sum, mut n) = (0.0f32, 0u32);
+        for k in 0..KNOTS {
+            if !self.covered(m, k) {
+                continue;
+            }
+            let (mut s, mut c) = (0.0f32, 0u32);
+            for o in (0..4).filter(|&o| o != m) {
+                if self.covered(o, k) {
+                    s += self.m[o].theta[k];
+                    c += 1;
+                }
+            }
+            if c > 0 {
+                let mean = s / c as f32;
+                sum += (self.m[m].theta[k] - mean).abs() / mean;
+                n += 1;
+            }
+        }
+        n > 0 && sum / n as f32 > FAULT_FRAC
+    }
+
+    /// The map of motor `m` to adopt: its learned knots, or the prior when it is faulted.
+    pub fn adopted(&self, m: usize) -> [f32; KNOTS] {
+        if self.fault(m) { self.prior.0 } else { self.m[m].theta }
+    }
+
+    fn steady(&self, m: usize, now: u64) -> bool {
+        let mo = &self.m[m];
+        let (mut lo, mut hi, mut spans) = (u16::MAX, 0u16, false);
+        for i in 0..mo.hist_n {
+            let (t, c) = mo.hist[i];
+            let age = now.saturating_sub(t);
+            if age <= STEADY_US {
+                lo = lo.min(c);
+                hi = hi.max(c);
+            }
+            if age >= STEADY_US {
+                spans = true;
+            }
+        }
+        spans && hi >= lo && hi - lo <= STEADY_BAND
+    }
+
+    /// One call. Learns from each line's new eRPM sample that passes the gates, runs the plateau check, updates the K_F
+    /// shadow. Returns the plateau events that began at this call.
+    pub fn update(&mut self, inp: &Inputs) -> [Option<PlateauEvent>; 4] {
+        let now = inp.t_us;
+        let mut events = [None; 4];
+        for m in 0..4 {
+            let mo = &mut self.m[m];
+            mo.hist[mo.hist_head] = (now, inp.cmd[m]);
+            mo.hist_head = (mo.hist_head + 1) % HIST;
+            mo.hist_n = (mo.hist_n + 1).min(HIST);
+        }
+        let fresh = |m: usize| now.saturating_sub(inp.omega_t_us[m]) < ERPM_FRESH_US && inp.omega[m] > 0.0;
+        for m in 0..4 {
+            let c = inp.cmd[m];
+            if c == 0 || !inp.volts_valid || !fresh(m) {
+                self.m[m].short_since = None;
+                continue;
+            }
+            let pred = self.predict(m, c, inp.volts);
+            let ratio = inp.omega[m] / pred;
+            if !(RATIO_MIN..=RATIO_MAX).contains(&ratio) {
+                self.m[m].short_since = None;
+                continue;
+            }
+            // Plateau: more than 8 % short of the prediction for more than 100 ms.
+            let mo = &mut self.m[m];
+            if ratio < 1.0 - PLATEAU_SHORT {
+                let since = *mo.short_since.get_or_insert(now);
+                if now - since > PLATEAU_US && !mo.plateau {
+                    mo.plateau = true;
+                    events[m] = Some(PlateauEvent { motor: m, t_us: now, level: c, omega: inp.omega[m], predicted: pred });
+                }
+            } else {
+                mo.short_since = None;
+                mo.plateau = false;
+            }
+            // Learning gates.
+            if inp.new_omega[m] && inp.lifted && !inp.blind && !inp.touchdown && self.steady(m, now) {
+                self.learn(m, c, inp.omega[m] / inp.volts);
+            }
+        }
+        self.kf_step(inp, now);
+        events
+    }
+
+    fn learn(&mut self, m: usize, level: u16, y: f32) {
+        let (k, a) = hat(level);
+        let phi = [1.0 - a, a];
+        let mo = &mut self.m[m];
+        let lambda = 1.0 - 1.0 / W_CAP;
+        let err = y - (phi[0] * mo.theta[k] + phi[1] * mo.theta[k + 1]);
+        for (j, &p) in phi.iter().enumerate() {
+            if p <= 0.0 {
+                continue;
+            }
+            let i = k + j;
+            mo.w[i] = lambda * mo.w[i] + p;
+            mo.theta[i] += p / mo.w[i] * err;
+        }
+        // Clamp each touched knot to [0.7, 1.15] x prior and keep theta non-decreasing against its neighbours.
+        for (j, &p) in phi.iter().enumerate() {
+            if p <= 0.0 {
+                continue;
+            }
+            let i = k + j;
+            let mut v = mo.theta[i].clamp(CLAMP_LO * self.prior.0[i], CLAMP_HI * self.prior.0[i]);
+            if i > 0 {
+                v = v.max(mo.theta[i - 1]);
+            }
+            if i + 1 < KNOTS {
+                v = v.min(mo.theta[i + 1]);
+            }
+            mo.theta[i] = v;
+        }
+        self.learned[m] += 1;
+    }
+
+    fn kf_step(&mut self, inp: &Inputs, now: u64) {
+        let dt = self.last_t_us.map_or(0.0, |t| now.saturating_sub(t) as f32 * 1e-6);
+        self.last_t_us = Some(now);
+        let all = (0..4).all(|m| now.saturating_sub(inp.omega_t_us[m]) < ERPM_FRESH_US && inp.omega[m] > 0.0);
+        if !(all && inp.lifted && !inp.blind && !inp.touchdown && inp.hover_ok && dt > 0.0 && dt < 0.1) {
+            return;
+        }
+        let s: f32 = inp.omega.iter().map(|w| w * w).sum();
+        let raw = self.mg_n / s;
+        let (lo, hi) = (self.kf_card * (1.0 - KF_BOUND), self.kf_card * (1.0 + KF_BOUND));
+        let alpha = dt / (KF_TAU_S + dt);
+        self.kf_hat = (self.kf_hat + alpha * (raw - self.kf_hat)).clamp(lo, hi);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const A: f32 = 93.6;
+    const B: f32 = 1.2064;
+
+    fn prior() -> Prior {
+        Prior::from_line(A, B)
+    }
+
+    fn learner() -> Learner {
+        Learner::new(prior(), 4.04e-6, 8.966)
+    }
+
+    /// A steady input: all four lines at `level`, eRPM `ratio` x the prior prediction at `volts`, new each call.
+    fn inp(t_us: u64, level: u16, ratio: f32, volts: f32) -> Inputs {
+        let w = ratio * volts * Learner::new(prior(), 1.0, 1.0).theta_at(0, level);
+        Inputs {
+            t_us,
+            cmd: [level; 4],
+            omega: [w; 4],
+            omega_t_us: [t_us; 4],
+            new_omega: [true; 4],
+            volts,
+            volts_valid: true,
+            lifted: true,
+            blind: false,
+            touchdown: false,
+            hover_ok: true,
+        }
+    }
+
+    /// Runs `n` calls 5 ms apart from `t0`; returns the next time.
+    fn run(l: &mut Learner, t0: u64, n: u32, f: impl Fn(u64) -> Inputs) -> u64 {
+        let mut t = t0;
+        for _ in 0..n {
+            l.update(&f(t));
+            t += 5_000;
+        }
+        t
+    }
+
+    #[test]
+    fn prior_shape() {
+        let p = prior().0;
+        // line / 15.4 V up to the knee.
+        assert!((p[4] - (A + B * 500.0) / 15.4).abs() < 1e-4);
+        // above it: derated, capped by the vendor figure (line at 2000 = 2506 > 2126 at 16.8 V).
+        assert!((p[16] - 0.9 * 2126.0 / 16.8).abs() < 1e-3);
+        assert!((p[5] - 0.9 * (A + B * 625.0) / 15.4).abs() < 1e-4);
+        assert!(p.windows(2).all(|w| w[1] >= w[0]), "monotone");
+    }
+
+    #[test]
+    fn hat_weights() {
+        assert_eq!(hat(0), (0, 0.0));
+        assert_eq!(hat(125), (1, 0.0));
+        let (k, a) = hat(300);
+        assert_eq!(k, 2);
+        assert!((a - 0.4).abs() < 1e-6);
+        assert_eq!(hat(2000), (15, 1.0));
+        assert_eq!(hat(5000), (15, 1.0));
+    }
+
+    #[test]
+    fn learns_the_voltage_normalised_speed() {
+        // True theta is 1.1 x prior at level 500 (a knot), at 15 V and again at 16 V: both give the same theta.
+        let mut l = learner();
+        let t = run(&mut l, 0, 100, |t| inp(t, 500, 1.1, 15.0));
+        run(&mut l, t, 400, |t| inp(t, 500, 1.1, 16.0));
+        let want = 1.1 * prior().0[4];
+        assert!((l.theta(0)[4] - want).abs() < 0.01 * want, "{} vs {want}", l.theta(0)[4]);
+        assert!(l.covered(0, 4));
+        assert_eq!(l.highest_covered_level(0), Some(500));
+        assert!(!l.covered(0, 5));
+    }
+
+    #[test]
+    fn untouched_knots_keep_what_they_learned() {
+        let mut l = learner();
+        let t = run(&mut l, 0, 300, |t| inp(t, 500, 1.1, 15.0));
+        let before = l.theta(0)[4];
+        let w = l.weights(0)[4];
+        // 40 s at a different level: knot 4 is not excited, so neither weight nor value moves.
+        run(&mut l, t, 8000, |t| inp(t, 250, 1.0, 15.0));
+        assert_eq!(l.theta(0)[4], before);
+        assert_eq!(l.weights(0)[4], w);
+    }
+
+    #[test]
+    fn weight_is_capped_and_the_map_can_adapt() {
+        let mut l = learner();
+        let t = run(&mut l, 0, 20000, |t| inp(t, 500, 1.1, 15.0));
+        let w = l.weights(0)[4];
+        assert!(w <= W_CAP + 1.0 && w > 0.95 * W_CAP, "{w}");
+        run(&mut l, t, 20000, |t| inp(t, 500, 1.0, 15.0));
+        let want = prior().0[4];
+        assert!((l.theta(0)[4] - want).abs() < 0.02 * want, "{} vs {want}", l.theta(0)[4]);
+    }
+
+    #[test]
+    fn coverage_needs_200_samples() {
+        let mut l = learner();
+        run(&mut l, 0, 100, |t| inp(t, 500, 1.0, 15.0));
+        // The first 12 calls fill the 60 ms steady window; the knot is not covered at 99 samples.
+        assert!(!l.covered(0, 4));
+        run(&mut l, 500_000, 120, |t| inp(t, 500, 1.0, 15.0));
+        assert!(l.covered(0, 4));
+    }
+
+    fn learned_after(f: impl Fn(u64) -> Inputs, n: u32) -> u32 {
+        let mut l = learner();
+        run(&mut l, 0, n, f);
+        l.learned[0]
+    }
+
+    #[test]
+    fn gate_requires_the_flight_state() {
+        assert!(learned_after(|t| inp(t, 500, 1.0, 15.0), 100) > 50);
+        assert_eq!(learned_after(|t| Inputs { lifted: false, ..inp(t, 500, 1.0, 15.0) }, 100), 0);
+        assert_eq!(learned_after(|t| Inputs { blind: true, ..inp(t, 500, 1.0, 15.0) }, 100), 0);
+        assert_eq!(learned_after(|t| Inputs { touchdown: true, ..inp(t, 500, 1.0, 15.0) }, 100), 0);
+        assert_eq!(learned_after(|t| Inputs { volts_valid: false, ..inp(t, 500, 1.0, 15.0) }, 100), 0);
+        assert_eq!(learned_after(|t| Inputs { new_omega: [false; 4], ..inp(t, 500, 1.0, 15.0) }, 100), 0);
+    }
+
+    #[test]
+    fn gate_requires_fresh_erpm() {
+        // The eRPM stamp is 12 ms behind the call.
+        let n = learned_after(|t| Inputs { omega_t_us: [t.saturating_sub(12_000); 4], ..inp(t, 500, 1.0, 15.0) }, 100);
+        assert_eq!(n, 0);
+        let n = learned_after(|t| Inputs { omega_t_us: [t.saturating_sub(9_000); 4], ..inp(t, 500, 1.0, 15.0) }, 100);
+        assert!(n > 50);
+    }
+
+    #[test]
+    fn gate_requires_a_steady_command() {
+        // A command moving 30 levels per 5 ms never stays within 20 over 60 ms.
+        let mut l = learner();
+        let mut t = 0;
+        for i in 0..200u32 {
+            let lvl = 400 + (i % 2) as u16 * 40;
+            l.update(&inp(t, lvl, 1.0, 15.0));
+            t += 5_000;
+        }
+        assert_eq!(l.learned[0], 0);
+        // Steady within the band: learns, but only once 60 ms of history exist.
+        let mut l = learner();
+        let mut t = 0;
+        for i in 0..200u32 {
+            l.update(&inp(t, 500 + (i % 2) as u16 * 15, 1.0, 15.0));
+            t += 5_000;
+        }
+        assert!(l.learned[0] > 150, "{}", l.learned[0]);
+        // The first 60 ms are not learned.
+        let mut l = learner();
+        run(&mut l, 0, 12, |t| inp(t, 500, 1.0, 15.0));
+        assert_eq!(l.learned[0], 0);
+    }
+
+    #[test]
+    fn gate_rejects_glitch_erpm() {
+        // 689655 eRPM = 9850 rad/s; here a 3x and a 0.4x sample.
+        assert_eq!(learned_after(|t| inp(t, 500, 3.0, 15.0), 100), 0);
+        assert_eq!(learned_after(|t| inp(t, 500, 0.4, 15.0), 100), 0);
+        assert!(learned_after(|t| inp(t, 500, 1.4, 15.0), 100) > 50);
+        assert!(learned_after(|t| inp(t, 500, 0.6, 15.0), 100) > 50);
+    }
+
+    #[test]
+    fn theta_is_clamped_to_the_prior_band() {
+        let mut l = learner();
+        run(&mut l, 0, 2000, |t| inp(t, 250, 1.4, 15.0));
+        assert!((l.theta(0)[2] - 1.15 * prior().0[2]).abs() < 1e-3);
+        let mut l = learner();
+        run(&mut l, 0, 2000, |t| inp(t, 250, 0.6, 15.0));
+        assert!((l.theta(0)[2] - 0.7 * prior().0[2]).abs() < 1e-3);
+    }
+
+    #[test]
+    fn theta_stays_monotone() {
+        // Learn a high knot at level 500 (+14 %), then the knot below at level 375 pushed up by data above its neighbour.
+        let mut l = learner();
+        let t = run(&mut l, 0, 3000, |t| inp(t, 375, 0.75, 15.0));
+        // The knot above (500) is at its prior; knot 3 may not exceed it.
+        let t = run(&mut l, t, 3000, |t| inp(t, 375, 1.4, 15.0));
+        let _ = t;
+        let th = l.theta(0);
+        assert!(th.windows(2).all(|w| w[1] >= w[0] - 1e-6), "{th:?}");
+        assert!(th[3] <= th[4] + 1e-6);
+    }
+
+    #[test]
+    fn deviant_motor_is_faulted_and_not_adopted() {
+        let mut l = learner();
+        let mut t = 0;
+        // Motors 0-2 at the prior, motor 3 at 1.14 x: 0.14 against the mean of the others, but with three others it is
+        // below 15 %. Use 1.15 (the clamp) against others at 0.8 x: deviation 0.44.
+        for _ in 0..1000 {
+            let mut i = inp(t, 500, 1.0, 15.0);
+            let w0 = i.omega[0];
+            i.omega = [0.8 * w0, 0.8 * w0, 0.8 * w0, 1.15 * w0];
+            l.update(&i);
+            t += 5_000;
+        }
+        assert!(l.fault(3));
+        assert!(!l.fault(0));
+        assert_eq!(l.adopted(3), l.prior().0);
+        assert_eq!(l.adopted(0), *l.theta(0));
+        // All alike: no fault.
+        let mut l = learner();
+        run(&mut l, 0, 1000, |t| inp(t, 500, 1.05, 15.0));
+        assert!((0..4).all(|m| !l.fault(m)));
+    }
+
+    /// Runs the plateau input: 8 % or more short of prediction for `ms`.
+    fn plateau_run(short: f32, ms: u64, fresh: bool) -> ([Option<PlateauEvent>; 8], usize) {
+        let mut l = learner();
+        let mut ev = [None; 8];
+        let mut n = 0;
+        let mut t = 0;
+        while t <= ms * 1000 {
+            let mut i = inp(t, 800, 1.0 - short, 15.0);
+            i.lifted = false; // the plateau check does not need learning's flags
+            if !fresh {
+                i.omega_t_us = [0; 4];
+            }
+            for e in l.update(&i).into_iter().flatten() {
+                ev[n] = Some(e);
+                n += 1;
+            }
+            t += 5_000;
+        }
+        (ev, n)
+    }
+
+    #[test]
+    fn plateau_needs_a_short_speed_for_over_100_ms() {
+        assert_eq!(plateau_run(0.10, 90, true).1, 0);
+        let (ev, n) = plateau_run(0.10, 150, true);
+        assert_eq!(n, 4, "one event per motor, once");
+        let e0 = ev[0].unwrap();
+        assert_eq!(e0.level, 800);
+        assert!(e0.omega < 0.91 * e0.predicted);
+        // 5 % short is not a plateau.
+        assert_eq!(plateau_run(0.05, 400, true).1, 0);
+    }
+
+    #[test]
+    fn plateau_is_not_the_command_above_the_covered_range() {
+        // Command at level 1800, never learned, speed exactly as predicted: no plateau.
+        let mut l = learner();
+        let mut t = 0;
+        let mut n = 0;
+        while t < 1_000_000 {
+            n += l.update(&inp(t, 1800, 1.0, 15.0)).iter().flatten().count();
+            t += 5_000;
+        }
+        assert_eq!(n, 0);
+        assert!(l.highest_covered_level(0).is_none() || l.highest_covered_level(0) < Some(1800));
+    }
+
+    #[test]
+    fn plateau_stops_with_stale_erpm_and_recovers() {
+        assert_eq!(plateau_run(0.10, 400, false).1, 0);
+        // Short, then recovered, then short again: a second event.
+        let mut l = learner();
+        let mut n = 0;
+        let mut t = 0;
+        for phase in [0.10, 0.0, 0.10] {
+            for _ in 0..60 {
+                let mut i = inp(t, 800, 1.0 - phase, 15.0);
+                i.lifted = false;
+                n += l.update(&i).iter().flatten().count();
+                t += 5_000;
+            }
+        }
+        assert_eq!(n, 8);
+    }
+
+    #[test]
+    fn plateau_ignores_glitch_samples() {
+        // 0.4 x prediction is a dropout/glitch, not a plateau.
+        assert_eq!(plateau_run(0.6, 400, true).1, 0);
+    }
+
+    #[test]
+    fn kf_shadow_follows_hover_and_is_bounded() {
+        let kf = 4.04e-6_f32;
+        let mut l = Learner::new(prior(), kf, 8.966);
+        // True K_F 5 % high: sum w^2 = mg / (1.05 kf), four equal rotors.
+        let w = libm::sqrtf(8.966 / (1.05 * kf) / 4.0);
+        let mut t = 0;
+        for _ in 0..8000 {
+            let mut i = inp(t, 500, 1.0, 15.0);
+            i.omega = [w; 4];
+            l.update(&i);
+            t += 5_000;
+        }
+        assert!((l.kf_hat() - 1.05 * kf).abs() < 0.01 * kf, "{}", l.kf_hat());
+        // 30 % high is held at +12 %.
+        let mut l = Learner::new(prior(), kf, 8.966);
+        let w = libm::sqrtf(8.966 / (1.3 * kf) / 4.0);
+        let mut t = 0;
+        for _ in 0..20000 {
+            let mut i = inp(t, 500, 1.0, 15.0);
+            i.omega = [w; 4];
+            l.update(&i);
+            t += 5_000;
+        }
+        assert!((l.kf_hat() - 1.12 * kf).abs() < 1e-3 * kf);
+        // Not in the hover condition: unchanged.
+        let mut l = Learner::new(prior(), kf, 8.966);
+        let mut t = 0;
+        for _ in 0..2000 {
+            let mut i = inp(t, 500, 1.0, 15.0);
+            i.omega = [w; 4];
+            i.hover_ok = false;
+            l.update(&i);
+            t += 5_000;
+        }
+        assert_eq!(l.kf_hat(), kf);
+    }
+
+    #[test]
+    fn card_prior_matches_the_line() {
+        let p = Prior::card().0;
+        assert!((p[4] - (93.6 + 1.2064 * 500.0) / 15.4).abs() < 0.05, "{}", p[4]);
+    }
+}
