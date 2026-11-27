@@ -31,8 +31,8 @@ pub const COVERED_COUNT: i32 = 8;
 /// units of 0.01 rad/s per volt, rounded, at least 1, in bits 0-15, the coverage count floor(weight / `COUNT_UNIT`), at
 /// most 255, in bits 16-23. Never 0, the "nothing" value.
 pub fn pack(theta: f32, w: f32) -> i32 {
-    let centi = (theta * 100.0 + 0.5).max(1.0).min(65_535.0) as u32;
-    let count = (w / COUNT_UNIT).max(0.0).min(COUNT_MAX) as u32;
+    let centi = (theta * 100.0 + 0.5).clamp(1.0, 65_535.0) as u32;
+    let count = (w / COUNT_UNIT).clamp(0.0, COUNT_MAX) as u32;
     (centi | count << 16) as i32
 }
 
@@ -49,8 +49,8 @@ const HALF_COUNT_MAX: f32 = 15.0;
 /// Knot `theta` (rad/s per volt) of weight `w` against its card prior `prior` as a saved half-word (never 0).
 pub fn half(theta: f32, w: f32, prior: f32) -> u16 {
     let f = (theta / prior - CLAMP_LO) / (CLAMP_HI - CLAMP_LO);
-    let code = (f * (CODE_MAX - 1.0) + 1.5).max(1.0).min(CODE_MAX) as u16;
-    let count = (w / W_COVERED).max(0.0).min(HALF_COUNT_MAX) as u16;
+    let code = (f * (CODE_MAX - 1.0) + 1.5).clamp(1.0, CODE_MAX) as u16;
+    let count = (w / W_COVERED).clamp(0.0, HALF_COUNT_MAX) as u16;
     code | count << 12
 }
 
