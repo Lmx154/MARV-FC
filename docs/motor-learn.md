@@ -35,7 +35,8 @@ the WARNING `LRN saved map ignored: <schema version | card changed | knot out of
 **Save.** Only disarmed. The live map's covered knots (weight >= 200 samples) replace the saved ones; uncovered knots
 keep the saved value or the prior; a stored map that is not usable is not carried over. Then the one flash save
 (`MAV_CMD_PREFLIGHT_STORAGE` path, read-back verified). The save writes every non-default parameter, so any unsaved
-parameter change is saved with it.
+parameter change is saved with it. `param reset-all` also resets the `LRN_*` parameters (to 0, the card prior), and a
+`param save` after it erases the saved map; save the map again with `learn save` after a reset-all if it should be kept.
 
 ## Station commands: `MAV_CMD_USER_1` (31010)
 
