@@ -287,18 +287,25 @@ struct Running {
     result: Option<CommandOutcome>,
     /// The origin link is lost: no ACK is owed, the books are freed when the action ends.
     orphan: bool,
+    /// The admission's number ([`ActionBook::saver_job`]): a result for another number is stale ([`ActionBook::finish_job`]).
+    generation: u32,
 }
 
 /// The books of the one long action that may run at a time, firmware-wide.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ActionBook {
     slot: Option<Running>,
+    /// The number of the last admission (wrapping).
+    generation: u32,
 }
 
 impl ActionBook {
     /// Empty books: nothing runs.
     pub const fn new() -> Self {
-        Self { slot: None }
+        Self {
+            slot: None,
+            generation: 0,
+        }
     }
 
     /// The action that is running (not yet ended), if any.
@@ -397,6 +404,7 @@ impl ActionBook {
         if armed {
             return Decision::plain(MavResult::MAV_RESULT_TEMPORARILY_REJECTED);
         }
+        self.generation = self.generation.wrapping_add(1);
         self.slot = Some(Running {
             action,
             command: req.command,
@@ -408,6 +416,7 @@ impl ActionBook {
             next_progress_ms: now_ms.saturating_add(PROGRESS_PERIOD_MS),
             result: None,
             orphan: false,
+            generation: self.generation,
         });
         Decision {
             outcome: CommandOutcome::in_progress(0),
@@ -417,15 +426,20 @@ impl ActionBook {
     }
 
     /// The action the flash saver task runs on a wake at `now_ms`: the running action (its time limit applied first)
-    /// when it is a save, a reload, a learn save or a learn clear; `None` for a stale or expired wake.
-    pub fn saver_job(&mut self, now_ms: u64) -> Option<Action> {
+    /// when it is a save, a reload, a learn save or a learn clear, with its admission's number for [`ActionBook::finish_job`];
+    /// `None` for a stale or expired wake.
+    pub fn saver_job(&mut self, now_ms: u64) -> Option<(Action, u32)> {
         self.expire(now_ms);
-        self.running().filter(|a| {
-            matches!(
-                a,
-                Action::StorageSave | Action::StorageReload | Action::LearnSave | Action::LearnClear
-            )
-        })
+        self.slot
+            .as_ref()
+            .filter(|r| r.result.is_none())
+            .filter(|r| {
+                matches!(
+                    r.action,
+                    Action::StorageSave | Action::StorageReload | Action::LearnSave | Action::LearnClear
+                )
+            })
+            .map(|r| (r.action, r.generation))
     }
 
     fn cancel(&mut self) -> Decision {
@@ -458,10 +472,23 @@ impl ActionBook {
 
     /// [`ActionBook::finish`] with the whole final answer: its `result_param2` goes out in the final ACK.
     pub fn finish_outcome(&mut self, now_ms: u64, outcome: CommandOutcome) -> bool {
+        self.finish_if(now_ms, None, outcome)
+    }
+
+    /// The flash saver's end of the job [`ActionBook::saver_job`] gave it: ignored (false) unless the action in the books is
+    /// still that admission (`generation`), so a result that outlived its entry (time limit, ACK delivered, another action
+    /// admitted) cannot end the next one.
+    pub fn finish_job(&mut self, now_ms: u64, generation: u32, outcome: CommandOutcome) -> bool {
+        self.finish_if(now_ms, Some(generation), outcome)
+    }
+
+    fn finish_if(&mut self, now_ms: u64, generation: Option<u32>, outcome: CommandOutcome) -> bool {
         self.expire(now_ms);
         match self.slot.as_mut() {
             Some(run)
-                if run.result.is_none() && outcome.result != MavResult::MAV_RESULT_IN_PROGRESS =>
+                if run.result.is_none()
+                    && generation.is_none_or(|g| g == run.generation)
+                    && outcome.result != MavResult::MAV_RESULT_IN_PROGRESS =>
             {
                 run.result = Some(outcome);
                 self.reap();
@@ -1191,11 +1218,41 @@ mod tests {
         );
     }
 
+    /// I4 review: a saver result that outlived its entry (time limit, final ACK delivered, a new action admitted) must not
+    /// end the new entry; on caf7a84 `finish_outcome` ended whichever action was in the books.
+    #[test]
+    fn stale_saver_result_does_not_finish_the_next_action() {
+        let mut b = ActionBook::new();
+        admit(&mut b, &req(STO, SAVE, GCS), false, false, 1_000);
+        let (action, old) = b.saver_job(1_010).expect("the save is the job");
+        assert_eq!(action, Action::StorageSave);
+        // The save runs past its limit: the books end it FAILED and the final ACK goes out.
+        assert_eq!(b.tick(1_000 + STORAGE_MAX_MS), Some(Action::StorageSave));
+        assert_eq!(
+            b.next_ack(0, 1_000 + STORAGE_MAX_MS).map(|a| a.outcome.result),
+            Some(MavResult::MAV_RESULT_FAILED)
+        );
+        // A new save is admitted and its saver job taken.
+        let t = 1_000 + STORAGE_MAX_MS + 5;
+        let d = admit(&mut b, &req(STO, SAVE, OTHER), false, false, t);
+        assert_eq!(d.effect, Effect::Start(Action::StorageSave));
+        let (_, new) = b.saver_job(t).expect("the new save is the job");
+        assert_ne!(new, old);
+        // The old save's late result: ignored, the new save still runs.
+        assert!(!b.finish_job(t + 1, old, CommandOutcome::new(MavResult::MAV_RESULT_ACCEPTED)));
+        assert_eq!(b.running(), Some(Action::StorageSave));
+        assert_eq!(b.next_ack(0, t + 1), None, "no final ACK for the new save");
+        // Its own result ends it.
+        let fin = CommandOutcome::new(MavResult::MAV_RESULT_FAILED);
+        assert!(b.finish_job(t + 2, new, fin));
+        assert_eq!(b.next_ack(0, t + 2).map(|a| (a.target, a.outcome)), Some((OTHER, fin)));
+    }
+
     /// S3: the flash saver acts only on the running action of the books; a stale or expired wake finds nothing.
     #[test]
     fn s3_saver_job_ignores_stale_and_expired_wakes() {
         let mut b = ActionBook::new();
-        assert_eq!(b.saver_job(0), None);
+        assert_eq!(b.saver_job(0).map(|j| j.0), None);
         // Each of the four saver actions is the job while it runs.
         let jobs = [
             (Action::StorageSave, req(STO, SAVE, GCS)),
@@ -1207,19 +1264,19 @@ mod tests {
             let mut b = ActionBook::new();
             let d = b.admit_action(action, &r, 0, false, 500);
             assert_eq!(d.effect, Effect::Start(action));
-            assert_eq!(b.saver_job(510), Some(action));
-            assert_eq!(b.saver_job(510), Some(action), "a second wake while it runs sees the same job");
+            assert_eq!(b.saver_job(510).map(|j| j.0), Some(action));
+            assert_eq!(b.saver_job(510).map(|j| j.0), Some(action), "a second wake while it runs sees the same job");
             // Ended, final ACK still owed: a stale wake does nothing.
             assert!(b.finish(520, MavResult::MAV_RESULT_ACCEPTED));
-            assert_eq!(b.saver_job(530), None);
+            assert_eq!(b.saver_job(530).map(|j| j.0), None);
             assert!(b.next_ack(0, 530).is_some());
-            assert_eq!(b.saver_job(540), None);
+            assert_eq!(b.saver_job(540).map(|j| j.0), None);
         }
         // Expired before the wake: the wake does nothing and the books hold the limit's FAILED.
         let mut b = ActionBook::new();
         admit(&mut b, &req(STO, SAVE, GCS), false, false, 1_000);
-        assert_eq!(b.saver_job(1_000 + STORAGE_MAX_MS - 1), Some(Action::StorageSave));
-        assert_eq!(b.saver_job(1_000 + STORAGE_MAX_MS), None);
+        assert_eq!(b.saver_job(1_000 + STORAGE_MAX_MS - 1).map(|j| j.0), Some(Action::StorageSave));
+        assert_eq!(b.saver_job(1_000 + STORAGE_MAX_MS).map(|j| j.0), None);
         assert_eq!(b.running(), None);
         assert_eq!(
             b.next_ack(0, 1_000 + STORAGE_MAX_MS).map(|a| a.outcome.result),
@@ -1239,14 +1296,14 @@ mod tests {
             assert!(b.finish(10, MavResult::MAV_RESULT_ACCEPTED));
             assert!(b.next_ack(0, 10).is_some());
             assert!(matches!(admit(&mut b, &req(cmd, params, GCS), false, false, 20).effect, Effect::Start(_)));
-            assert_eq!(b.saver_job(30), None, "{cmd:?}");
+            assert_eq!(b.saver_job(30).map(|j| j.0), None, "{cmd:?}");
             assert!(b.running().is_some());
         }
         // A running action whose link was lost still runs: the saver still does it.
         let mut b = ActionBook::new();
         admit(&mut b, &req(STO, SAVE, GCS), false, false, 0);
         b.link_lost(0);
-        assert_eq!(b.saver_job(10), Some(Action::StorageSave));
+        assert_eq!(b.saver_job(10).map(|j| j.0), Some(Action::StorageSave));
     }
 
 
@@ -1283,7 +1340,10 @@ mod tests {
             now: u64,
         ) -> Decision;
         fn progress(&mut self, now: u64, pct: u8);
-        fn finish(&mut self, now: u64, outcome: CommandOutcome) -> bool;
+        /// The saver's end of the admission numbered `generation`.
+        fn finish(&mut self, now: u64, generation: u32, outcome: CommandOutcome) -> bool;
+        /// The number of the action in the books, if one runs.
+        fn job(&self) -> Option<u32>;
         fn poll(&mut self, link: u8, now: u64) -> Option<LateAck>;
     }
 
@@ -1311,8 +1371,11 @@ mod tests {
         fn progress(&mut self, now: u64, pct: u8) {
             self.set_progress(now, pct);
         }
-        fn finish(&mut self, now: u64, outcome: CommandOutcome) -> bool {
-            self.finish_outcome(now, outcome)
+        fn finish(&mut self, now: u64, generation: u32, outcome: CommandOutcome) -> bool {
+            self.finish_job(now, generation, outcome)
+        }
+        fn job(&self) -> Option<u32> {
+            self.slot.as_ref().filter(|r| r.result.is_none()).map(|r| r.generation)
         }
         fn poll(&mut self, link: u8, now: u64) -> Option<LateAck> {
             self.next_ack(link, now)
@@ -1329,6 +1392,8 @@ mod tests {
         NoPacing,
         /// The final ACK loses its `result_param2`.
         LoseParam2,
+        /// A finish ends whichever action is in the books, whatever its number (caf7a84's `finish_outcome`).
+        StaleFinish,
     }
 
     /// Test-only variant of the books that breaks I5.3 or the pacing, to prove the checker sees it.
@@ -1372,8 +1437,15 @@ mod tests {
         fn progress(&mut self, now: u64, pct: u8) {
             self.inner.set_progress(now, pct);
         }
-        fn finish(&mut self, now: u64, outcome: CommandOutcome) -> bool {
-            self.inner.finish_outcome(now, outcome)
+        fn finish(&mut self, now: u64, generation: u32, outcome: CommandOutcome) -> bool {
+            if self.mode == Break::StaleFinish {
+                self.inner.finish_outcome(now, outcome)
+            } else {
+                self.inner.finish_job(now, generation, outcome)
+            }
+        }
+        fn job(&self) -> Option<u32> {
+            self.inner.job()
         }
         fn poll(&mut self, link: u8, now: u64) -> Option<LateAck> {
             let real_link = if self.mode == Break::AnyLink {
@@ -1429,6 +1501,9 @@ mod tests {
         // `rng` are those of the sequences before they were added.
         let mut extra = Rng(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1);
         let learn: [(MavCmd, [f32; 7]); 2] = [(LRN, LRN_SAVE), (LRN, LRN_CLEAR)];
+        // Stale finishes (a result for the previous admission) from a third generator, for the same reason.
+        let mut stale = Rng(seed.wrapping_mul(0x94D0_49BB_1331_11EB) | 1);
+        let (mut cur_gen, mut prev_gen): (Option<u32>, Option<u32>) = (None, None);
         let mut now = rng.below(100_000);
         let mut cur: Option<Current> = None;
         let (mut admitted, mut finals) = (0u32, 0u32);
@@ -1506,6 +1581,8 @@ mod tests {
                                 "admitted while the previous action is not finalised".into()
                             );
                         }
+                        prev_gen = cur_gen.or(prev_gen);
+                        cur_gen = src.job();
                         cur = Some(Current {
                             link,
                             command: cmd,
@@ -1528,7 +1605,13 @@ mod tests {
                     ][rng.below(3) as usize];
                     let code = [0, 1, 2, 5, 17][extra.below(5) as usize];
                     let o = CommandOutcome { result: r, progress: 0, result_param2: code };
-                    if src.finish(now, o)
+                    let old = prev_gen.filter(|_| stale.below(3) == 0);
+                    let generation = old.or(cur_gen).unwrap_or(0);
+                    let accepted = src.finish(now, generation, o);
+                    if accepted && old.is_some() {
+                        return Err("a stale finish ended the action in the books".into());
+                    }
+                    if accepted
                         && let Some(c) = cur.as_mut()
                     {
                         if c.final_seen || c.reported.is_some() {
@@ -1581,7 +1664,7 @@ mod tests {
 
     #[test]
     fn i5_3_checker_catches_broken_books() {
-        for mode in [Break::RepeatFinal, Break::AnyLink, Break::NoPacing, Break::LoseParam2] {
+        for mode in [Break::RepeatFinal, Break::AnyLink, Break::NoPacing, Break::LoseParam2, Break::StaleFinish] {
             let mut caught = 0u32;
             for seed in 1..=10_000u64 {
                 let mut b = Broken {

@@ -377,7 +377,8 @@ fn run(action: Action, now_ms: u64) {
             // NEGATIVE CONTROL of S4 (feature `save-irq-negative`): the save runs in place, so a radio save reaches the flash from SWI_IRQ_0.
             #[cfg(feature = "save-irq-negative")]
             if action == Action::StorageSave {
-                return save();
+                let generation = BOOK.lock(|b| b.borrow_mut().saver_job(now_ms)).map_or(0, |(_, g)| g);
+                return save(generation);
             }
             SAVE_WAKE.signal(());
         }
@@ -442,7 +443,7 @@ fn defaults(calibration_only: bool, now_ms: u64) {
 
 /// Writes the store's values that differ from their defaults to flash (blocking; the flash stall
 /// stops both cores). FAILED with one text when it is refused or does not verify.
-fn save() {
+fn save(generation: u32) {
     let result = match crate::settings::save() {
         Ok(_) => MavResult::MAV_RESULT_ACCEPTED,
         Err(why) => {
@@ -453,11 +454,11 @@ fn save() {
             MavResult::MAV_RESULT_FAILED
         }
     };
-    end(now(), Action::StorageSave, result);
+    end_outcome(now(), Action::StorageSave, Some(generation), CommandOutcome::new(result));
 }
 
 /// The boot rule again; ACCEPTED also when no valid record exists (defaults, with the boot's text).
-fn reload() {
+fn reload(generation: u32) {
     let result = match crate::settings::reload() {
         Ok(()) => MavResult::MAV_RESULT_ACCEPTED,
         Err(why) => {
@@ -468,7 +469,7 @@ fn reload() {
             MavResult::MAV_RESULT_FAILED
         }
     };
-    end(now(), Action::StorageReload, result);
+    end_outcome(now(), Action::StorageReload, Some(generation), CommandOutcome::new(result));
 }
 
 fn now() -> u64 {
@@ -483,18 +484,18 @@ pub async fn flash_saver() -> ! {
     fw_flight::tagged(&crate::watchdog::RUNNING0, task::ACTION, async {
         loop {
             SAVE_WAKE.wait().await;
-            let Some(action) = BOOK.lock(|b| b.borrow_mut().saver_job(now())) else {
+            let Some((action, generation)) = BOOK.lock(|b| b.borrow_mut().saver_job(now())) else {
                 defmt::info!("[INFO] flash saver: wake with no job");
                 continue;
             };
             #[cfg(feature = "arm-after-admit")]
             arm_after_admit(true);
             match action {
-                Action::StorageSave => save(),
-                Action::StorageReload => reload(),
+                Action::StorageSave => save(generation),
+                Action::StorageReload => reload(generation),
                 Action::LearnSave | Action::LearnClear => {
                     let outcome = crate::learn::execute(action == Action::LearnSave);
-                    end_outcome(now(), action, outcome);
+                    end_outcome(now(), action, Some(generation), outcome);
                 }
                 _ => {}
             }
@@ -522,17 +523,29 @@ fn arm_after_admit(arm: bool) {
 }
 
 fn end(now_ms: u64, action: Action, result: MavResult) {
-    end_outcome(now_ms, action, CommandOutcome::new(result));
+    end_outcome(now_ms, action, None, CommandOutcome::new(result));
 }
 
-fn end_outcome(now_ms: u64, action: Action, outcome: CommandOutcome) {
-    if BOOK.lock(|b| b.borrow_mut().finish_outcome(now_ms, outcome)) {
+fn end_outcome(now_ms: u64, action: Action, job: Option<u32>, outcome: CommandOutcome) {
+    // The flash saver's job: ignored when the books no longer hold that admission (`ActionBook::finish_job`).
+    let finished = BOOK.lock(|b| match job {
+        Some(generation) => b.borrow_mut().finish_job(now_ms, generation, outcome),
+        None => b.borrow_mut().finish_outcome(now_ms, outcome),
+    });
+    if finished {
         defmt::info!(
             "[INFO] action {=str} ended: {=str}",
             action_name(action),
             result_name(outcome.result)
         );
         led_event(action, outcome.result);
+    } else if let Some(generation) = job {
+        defmt::info!(
+            "[INFO] action {=str}: result {=str} of admission {=u32} dropped, the books no longer hold it",
+            action_name(action),
+            result_name(outcome.result),
+            generation
+        );
     }
 }
 
