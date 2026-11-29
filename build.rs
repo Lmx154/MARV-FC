@@ -18,4 +18,11 @@ fn main() {
     // defines `__pre_init`, so cortex-m-rt's call goes to `__wrap___pre_init`, which copies and then
     // continues in embassy-rp's (`__real___pre_init`).
     println!("cargo:rustc-link-arg-bins=--wrap=__pre_init");
+    // The link map, next to the ELF (OUT_DIR is <profile dir>/build/<pkg>-<hash>/out): tools/place.py takes each
+    // function's input section from it. It changes nothing in the ELF.
+    let profile_dir = out.ancestors().nth(3).unwrap();
+    println!(
+        "cargo:rustc-link-arg-bin=marv-v2-firmware=-Map={}",
+        profile_dir.join("marv-v2-firmware.map").display()
+    );
 }

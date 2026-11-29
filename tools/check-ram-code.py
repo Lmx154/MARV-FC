@@ -2,7 +2,7 @@
 """The guard of invariant R1 (_plan/decision-ram-code-20261115.md in MARV-V2-drivers, Q5): after
 `core1_main` starts, the flight core makes no XIP access.
 
-Usage: tools/check-ram-code.py <elf>
+Usage: tools/check-ram-code.py <elf> [--by-archive [--map <map>]]
 
 A static may-reach closure over the linked Thumb ELF, from the flight core's roots:
   roots      `core1_main`, `DMA_IRQ_0`, `IO_IRQ_BANK0`, `SIO_IRQ_FIFO`, `PIO2_IRQ_0`, and the park function of the
@@ -13,6 +13,13 @@ A static may-reach closure over the linked Thumb ELF, from the flight core's roo
   terminals  the panic machinery (not followed, may stay in flash).
 It FAILS (exit 1) when a non-terminal function, a data object or a constant address formed by
 reached code lies in the XIP window 0x10000000-0x1FFFFFFF, and prints each with its call chain.
+The same check, with no terminals, over two more closures:
+  XIP-off    from every function located in .data (found in the ELF): what runs while XIP is off,
+             so nothing it reaches may be in the window, a panic included ("FAIL: XIP-off closure").
+  data roots from the statics core 0 hands to core 1 by pointer (DATA_ROOTS, shared with
+             tools/mem-ledger.py): they and what their contents reach must not be in the window.
+--by-archive also prints, per archive of the link map (default <elf>.map, written by build.rs),
+the functions, code bytes and data bytes of the core-1 closure and of the XIP-off closure.
 A constant in the window but beyond the end of the flash image (a register value such as
 0x19444412, not the address of anything linked) is printed as a note.
 Tool errors exit 2. PASS exits 0.
@@ -42,6 +49,11 @@ ROOTS = [
     (r"^PIO2_IRQ_0$", True),
     (r"16marv_v2_firmware8xip_park10park_core0$", False),  # feature xip-park only
 ]
+
+# The data roots: the statics core 0 builds and hands to core 1 by pointer at run time (src/flight.rs), which
+# no static edge reaches; demangled `flight::<name>`, each must match exactly once. tools/mem-ledger.py uses this list.
+DATA_ROOTS = ["STEER_CORE", "VERT", "STEER", "LEARNER"]
+DATA_ROOT_RE = r"(?<!\w)flight::(" + "|".join(DATA_ROOTS) + r")$"
 
 TERMINAL = re.compile(
     r"4core9panicking|13unwrap_failed|13expect_failed|^rust_begin_unwind$|5defmt6export|^_defmt_"
@@ -96,6 +108,7 @@ class Elf:
         self.funcs = {}  # start -> [size, mangled, demangled]
         self.objs = {}  # start -> size
         self.names = collections.defaultdict(list)  # mangled -> [starts], FUNC only
+        self.onames = collections.defaultdict(list)  # demangled -> [starts], OBJECT only
         sym = re.compile(r"^\s*\d+:\s+([0-9a-f]+)\s+(\d+)\s+(\w+)\s+\w+\s+\w+\s+(\w+)\s+(\S.*)$")
         for r, d in zip(raw, dem):
             m, md = sym.match(r), sym.match(d)
@@ -111,6 +124,7 @@ class Elf:
                     self.funcs[a] = [size, name, md.group(5)]
             elif typ == "OBJECT" and self.sec_of(val) is not None:
                 self.objs[val] = max(self.objs.get(val, 0), size)
+                self.onames[md.group(5)].append(val)
         if not self.funcs:
             fail("no function symbols")
         self.fstarts = sorted(self.funcs)
@@ -209,10 +223,12 @@ def scan_code(elf, path):
     return calls, drefs, xconst
 
 
-def reach(elf, calls, drefs):
+def reach(elf, calls, drefs, roots=None, terminal=TERMINAL, droots=()):
     """The may-reach closure from the flight core's roots: (roots, parent, dparent, seen_d, terminals).
     parent: function -> the function it was reached from; seen_d: data object start -> size; dparent: data object -> the
-    function that reached it; terminals: the panic functions reached and not followed."""
+    function that reached it; terminals: the panic functions reached and not followed.
+    roots: function addresses instead of ROOTS; terminal: the pattern of the functions not followed (None: every
+    function is followed); droots: data object addresses the closure also starts from (their dparent is None)."""
     bounds = sorted(set(elf.ostarts) | set(elf.fstarts) | {v for s in drefs.values() for v in s})
 
     def extent(v):
@@ -224,14 +240,16 @@ def reach(elf, calls, drefs):
         end = bounds[j] if j < len(bounds) else s["vma"] + s["size"]
         return v, max(v + 4, min(end, s["vma"] + s["size"], v + 4096))
 
-    roots = []
-    for pat, required in ROOTS:
-        hits = sorted(
-            {a for n, starts in elf.names.items() if re.search(pat, n) and "Thunk_" not in n for a in starts}
-        )
-        if len(hits) > 1 or (required and not hits):
-            fail(f"root /{pat}/ matched {len(hits)} functions (exactly one wanted)")
-        roots += hits
+    if roots is None:
+        roots = []
+        for pat, required in ROOTS:
+            hits = sorted(
+                {a for n, starts in elf.names.items() if re.search(pat, n) and "Thunk_" not in n for a in starts}
+            )
+            if len(hits) > 1 or (required and not hits):
+                fail(f"root /{pat}/ matched {len(hits)} functions (exactly one wanted)")
+            roots += hits
+    roots = list(roots)
 
     # Breadth first, so that each chain printed is a shortest one.
     parent = {r: None for r in roots}
@@ -239,13 +257,8 @@ def reach(elf, calls, drefs):
     queue = collections.deque(roots)
     seen_d = {}
     terminals = set()
-    while queue:
-        f = queue.popleft()
-        if TERMINAL.search(elf.funcs[f][1]):
-            terminals.add(f)
-            continue
-        nxt = sorted(calls[f])
-        stack = sorted(drefs[f])
+
+    def walk(f, nxt, stack):
         for v in stack:
             dparent.setdefault(extent(v)[0], f)
         while stack:
@@ -265,6 +278,20 @@ def reach(elf, calls, drefs):
                     if d not in seen_d:
                         dparent.setdefault(d, dparent.get(lo, f))
                         stack.append(w)
+
+    first = []
+    walk(None, first, sorted(droots))
+    for g in first:
+        if g not in parent:
+            parent[g] = None
+            queue.append(g)
+    while queue:
+        f = queue.popleft()
+        if terminal is not None and terminal.search(elf.funcs[f][1]):
+            terminals.add(f)
+            continue
+        nxt = sorted(calls[f])
+        walk(f, nxt, sorted(drefs[f]))
         for g in nxt:
             if g not in parent:
                 parent[g] = f
@@ -272,21 +299,120 @@ def reach(elf, calls, drefs):
     return roots, parent, dparent, seen_d, terminals
 
 
-def main():
-    if len(sys.argv) != 2:
-        fail("usage: tools/check-ram-code.py <elf>")
-    path = sys.argv[1]
-    elf = Elf(path)
-    calls, drefs, xconst = scan_code(elf, path)
+def xip_off_roots(elf):
+    """The XIP-off roots: every function located in .data (the flash routines, qmi-psram's), found from the ELF."""
+    return sorted(f for f in elf.funcs if elf.sec_of(f) == ".data")
 
-    roots, parent, dparent, seen_d, terminals = reach(elf, calls, drefs)
+
+def data_roots(elf):
+    """DATA_ROOTS' objects (start addresses), each matched exactly once."""
+    out = []
+    for n in DATA_ROOTS:
+        pat = re.compile(r"(?<!\w)flight::" + n + "$")
+        hits = sorted({a for name, starts in elf.onames.items() if pat.search(name) for a in starts})
+        if len(hits) != 1:
+            fail(f"data root flight::{n} matched {len(hits)} objects (exactly one wanted)")
+        out += hits
+    return out
+
+
+def read_map(path):
+    """The input sections of an LLD link map: [(vma, size, archive, member, section)], sorted by vma, sized ones only;
+    and the output sections {name: (vma, size)}."""
+    ins = []
+    outs = {}
+    row = re.compile(r"^\s*([0-9a-f]+)\s+([0-9a-f]+)\s+([0-9a-f]+)\s+\d+ (\s*)(\S.*)$")
+    try:
+        lines = open(path, errors="replace").read().splitlines()
+    except OSError as e:
+        fail(f"{path}: {e}")
+    for line in lines[1:]:
+        m = row.match(line)
+        if not m:
+            continue
+        vma, size, ind, rest = int(m.group(1), 16), int(m.group(3), 16), len(m.group(4)), m.group(5)
+        if ind == 0:
+            outs[rest] = (vma, size)
+            continue
+        mm = re.match(r"^(.*):\((\S+)\)$", rest)
+        if ind != 8 or not mm or not size:
+            continue
+        obj, sec = mm.group(1), mm.group(2)
+        am = re.match(r"^(.*)\((.*)\)$", obj)
+        archive, member = (am.group(1), am.group(2)) if am else (obj, "")
+        ins.append((vma, size, archive, member, sec))
+    if not outs:
+        fail(f"{path}: not an LLD link map")
+    ins.sort()
+    return ins, outs
+
+
+def archive_name(archive, member):
+    """A short name for an input file: the crate of an rlib or of a crate's object, `<internal>` for the linker's."""
+    m = re.search(r"/lib([A-Za-z0-9_]+?)(?:-[0-9a-f]{16})?\.(?:rlib|a)$", archive)
+    if m:
+        return m.group(1)
+    m = re.search(r"/([A-Za-z0-9_]+)-[0-9a-f]{16}\.[^/]*$", archive)
+    if m:
+        return m.group(1) + " (binary)"
+    return archive.rsplit("/", 1)[-1]
+
+
+def by_archive(elf, map_path, closures):
+    """Per archive (from the link map): each closure's functions (number, bytes), and the bytes of its data extents in
+    the archive's constants (input sections .rodata*) and in its statics (the other input sections)."""
+    ins, outs = read_map(map_path)
+    for n, s in elf.secs.items():
+        if n in outs and outs[n] != (s["vma"], s["size"]) and s["size"]:
+            fail(f"{map_path}: section {n} is {outs[n][1]} B at {outs[n][0]:#x} there, {s['size']} B at {s['vma']:#x} in the ELF (stale map?)")
+    starts = [r[0] for r in ins]
+
+    def owner(a):
+        i = bisect.bisect_right(starts, a) - 1
+        if i >= 0 and a < ins[i][0] + ins[i][1]:
+            return archive_name(ins[i][2], ins[i][3])
+        return "(no input section)"
+
+    W = 4
+    table = collections.defaultdict(lambda: [0] * (W * len(closures)))
+    for k, (_, funcs, seen_d) in enumerate(closures):
+        for f in funcs:
+            t = table[owner(f)]
+            t[W * k] += 1
+            t[W * k + 1] += elf.funcs[f][0]
+        for lo, size in seen_d.items():
+            i = max(bisect.bisect_right(starts, lo) - 1, 0)
+            left = size
+            while i < len(ins) and ins[i][0] < lo + size:
+                a, sz = ins[i][0], ins[i][1]
+                o = min(a + sz, lo + size) - max(a, lo)
+                if o > 0:
+                    table[archive_name(ins[i][2], ins[i][3])][W * k + (2 if ins[i][4].startswith(".rodata") else 3)] += o
+                    left -= o
+                i += 1
+            if left > 0:
+                table["(no input section)"][W * k + 3] += left
+    head = "".join(f" | {label + ' fns':>14s} {'code B':>7s} {'const B':>7s} {'static B':>8s}" for label, _, _ in closures)
+    print(f"  by archive ({map_path}):")
+    print(f"    {'archive':40s}{head}")
+    def row(name, t):
+        print(f"    {name[:40]:40s}" + "".join(
+            f" | {t[W * k]:14d} {t[W * k + 1]:7d} {t[W * k + 2]:7d} {t[W * k + 3]:8d}" for k in range(len(closures))))
+
+    for name in sorted(table, key=lambda n: (-sum(table[n][1::W]) - sum(table[n][2::W]), n)):
+        row(name, table[name])
+    row("total", [sum(t[j] for t in table.values()) for j in range(W * len(closures))])
+
+
+def verdict(elf, xconst, parent, dparent, seen_d, terminals, fail_head, pass_line):
+    """Prints the closure's notes and its PASS line, or its FAIL lines with the chains; True when it fails."""
 
     def chain(f):
         out = []
         while f is not None:
             out.append(elf.funcs[f][2])
             f = parent[f]
-        return " <- ".join(out)
+        return " <- ".join(out) or "a data root"
 
     def short(name):
         return name if len(name) <= 140 else name[:137] + "..."
@@ -296,20 +422,12 @@ def main():
     bad_d = sorted(d for d in seen_d if XIP_LO <= d < XIP_HI)
     bad_c = sorted((v, f) for f in reached for v in xconst[f] if v < elf.image_end)
     beyond = sorted((v, f) for f in reached for v in xconst[f] if v >= elf.image_end)
-    code = sum(elf.funcs[f][0] for f in reached)
-    const = sum(seen_d.values())
-    print(
-        f"check-ram-code: {path}\n"
-        f"  roots {len(roots)}: {', '.join(elf.funcs[r][2] for r in roots)}\n"
-        f"  reached {len(reached)} functions ({code} B), {len(seen_d)} data objects ({const} B), "
-        f"{len(terminals)} panic terminals"
-    )
     for v, f in beyond[:20]:
         print(f"  note: constant {v:#010x} (in the XIP window, beyond the flash image) formed in {short(elf.funcs[f][2])}")
     if not (bad_f or bad_d or bad_c):
-        print("  PASS: nothing the flight core can reach after core1_main lies in XIP (0x10000000-0x1FFFFFFF)")
-        return 0
-    print(f"  FAIL: {len(bad_f)} functions, {len(bad_d)} data objects, {len(bad_c)} constant addresses in XIP")
+        print(pass_line)
+        return False
+    print(f"  FAIL: {fail_head}{len(bad_f)} functions, {len(bad_d)} data objects, {len(bad_c)} constant addresses in XIP")
     for f in bad_f[:40]:
         print(f"  function {f:#010x} {short(chain(f))}")
     for d in bad_d[:20]:
@@ -319,7 +437,70 @@ def main():
     shown = min(len(bad_f), 40) + min(len(bad_d), 20) + min(len(bad_c), 20)
     if shown < len(bad_f) + len(bad_d) + len(bad_c):
         print(f"  ... {len(bad_f) + len(bad_d) + len(bad_c) - shown} more")
-    return 1
+    return True
+
+
+def main():
+    args = sys.argv[1:]
+    archives = "--by-archive" in args
+    args = [a for a in args if a != "--by-archive"]
+    map_path = None
+    if "--map" in args:
+        i = args.index("--map")
+        if i + 1 >= len(args):
+            fail("--map needs a file")
+        map_path = args[i + 1]
+        del args[i : i + 2]
+    if len(args) != 1:
+        fail("usage: tools/check-ram-code.py <elf> [--by-archive [--map <map>]]")
+    path = args[0]
+    elf = Elf(path)
+    calls, drefs, xconst = scan_code(elf, path)
+
+    roots, parent, dparent, seen_d, terminals = reach(elf, calls, drefs)
+    reached = [f for f in parent if f not in terminals]
+    code = sum(elf.funcs[f][0] for f in reached)
+    const = sum(seen_d.values())
+    print(
+        f"check-ram-code: {path}\n"
+        f"  roots {len(roots)}: {', '.join(elf.funcs[r][2] for r in roots)}\n"
+        f"  reached {len(reached)} functions ({code} B), {len(seen_d)} data objects ({const} B), "
+        f"{len(terminals)} panic terminals"
+    )
+    bad = verdict(elf, xconst, parent, dparent, seen_d, terminals, "",
+                  "  PASS: nothing the flight core can reach after core1_main lies in XIP (0x10000000-0x1FFFFFFF)")
+
+    # The XIP-off closure: what runs while XIP is off. No terminal: a panic there would fetch from flash.
+    xroots = xip_off_roots(elf)
+    if not xroots:
+        fail("no function in .data (the XIP-off roots)")
+    _, xparent, xdparent, xseen, _ = reach(elf, calls, drefs, roots=xroots, terminal=None)
+    print(
+        f"  XIP-off roots {len(xroots)} (the functions in .data): {', '.join(elf.funcs[r][2] for r in xroots)}\n"
+        f"  XIP-off reached {len(xparent)} functions ({sum(elf.funcs[f][0] for f in xparent)} B), "
+        f"{len(xseen)} data objects ({sum(xseen.values())} B), no panic terminal"
+    )
+    bad |= verdict(elf, xconst, xparent, xdparent, xseen, set(), "XIP-off closure: ",
+                   "  PASS: nothing the XIP-off routines can reach lies in XIP (0x10000000-0x1FFFFFFF)")
+
+    # The data roots: the statics core 0 builds and hands to core 1 by pointer at run time.
+    droots = data_roots(elf)
+    _, dparent2, ddparent, dseen, dterms = reach(elf, calls, drefs, roots=[], droots=droots)
+    dreached = [f for f in dparent2 if f not in dterms]
+    print(
+        f"  data roots {len(droots)}: {', '.join(f'flight::{n} ({elf.objs[a]} B)' for n, a in zip(DATA_ROOTS, droots))}\n"
+        f"  data roots reached {len(dreached)} functions ({sum(elf.funcs[f][0] for f in dreached)} B), "
+        f"{len(dseen)} data objects ({sum(dseen.values())} B), {len(dterms)} panic terminals"
+    )
+    bad |= verdict(elf, xconst, dparent2, ddparent, dseen, dterms, "data roots: ",
+                   "  PASS: no data root, and nothing it reaches, lies in XIP (0x10000000-0x1FFFFFFF)")
+
+    if archives:
+        by_archive(elf, map_path or path + ".map", [
+            ("core 1", set(reached) | set(dreached), {**seen_d, **dseen}),
+            ("XIP-off", set(xparent), xseen),
+        ])
+    return 1 if bad else 0
 
 
 if __name__ == "__main__":

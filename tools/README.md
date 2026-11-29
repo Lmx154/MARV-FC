@@ -10,6 +10,7 @@ Part of [MARV V2 firmware](../README.md)
 | `check-ram-code.py` | Static check of the linked ELF: nothing core 1 can reach may lie in flash or PSRAM |
 | `mem-ledger.py` | Every byte of the 532 480 B of SRAM in one class (core 1's code and constants, core 0's, `.data`, the task pools, the estimators, stacks, the residual); `--budget tools/mem-budget.toml` fails when a class exceeds its budget or the unallocated SRAM falls under the reserve; `--audit` prints the placement audit of [docs/memory-audit-20261129.md](../docs/memory-audit-20261129.md) |
 | `stack-chain.py` | Static worst-case stack depth per root (thread base and each task, `SWI_IRQ_0`, `SWI_IRQ_1`, every interrupt with its 108 B frame, core 1), with the worst chain and its frames; indirect calls and recursion it cannot bound are listed as UNBOUNDED |
+| `place.py` | `--write` generates `memory-ram-code.x` (repository root), one `*(.text.<section>*)` line per function of the core-1 closure and the XIP-off closure, section names from the link map `build.rs` writes next to the ELF (`<elf>.map`); `--check` exits 1 when the file is not the closure. Not yet included by `memory.x` |
 | `mem-budget.toml` | The SRAM budget `mem-ledger.py --budget` checks (initial, set 2026-11-29 from 5d43f3e) |
 
 ```mermaid
@@ -37,6 +38,8 @@ HardFault. The script takes a probe lock so two runs wait for each other.
 `python3 tools/check-ram-code.py <elf>`. From the flight core's roots (`core1_main` and its interrupt handlers) it follows
 branches, address constants and the pointers inside constants. Exit 0 pass, 1 a reachable function, data object or constant in
 the flash or PSRAM window (printed with its call chain), 2 tool error. With feature `ram-negative` or `psram-negative` it must
-fail. Needs python3 and `arm-none-eabi-readelf`/`objdump`.
+fail. It also checks the XIP-off closure, from every function in `.data` (the flash and PSRAM-window routines), with no
+panic exemption, and the data roots (`flight::STEER_CORE`, `VERT`, `STEER`, `LEARNER`, shared with `mem-ledger.py`);
+`--by-archive` prints both closures per archive of the link map. Needs python3 and `arm-none-eabi-readelf`/`objdump`.
 
 Nodes: [build and test](../docs/build-and-test.md), [architecture](../docs/architecture.md). Back to the [README](../README.md).

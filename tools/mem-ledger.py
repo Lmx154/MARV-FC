@@ -54,7 +54,7 @@ THRESHOLD = 256
 # .bss classes, by the demangled symbol name; first match wins.
 BSS_RULES = [
     ("bss_pools", r"::POOL$"),
-    ("bss_estimators", r"flight::(STEER_CORE|VERT|STEER|LEARNER)$"),
+    ("bss_estimators", crc.DATA_ROOT_RE),
     ("bss_core1_stack", r"::CORE1_STACK$"),
     ("bss_settings_bufs", r"settings::BUFS$"),
 ]
@@ -281,7 +281,7 @@ DATA_RULES = [
      "TaskStorage header: its state word is updated atomically (an atomic RMW outside 0x20000000-0x20082000 hangs, RP2350 2.1.6.2); the futures hold the task's DMA and interrupt-shared buffers"),
     (r"::CORE1_STACK$", MUST, "core 1 stack", "core 1's stack: core 1 may not touch XIP or PSRAM (R1)"),
     (r"::CORE1_VECTOR_TABLE$", MUST, "core 1 NVIC vectors", "core 1's vector table, fetched by hardware at each interrupt entry; XIP-free (R1)"),
-    (r"flight::(STEER_CORE|VERT|STEER|LEARNER)$", MUST, "core 1 (pointer handed over by core 0)",
+    (crc.DATA_ROOT_RE, MUST, "core 1 (pointer handed over by core 0)",
      "the estimators' state: built by core 0, then read and written by core 1 at every IMU sample; the closure cannot see a pointer handed over at run time"),
     (r"flight::LOG$", MUST, "cross-core ring (core 1 writes, core 0 reads)", "the flight log ring: head and tail atomics, core 1 the producer"),
     (r"flight::(FLIGHT_[A-Z_]+|LEARN_MAP)$", MUST, "cross-core triple buffer / seqlock", "core 0 publishes, core 1 reads (or the reverse) through atomics"),
