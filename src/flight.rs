@@ -18,7 +18,7 @@ use fw_core::sample::{BaroReading, BaroSample, GnssReading, GnssSample, MagReadi
 use fw_core::xcore::{
     LogProducer, LogRing, Seqlock, SeqlockWriter, TripleBuffer, TripleReader, TripleWriter,
 };
-use fw_flight::alloc::CardAllocator;
+use fw_flight::alloc::{MapAllocator, MapSource};
 use fw_flight::esc::log_fields;
 use fw_flight::eskf::{Eskf, EskfError, EskfStats, RING};
 use fw_flight::eskf_n0::{POS, VEL};
@@ -38,7 +38,7 @@ use static_cell::StaticCell;
 pub type BoardMix = SteerMix<'static, RING>;
 
 /// The flight code this image runs.
-pub type BoardFlight = Flight<&'static mut BoardMix, CascadedPid, CardAllocator>;
+pub type BoardFlight = Flight<&'static mut BoardMix, CascadedPid, MapAllocator>;
 
 // `Flight` must hold the estimator by reference: an `Eskf` by value (about 16 KB) would be built on core 1's 20 KiB stack.
 const _: () = assert!(
@@ -77,6 +77,11 @@ pub fn vert() -> Option<&'static mut Eskf> {
     VERT.try_init_with(|| Eskf::with_gps_vd(&Tuning::DEFAULT))?.as_mut().ok()
 }
 
+/// The allocator chosen at boot by [`learner`] (`MOT_MAP` and the saved map), taken once by [`Stepper::new`]; none
+/// taken there gives the card's map.
+static ALLOCATOR: Mutex<CriticalSectionRawMutex, core::cell::Cell<Option<MapAllocator>>> =
+    Mutex::new(core::cell::Cell::new(None));
+
 /// The shadow motor learner's storage (about 3 KB), in `.bss`: the flight code holds a reference, so no copy of the
 /// flight code on core 1's stack or in IMU1's task carries it.
 static LEARNER: StaticCell<Learner> = StaticCell::new();
@@ -90,7 +95,8 @@ pub fn learner() -> Option<&'static mut Learner> {
     use fw_flight::learn_store::{self, Saved, Start};
     let l = LEARNER.try_init_with(BoardFlight::card_learner)?;
     let saved = crate::store::with(|p| fw_settings::learn::saved(p)).unwrap_or(Saved::NONE);
-    match learn_store::start(l, &saved) {
+    let start = learn_store::start(l, &saved);
+    match start {
         Start::Prior => defmt::info!("[INFO] learner: no saved map, the card prior"),
         Start::Saved(n) => defmt::info!("[INFO] learner: from the saved map, {=usize} knots", n),
         Start::Ignored(why) => {
@@ -101,6 +107,21 @@ pub fn learner() -> Option<&'static mut Learner> {
             );
         }
     }
+    // The allocator's map (M4), copied from the learner before its first update: a saved map takes effect at the next
+    // boot.
+    let mot_map = match crate::store::with(|p| p.get_named(fw_settings::esc::MAP)) {
+        Some(Some(mavlink_device::ParamValue::I32(v))) => v,
+        _ => 0,
+    };
+    let (alloc, text, warn) = fw_flight::alloc::select(mot_map, start, l);
+    defmt::info!("[INFO] allocator: {=str}", text);
+    let severity = if warn {
+        mavlink_device::dialect::MavSeverity::MAV_SEVERITY_WARNING
+    } else {
+        mavlink_device::dialect::MavSeverity::MAV_SEVERITY_INFO
+    };
+    crate::text_sticky(severity, text);
+    ALLOCATOR.lock(|c| c.set(Some(alloc)));
     Some(l)
 }
 
@@ -650,7 +671,7 @@ impl Stepper {
         let mut flight = Flight::new(
             steer?,
             CascadedPid::new(&Tuning::DEFAULT, 1_000_000.0 / period_us.max(1) as f32),
-            CardAllocator::new(),
+            ALLOCATOR.lock(|c| c.take()).unwrap_or_else(MapAllocator::card),
             &Tuning::DEFAULT,
             &crate::settings::HANDSHAKE,
         );
@@ -945,12 +966,42 @@ impl SampleSink for Stepper {
             });
         }
         self.log_nav(&out);
+        self.log_alloc(&out, lrn_due);
         self.log_learner(&out, lrn_due, map_due);
         self.refusals(&out);
     }
 }
 
 impl Stepper {
+    /// The allocator's records (M4): at each arming its frozen map (ALCM, 12 records); ALC when `due`. Call before
+    /// [`Self::log_learner`] (it moves the arming edge on). Records that do not fit are dropped and counted by the ring.
+    fn log_alloc(&mut self, out: &StepOut, due: bool) {
+        use fw_flight::motor_learn::KNOTS;
+        let a = self.flight.allocator();
+        let src = u8::from(a.source() == MapSource::Card);
+        if due {
+            let (vbar, t_hi, plateau, latched) = (a.vbar(), a.t_hi(), a.plateau(), a.latched());
+            self.log.push_with(dflog::ALC.length.into(), |b| {
+                dflog::encode_alc(b, out.t_us, vbar, t_hi, src, plateau, latched)
+            });
+        }
+        if self.was_armed || !out.armed {
+            return;
+        }
+        for m in 0..LINES {
+            for k0 in [0usize, 6, 12] {
+                let a = self.flight.allocator();
+                let (cov, top) = a.levels();
+                let top = [cov.get(m).copied().unwrap_or(0), top.get(m).copied().unwrap_or(0)];
+                let theta = core::array::from_fn(|j| a.theta(m).get(k0 + j).copied().unwrap_or(0.0));
+                self.log.push_with(dflog::ALCM.length.into(), |b| {
+                    dflog::encode_alcm(b, out.t_us, src, m as u8, k0 as u8, top, theta)
+                });
+            }
+        }
+        const _: () = assert!(KNOTS <= 18, "ALCM's three records per line hold 18 knots");
+    }
+
     /// The shadow motor learner's records: LRN when `due`; at the disarm its whole map (LRNM, 12 records) and the
     /// "LRN top ..." MSG. Records that do not fit are dropped and counted by the ring.
     fn log_learner(&mut self, out: &StepOut, due: bool, map_due: bool) {

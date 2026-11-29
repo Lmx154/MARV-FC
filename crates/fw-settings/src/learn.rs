@@ -1,7 +1,7 @@
 //! The saved motor map of the shadow motor learner (design `perf-learn-20261127` M5; format: `docs/motor-learn.md`):
 //! `LRN_VER`, `LRN_CARD`, `LRN_KF` and per motor (DShot line) nine `LRN_Mm_Pj`, two knots each (the table holds at most
-//! 169 parameters: one per knot does not fit), appended last to the table.
-//! All `Reboot`, device 0: read once at boot as the learner's starting point (never by the allocator); written by the
+//! 169 parameters: one per knot does not fit), appended to the table (only `MOT_MAP` follows).
+//! All `Reboot`, device 0: read once at boot as the learner's starting point (the allocator copies it then); written by the
 //! station's `learn save` and `learn clear` (`src/learn.rs`), or by hand. Every default is 0, "nothing saved", so an
 //! unsaved map costs no flash.
 
@@ -13,8 +13,8 @@ use mavlink_device::{ParamStore, ParamValue};
 /// The number of learner parameters: version, card hash, K_F and 4 x 9 knot pairs.
 pub const COUNT: usize = 3 + 4 * PAIRS;
 
-/// Where [`TABLE`] starts in `fw_settings::TABLE`: appended last.
-pub const AT: usize = crate::COUNT - COUNT;
+/// Where [`TABLE`] starts in `fw_settings::TABLE`: appended, followed only by `MOT_MAP`.
+pub const AT: usize = crate::COUNT - crate::esc::MAP_COUNT - COUNT;
 
 /// The largest card-hash value (24 bits).
 const MAX24: i32 = 0x00FF_FFFF;
@@ -112,13 +112,14 @@ mod tests {
         assert_eq!(crate::TABLE[AT].name, "LRN_VER");
         assert_eq!(crate::TABLE[AT + 3].name, "LRN_M0_P0");
         assert_eq!(crate::TABLE[AT + 3 + PAIRS].name, "LRN_M1_P0");
-        assert_eq!(crate::TABLE[crate::COUNT - 1].name, "LRN_M3_P8");
+        assert_eq!(crate::TABLE[AT + COUNT - 1].name, "LRN_M3_P8");
+        assert_eq!(crate::TABLE[crate::COUNT - 1].name, "MOT_MAP");
         for m in 0..4 {
             for j in 0..PAIRS {
                 assert_eq!(TABLE[3 + m * PAIRS + j].name, std::format!("LRN_M{m}_P{j}"));
             }
         }
-        assert_eq!(crate::COUNT, 155);
+        assert_eq!(crate::COUNT, 156);
     }
 
     #[test]

@@ -7,7 +7,7 @@ use crate::hands_off::{self, Demand, HandsOff, LandLaw, MissionFacts, State, Tie
 use crate::eskf::ned_from_geo;
 use crate::guidance::{self, LegGuidance, LegPhase};
 use crate::gnc::{
-    Allocation, Allocator, Controller, Estimator, GeoPoint, Mode, NavState, RateLog, Refused, Saturation,
+    Allocation, Allocator, Controller, Estimator, GeoPoint, Mode, MotorObs, NavState, RateLog, Refused, Saturation,
     Sensors, Setpoint, ThrustTorque, Valid,
 };
 use crate::mahony::DT_MAX_US;
@@ -35,7 +35,7 @@ pub struct FlightInputs {
     /// a line without one, and for every line when the ESC status is not available.
     pub erpm: [Option<(u32, u64)>; LINES],
     /// The pack voltage from core 0's battery monitor, V, and the board time of its reading, us; `None` when there is
-    /// none. Read only by the shadow motor learner (M3): nothing else in the step uses it.
+    /// none. Read by the shadow motor learner (M3) and, through `Allocator::observe`, by the allocator (M4).
     pub pack_v: Option<(f32, u64)>,
 }
 
@@ -1042,6 +1042,11 @@ impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
         &self.estimator
     }
 
+    /// The allocator, read only (the log of its map and T_hi)
+    pub fn allocator(&self) -> &A {
+        &self.allocator
+    }
+
     /// The pilot's horizontal speed in force, m/s (`PILOT_SPEED_XY` as latched), read only.
     pub fn speed_xy_in_force(&self) -> f32 {
         self.shaper.pilot_speed_xy_ms
@@ -1405,6 +1410,20 @@ impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
         } else {
             [0.0; 4]
         };
+        // The allocator's motor observations (M4): the fresh, valid pack voltage and, by line, the measured speed while
+        // the learner flags its plateau (from its update after the previous step).
+        let rad_per_erpm = 2.0 / self.notch as f32 * core::f32::consts::TAU / 60.0;
+        let plateau = core::array::from_fn(|m| {
+            let flagged = self.learner.as_deref().is_some_and(|l| l.plateau(m));
+            inputs.erpm.get(m).copied().flatten().filter(|_| flagged).map(|(e, _)| e as f32 * rad_per_erpm)
+        });
+        let pack_v = inputs
+            .pack_v
+            .filter(|&(v, tv)| {
+                v.is_finite() && v > PACK_V_VALID.0 && v < PACK_V_VALID.1 && t_us.saturating_sub(tv) <= PACK_V_MAX_AGE_US
+            })
+            .map(|(v, _)| v);
+        self.allocator.observe(&MotorObs { t_us, armed: self.gate.armed(), pack_v, plateau });
         let allocation = demand.ok().map(|d| self.allocator.allocate(&d));
         if let Some(a) = allocation {
             self.limited = a.saturation;

@@ -361,10 +361,26 @@ pub struct Allocation {
     pub saturation: Saturation,
 }
 
+/// What the allocator may read of the motors each step (M4): `Flight::step` calls [`Allocator::observe`] before
+/// `allocate`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MotorObs {
+    /// Time of the step, us.
+    pub t_us: u64,
+    /// The gate is armed.
+    pub armed: bool,
+    /// The pack voltage, V, while fresh and valid (`step::PACK_V_VALID`, `step::PACK_V_MAX_AGE_US`); else `None`.
+    pub pack_v: Option<f32>,
+    /// By DShot line: the measured speed, rad/s, while the motor learner flags that line's plateau; else `None`.
+    pub plateau: [Option<f32>; LINES],
+}
+
 /// The allocator seam.
 pub trait Allocator {
     /// Owns saturation priority and the thrust-to-level map.
     fn allocate(&mut self, demand: &ThrustTorque) -> Allocation;
+    /// This step's motor observations, before `allocate`. The default ignores them.
+    fn observe(&mut self, _obs: &MotorObs) {}
 }
 
 #[cfg(test)]

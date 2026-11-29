@@ -309,7 +309,8 @@ mod tests {
     ];
     /// Index of `GPS_RATE_MS` and `GPS_GNSS` in the firmware's table.
     const RATE_AT: usize = 80;
-    const SET_AT: usize = crate::COUNT - 1 - crate::flight::COUNT - crate::batt::FS_COUNT - crate::learn::COUNT;
+    const SET_AT: usize =
+        crate::COUNT - 1 - crate::flight::COUNT - crate::batt::FS_COUNT - crate::learn::COUNT - crate::esc::MAP_COUNT;
 
     fn store() -> Params<{ crate::COUNT }> {
         let mut p = Params::<{ crate::COUNT }>::new(&crate::TABLE).unwrap();

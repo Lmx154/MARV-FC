@@ -80,7 +80,7 @@ pub struct Summary {
 /// }
 /// let summary = walker.summary();
 /// assert!(summary.began_with_fmt);
-/// assert_eq!((summary.fmt_matched, summary.fmt_mismatched), (32, 0));
+/// assert_eq!((summary.fmt_matched, summary.fmt_mismatched), (34, 0));
 /// assert_eq!((summary.bad_bytes, summary.tail_bytes), (0, 0));
 /// ```
 #[derive(Clone, Debug)]
@@ -369,13 +369,13 @@ mod tests {
         assert_eq!(got.bytes as usize, s.bytes.len());
         assert_eq!((got.bad_bytes, got.tail_bytes), (0, 0));
         assert!(got.began_with_fmt);
-        assert_eq!((got.fmt_matched, got.fmt_mismatched), (32, 0));
+        assert_eq!((got.fmt_matched, got.fmt_mismatched), (34, 0));
     }
 
     #[test]
     fn max_record_is_the_fmt() {
         assert_eq!(MAX_RECORD, 89);
-        assert_eq!(NUM_TYPES, 32);
+        assert_eq!(NUM_TYPES, 34);
     }
 
     #[test]
@@ -390,7 +390,7 @@ mod tests {
                 ID_DSF
             ]
             .map(count),
-            [32, 25, 3, 500, 500, 1000, 10, 100, 100, 70, 10]
+            [34, 25, 3, 500, 500, 1000, 10, 100, 100, 70, 10]
         );
         let imu = got.types[index_of(ID_IMU)];
         assert_eq!(
@@ -420,7 +420,7 @@ mod tests {
     #[test]
     fn a_flipped_header_byte_costs_that_record_and_resynchronises() {
         let s = sample();
-        let victim = 32 + 25 + 3 + 100;
+        let victim = 34 + 25 + 3 + 100;
         let (offset, id) = s.records[victim];
         let len = usize::from(TYPES[index_of(id)].length);
         for (byte, value) in [(0, 0xA2), (1, 0x94), (2, 0x77)] {
@@ -438,7 +438,7 @@ mod tests {
                 let mut want = s.expected;
                 want[index_of(id)].count -= 1;
                 assert_eq!(got.types, want, "everything else is read");
-                assert_eq!((got.fmt_matched, got.fmt_mismatched), (32, 0));
+                assert_eq!((got.fmt_matched, got.fmt_mismatched), (34, 0));
             }
         }
     }
@@ -452,14 +452,14 @@ mod tests {
         assert_eq!(got.bad_bytes, 6);
         assert!(!got.began_with_fmt, "the stream did not begin with it");
         assert_eq!(got.types, s.expected);
-        assert_eq!((got.fmt_matched, got.fmt_mismatched), (32, 0));
+        assert_eq!((got.fmt_matched, got.fmt_mismatched), (34, 0));
         assert_eq!(walk(&[7; 100], 9).bad_bytes, 100);
     }
 
     #[test]
     fn a_stream_cut_in_the_middle_of_a_record_reports_the_tail_not_bad_bytes() {
         let s = sample();
-        let mid = 32 + 25 + 3 + 777;
+        let mid = 34 + 25 + 3 + 777;
         let (offset, id) = s.records[mid];
         let len = usize::from(TYPES[index_of(id)].length);
         for tail in 0..len {
@@ -486,7 +486,7 @@ mod tests {
     #[test]
     fn an_unknown_type_record_is_skipped_as_bad_bytes() {
         let s = sample();
-        let at = s.records[32 + 25 + 3 + 50].0;
+        let at = s.records[34 + 25 + 3 + 50].0;
         let mut data = s.bytes[..at].to_vec();
         data.extend_from_slice(&[0xA3, 0x95, 0x77]);
         data.extend_from_slice(&[0x11; 10]);
@@ -519,7 +519,7 @@ mod tests {
         let mut data = s.bytes.clone();
         data[offset + 9] = b'Z';
         let got = walk(&data, 64);
-        assert_eq!((got.fmt_matched, got.fmt_mismatched), (31, 1));
+        assert_eq!((got.fmt_matched, got.fmt_mismatched), (33, 1));
         assert_eq!((got.bad_bytes, got.tail_bytes), (0, 0));
         assert!(got.began_with_fmt);
         assert_eq!(got.types, s.expected);
@@ -530,13 +530,13 @@ mod tests {
         data[9] = b'C';
         let got = walk(&data, 64);
         assert!(!got.began_with_fmt);
-        assert_eq!((got.fmt_matched, got.fmt_mismatched), (31, 1));
+        assert_eq!((got.fmt_matched, got.fmt_mismatched), (33, 1));
     }
 
     #[test]
     fn a_stream_that_starts_with_another_record_did_not_begin_with_the_fmt_of_fmt() {
         let s = sample();
-        let (offset, _) = s.records[32];
+        let (offset, _) = s.records[34];
         let got = walk(&s.bytes[offset..], 512);
         assert!(!got.began_with_fmt);
         assert_eq!(got.bad_bytes, 0);
@@ -545,7 +545,7 @@ mod tests {
     }
 
     #[test]
-    fn one_record_of_each_of_the_32_types_reads_clean() {
+    fn one_record_of_each_of_the_34_types_reads_clean() {
         let mut s = Sample {
             bytes: Vec::new(),
             records: Vec::new(),
@@ -591,12 +591,14 @@ mod tests {
         s.push(ID_RCL, 29, |b| encode_rcl(b, 29, &Rcl::default()));
         s.push(ID_LRN, 30, |b| encode_lrn(b, 30, [1.0; 4], [2.0; 4], [3; 4], 1, 4.0e-6, 15.0));
         s.push(ID_LRNM, 31, |b| encode_lrnm(b, 31, 1, 6, [1.0; 6], [2; 6]));
+        s.push(ID_ALCM, 32, |b| encode_alcm(b, 32, 0, 1, 6, [875, 1025], [1.0; 6]));
+        s.push(ID_ALC, 33, |b| encode_alc(b, 33, 15.4, 9.0, 0, 1, 2));
         let got = walk(&s.bytes, s.bytes.len());
         expect_clean(&s, &got);
         let counts: Vec<u32> = got.types.iter().map(|t| t.count).collect();
-        let mut want = vec![1u32; 32];
-        want[0] = 32;
+        let mut want = vec![1u32; 34];
+        want[0] = 34;
         assert_eq!(counts, want);
-        assert_eq!(got.records, 63);
+        assert_eq!(got.records, 67);
     }
 }

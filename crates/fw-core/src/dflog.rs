@@ -179,6 +179,10 @@ pub const ID_RCL: u8 = 158;
 pub const ID_LRN: u8 = 159;
 /// Type number of LRNM (the shadow motor learner's map, at each disarm).
 pub const ID_LRNM: u8 = 160;
+/// Type number of ALCM (the allocator's map, frozen at boot; perf-learn M4).
+pub const ID_ALCM: u8 = 161;
+/// Type number of ALC (the allocator's T_hi, about 10 Hz armed).
+pub const ID_ALC: u8 = 162;
 
 /// FMT: describes a type (89 bytes).
 pub const FMT: RecordDef = def(ID_FMT, "FMT", "BBnNZ", "Type,Length,Name,Format,Columns");
@@ -304,6 +308,18 @@ pub const LRNM: RecordDef = def(
     "QBBfHfHfHfHfHfH",
     "TimeUS,M,K,T0,W0,T1,W1,T2,W2,T3,W3,T4,W4,T5,W5",
 );
+/// ALCM: part of one line's allocator map, frozen at boot: the source (0 learned, 1 card), line `M`, first knot `K`
+/// (level K x 125), the highest covered and the highest flown level, then six knots' theta (rad/s per volt; knots past
+/// the 17th are 0).
+pub const ALCM: RecordDef = def(
+    ID_ALCM,
+    "ALCM",
+    "QBBBHHffffff",
+    "TimeUS,Src,M,K,Cov,Top,T0,T1,T2,T3,T4,T5",
+);
+/// ALC: the allocator's V̄ (V), the T_hi in force (N), the source (0 learned, 1 card), the lines whose plateau is
+/// flagged now and the lines latched since arming (bit i: line i).
+pub const ALC: RecordDef = def(ID_ALC, "ALC", "QffBBB", "TimeUS,V,Hi,Src,Pl,Lt");
 
 /// NKF1: an estimator's state (decision-nav-eskf-20261120, 8c, B5): instance (0 the steering estimator, 1 the shadow), attitude quaternion, velocity and position NED (m/s, m), valid bits as NAV's.
 pub const NKF1: RecordDef = def(
@@ -333,9 +349,9 @@ pub const SPN: RecordDef = def(
 );
 
 /// Every record type of the file, FMT first, in the order of the header.
-pub const TYPES: [RecordDef; 32] = [
+pub const TYPES: [RecordDef; 34] = [
     FMT, PARM, MSG, IMU, BARO, MAG, GPS, BAT, RCIN, DEV, DSF, NAV, SETP, DMD, MOT, ESC, RCS, FDS,
-    GPA, GPV, NKF1, NKF2, NKI, MODE, SPN, PPS, PIDT, NTCH, BFS, RCL, LRN, LRNM,
+    GPA, GPV, NKF1, NKF2, NKI, MODE, SPN, PPS, PIDT, NTCH, BFS, RCL, LRN, LRNM, ALCM, ALC,
 ];
 
 /// Size of the header sequence: the FMT of FMT and one FMT for each other type.
@@ -978,6 +994,38 @@ pub fn encode_lrnm(out: &mut [u8], time_us: u64, motor: u8, knot: u8, theta: [f3
     w.pos
 }
 
+/// ALCM: the source, line `motor`, first knot `knot`, the covered and flown top levels and six knots' theta (rad/s per
+/// volt). 42 bytes.
+pub fn encode_alcm(out: &mut [u8], time_us: u64, src: u8, motor: u8, knot: u8, top: [u16; 2], theta: [f32; 6]) -> usize {
+    let Some(mut w) = Writer::start(out, &ALCM) else {
+        return 0;
+    };
+    w.u64(time_us);
+    w.u8(src);
+    w.u8(motor);
+    w.u8(knot);
+    w.u16(top[0]);
+    w.u16(top[1]);
+    for t in theta {
+        w.f32(t);
+    }
+    w.pos
+}
+
+/// ALC: V̄ (V), the T_hi in force (N), the source, the plateau and latched bits. 22 bytes.
+pub fn encode_alc(out: &mut [u8], time_us: u64, vbar: f32, t_hi: f32, src: u8, plateau: u8, latched: u8) -> usize {
+    let Some(mut w) = Writer::start(out, &ALC) else {
+        return 0;
+    };
+    w.u64(time_us);
+    w.f32(vbar);
+    w.f32(t_hi);
+    w.u8(src);
+    w.u8(plateau);
+    w.u8(latched);
+    w.pos
+}
+
 /// PPS: the edge's board time, the latency in us, the edge count and the unpaired count. 31 bytes.
 pub fn encode_pps(out: &mut [u8], time_us: u64, edge_us: u64, latency_us: i32, pulses: u32, unpaired: u32) -> usize {
     let Some(mut w) = Writer::start(out, &PPS) else {
@@ -1242,6 +1290,10 @@ mod tests {
         out.push((ID_LRN, b[..n].to_vec()));
         let n = encode_lrnm(&mut b, 1, 2, 6, [1.0; 6], [2; 6]);
         out.push((ID_LRNM, b[..n].to_vec()));
+        let n = encode_alcm(&mut b, 1, 0, 2, 6, [875, 1025], [1.0; 6]);
+        out.push((ID_ALCM, b[..n].to_vec()));
+        let n = encode_alc(&mut b, 1, 15.4, 9.0, 0, 1, 2);
+        out.push((ID_ALC, b[..n].to_vec()));
         out
     }
 
@@ -1304,12 +1356,12 @@ mod tests {
     }
 
     #[test]
-    fn header_sequence_is_32_fmt_records() {
-        assert_eq!(TYPES.len(), 32);
-        assert_eq!(HEADER_SEQUENCE_LEN, 2848);
-        let mut buf = [0u8; 2858];
-        assert_eq!(write_header(&mut buf), 2848);
-        assert_eq!(write_header(&mut [0u8; 2847]), 0);
+    fn header_sequence_is_34_fmt_records() {
+        assert_eq!(TYPES.len(), 34);
+        assert_eq!(HEADER_SEQUENCE_LEN, 3026);
+        let mut buf = [0u8; 3036];
+        assert_eq!(write_header(&mut buf), 3026);
+        assert_eq!(write_header(&mut [0u8; 3025]), 0);
         for (i, def) in TYPES.iter().enumerate() {
             let rec = &buf[i * 89..(i + 1) * 89];
             assert_eq!(rec[..3], [0xA3, 0x95, 0x80]);
@@ -1399,7 +1451,9 @@ mod tests {
                 ("BFS", 18),
                 ("RCL", 44),
                 ("LRN", 60),
-                ("LRNM", 49)
+                ("LRNM", 49),
+                ("ALCM", 42),
+                ("ALC", 22)
             ]
         );
     }
