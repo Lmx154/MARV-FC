@@ -1,20 +1,25 @@
 #!/usr/bin/env python3
 """The code manifest of .ram_text: one linker input-section pattern per function that must run from SRAM
-(_plan/decision-placement-20261129.md in MARV-V2-drivers, increment I0).
+(_plan/decision-placement-20261129.md in MARV-V2-drivers, increments I0 and I1). memory.x INCLUDEs it, then sram-keep.x.
 
-Usage: tools/place.py (--write | --check) <elf> [--map <map>] [--manifest <file>]
+Usage: tools/place.py --write (--build <name>:<elf>[:<map>])... [--manifest <file>]
+       tools/place.py --check <elf> [--map <map>] [--manifest <file>] [--keep <file>]
 
-  --write   writes the manifest (default memory-ram-code.x, next to memory.x) from the ELF and its link map
-            (default <elf>.map, written by build.rs): one `*(.text.<section>*)` line per function of the core-1
-            closure (without its panic terminals) and of the XIP-off closure, tools/check-ram-code.py's `reach`;
-            sorted, under a header that names the ELF and its sha256.
-  --check   exit 1 when the manifest's lines differ from what --write would write (the header aside).
-Both print the closure, the lines, and the over-capture: input sections of the link that a line matches but that hold
-no closure function (the trailing `*` absorbs `.llvm.<n>` suffixes, and also longer names).
+  --write   writes the manifest (default memory-ram-code.x, next to memory.x): the union, over the builds given, of one
+            `*(.text.<section>*)` line per function of the core-1 closure (without its panic terminals) and of the
+            XIP-off closure, tools/check-ram-code.py's `reach`; each build's link map defaults to <elf>.map (build.rs
+            writes it). Every crate disambiguator `Cs<hash>_` is written `Cs*_`: Cargo features change the hashes, so
+            one line serves every feature build. Sorted, under a header that names each build (its features) and its
+            ELF's sha256. Give it the positive builds only (docs/resources.md lists them), never a negative control.
+  --check   exit 1 when, for this build: a closure function's input section matches no line of the manifest or of
+            sram-keep.x (it would be in flash); a sram-keep.x line matches no input section (stale); the over-capture
+            exceeds 2 048 B; or the manifest is not sorted and unique.
+The over-capture: input sections of the link a manifest line matches that hold no closure function and that no
+sram-keep.x line matches (the trailing `*` absorbs `.llvm.<n>` suffixes, and also longer names).
 
 The section of each function comes from the map, not from its symbol: a function rustc merged into another keeps the
 other's section. Functions of the closures located in .data (the XIP-off routines) and the linker's thunks have no
-.text input section and get no line. Exit 0 ok, 1 --check differs, 2 tool error.
+.text input section and get no line. Exit 0 ok, 1 --check fails, 2 tool error.
 
 Needs python3 (stdlib only) and arm-none-eabi-binutils, as check-ram-code.py.
 """
@@ -35,6 +40,9 @@ crc = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(crc)
 
 MANIFEST = os.path.join(os.path.dirname(HERE), "memory-ram-code.x")
+KEEP = os.path.join(os.path.dirname(HERE), "sram-keep.x")
+DISAMBIGUATOR = re.compile(r"Cs[0-9A-Za-z]+_(?=[0-9])")
+OVER_MAX = 2048
 LINE = re.compile(r"^\s*\*\((\S+)\)\s*$")
 
 
@@ -55,13 +63,15 @@ def closure(path):
 
 
 def manifest_lines(elf, funcs, map_path):
-    """(lines, stats): the sorted patterns, and what was left out and over-captured."""
+    """(patterns, stats, ins): {pattern: set of input-section indices holding closure functions}, what was left out,
+    and the map's input sections."""
     ins, outs = crc.read_map(map_path)
     for n, s in elf.secs.items():
         if n in outs and s["size"] and outs[n] != (s["vma"], s["size"]):
             fail(f"{map_path}: section {n} is {outs[n][1]} B at {outs[n][0]:#x} there, {s['size']} B at {s['vma']:#x} in the ELF (stale map?)")
     starts = [r[0] for r in ins]
     pats = {}  # pattern -> set of input-section indices holding closure functions
+    forms = {}  # demangled function -> its pattern
     skipped = {"in .data": [], "linker thunk": []}
     for f in sorted(funcs):
         i = bisect.bisect_right(starts, f) - 1
@@ -77,27 +87,33 @@ def manifest_lines(elf, funcs, map_path):
         m = re.match(r"^\.text\.([A-Za-z0-9_$.]+?)(?:\.llvm\.\d+)?$", sec)
         if not m:
             fail(f"{elf.funcs[f][2]}: input section {sec} of {archive}({member}) has no function name to match")
-        pats.setdefault(f"*(.text.{m.group(1)}*)", set()).add(i)
-    # Over-capture: every input section of the link a pattern matches, outside the sections of the closure.
-    own = set().union(*pats.values()) if pats else set()
-    over = {}
-    globs = [(p, p[2:-1]) for p in pats]
-    for i, (vma, size, archive, member, sec) in enumerate(ins):
-        if i in own or not sec.startswith(".text."):
-            continue
-        for p, g in globs:
-            if fnmatch.fnmatchcase(sec, g):
-                over[i] = p
-                break
+        p = f"*(.text.{DISAMBIGUATOR.sub('Cs*_', m.group(1))}*)"
+        pats.setdefault(p, set()).add(i)
+        forms[elf.funcs[f][2]] = p
     stats = dict(
         funcs=len(funcs),
         code=sum(elf.funcs[f][0] for f in funcs),
-        sections=len(own),
-        section_bytes=sum(ins[i][1] for i in own),
+        sections=len(set().union(*pats.values())) if pats else 0,
         skipped=skipped,
-        over=[(ins[i][1], ins[i][4], p) for i, p in sorted(over.items())],
+        forms=forms,
     )
-    return sorted(pats), stats
+    stats["section_bytes"] = sum(ins[i][1] for i in set().union(*pats.values())) if pats else 0
+    return pats, stats, ins
+
+
+def globs(lines):
+    """One compiled regex for the input-section names a list of `*(<glob>)` lines matches (None for no line)."""
+    return re.compile("|".join(f"(?:{fnmatch.translate(p[2:-1])})" for p in lines)) if lines else None
+
+
+def over_capture(ins, own, lines, keep):
+    """[(size, section)]: the .text input sections the lines match, outside `own` and outside what `keep` matches."""
+    g, k = globs(lines), globs(keep)
+    return [
+        (size, sec)
+        for i, (vma, size, archive, member, sec) in enumerate(ins)
+        if i not in own and sec.startswith(".text.") and g and g.match(sec) and not (k and k.match(sec))
+    ]
 
 
 def read_manifest(path):
@@ -110,7 +126,17 @@ def read_manifest(path):
 
 def main():
     args = sys.argv[1:]
-    opts = {"--map": None, "--manifest": MANIFEST}
+    opts = {"--map": None, "--manifest": MANIFEST, "--keep": KEEP}
+    builds = []
+    while "--build" in args:
+        i = args.index("--build")
+        if i + 1 >= len(args):
+            fail("--build needs <name>:<elf>[:<map>]")
+        parts = args[i + 1].split(":")
+        if len(parts) not in (2, 3) or not all(parts):
+            fail(f"--build {args[i + 1]}: <name>:<elf>[:<map>] wanted")
+        builds.append((parts[0], parts[1], parts[2] if len(parts) == 3 else parts[1] + ".map"))
+        del args[i : i + 2]
     for k in list(opts):
         if k in args:
             i = args.index(k)
@@ -120,46 +146,86 @@ def main():
             del args[i : i + 2]
     modes = [a for a in args if a in ("--write", "--check")]
     args = [a for a in args if a not in ("--write", "--check")]
-    if len(modes) != 1 or len(args) != 1:
-        fail("usage: tools/place.py (--write | --check) <elf> [--map <map>] [--manifest <file>]")
-    path, mode = args[0], modes[0]
-    map_path = opts["--map"] or path + ".map"
-    elf, core1, xoff = closure(path)
-    lines, st = manifest_lines(elf, core1 | xoff, map_path)
-    sha = hashlib.sha256(open(path, "rb").read()).hexdigest()
-    print(f"place: {path} (sha256 {sha[:16]})")
-    print(f"  closure: {st['funcs']} functions ({st['code']} B): core 1 {len(core1)}, XIP-off {len(xoff)}, both {len(core1 & xoff)}")
-    print(f"  lines {len(lines)}: {st['sections']} input sections, {st['section_bytes']} B; no line: "
-          + ", ".join(f"{len(v)} {k}" for k, v in st["skipped"].items()))
-    print(f"  over-capture: {len(st['over'])} more input sections, {sum(s for s, _, _ in st['over'])} B")
-    for size, sec, p in sorted(st["over"], reverse=True)[:20]:
-        print(f"    {size:6d} {sec[:110]}  (by {p[:60]})")
+    usage = ("usage: tools/place.py --write (--build <name>:<elf>[:<map>])... [--manifest <file>] | "
+             "--check <elf> [--map <map>] [--manifest <file>] [--keep <file>]")
+    if len(modes) != 1 or (modes[0] == "--write" and (args or not builds)) or (modes[0] == "--check" and (builds or len(args) != 1)):
+        fail(usage)
     manifest = opts["--manifest"]
-    if mode == "--write":
+    keep = read_manifest(opts["--keep"])
+    if modes[0] == "--write":
+        union, per, forms = set(), [], {}
+        for name, path, map_path in builds:
+            elf, core1, xoff = closure(path)
+            pats, st, ins = manifest_lines(elf, core1 | xoff, map_path)
+            sha = hashlib.sha256(open(path, "rb").read()).hexdigest()
+            print(f"place: build {name}: {path} (sha256 {sha[:16]})")
+            print(f"  closure: {st['funcs']} functions ({st['code']} B): core 1 {len(core1)}, XIP-off {len(xoff)}, both {len(core1 & xoff)}")
+            print(f"  lines {len(pats)}: {st['sections']} input sections, {st['section_bytes']} B; no line: "
+                  + ", ".join(f"{len(v)} {k}" for k, v in st["skipped"].items()))
+            for fn, p in st["forms"].items():
+                forms.setdefault(fn, set()).add(p)
+            union |= set(pats)
+            per.append((name, path, map_path, sha, len(pats), set().union(*pats.values()) if pats else set(), ins))
+        lines = sorted(union)
+        for name, path, map_path, sha, n, own, ins in per:
+            over = over_capture(ins, own, lines, keep)
+            print(f"  build {name}: over-capture of the union {len(over)} input sections, {sum(s for s, _ in over)} B")
+        variants = sorted(fn for fn, ps in forms.items() if len(ps) > 1)
+        print(f"  union: {len(lines)} lines; functions with more than one line form across the builds: {len(variants)}")
+        for fn in variants[:20]:
+            print(f"    {fn[:120]}")
         with open(manifest, "w") as f:
             f.write(
                 "/* GENERATED by tools/place.py --write: do not edit; regenerate, and review the diff.\n"
-                f" * From the ELF {os.path.basename(path)}, sha256 {sha}, and its link map.\n"
-                f" * The core-1 closure and the XIP-off closure (tools/check-ram-code.py): {st['funcs']} functions, {st['code']} B;\n"
-                f" * one input-section pattern per function, {len(lines)} lines. */\n"
+                " * The union over the builds below of the core-1 closure and the XIP-off closure (tools/check-ram-code.py):\n"
+                " * one input-section pattern per function, crate hashes written Cs*_; positive builds only.\n"
             )
+            for name, path, map_path, sha, n, own, ins in per:
+                f.write(f" * build {name}: ELF sha256 {sha}, {n} lines\n")
+            f.write(f" * {len(lines)} lines; {len(variants)} functions with more than one line form. */\n")
             for p in lines:
                 f.write(p + "\n")
         print(f"  wrote {manifest}")
         return 0
+    path = args[0]
+    map_path = opts["--map"] or path + ".map"
     have = read_manifest(manifest)
-    missing = sorted(set(lines) - set(have))
-    extra = sorted(set(have) - set(lines))
-    dup = len(have) - len(set(have))
-    if not (missing or extra or dup or have != sorted(have)):
-        print(f"  PASS: {manifest} is the closure ({len(have)} lines)")
+    elf, core1, xoff = closure(path)
+    pats, st, ins = manifest_lines(elf, core1 | xoff, map_path)
+    sha = hashlib.sha256(open(path, "rb").read()).hexdigest()
+    own = set().union(*pats.values()) if pats else set()
+    print(f"place: {path} (sha256 {sha[:16]})")
+    print(f"  closure: {st['funcs']} functions ({st['code']} B): core 1 {len(core1)}, XIP-off {len(xoff)}, both {len(core1 & xoff)}")
+    print(f"  {st['sections']} input sections, {st['section_bytes']} B; no line needed: "
+          + ", ".join(f"{len(v)} {k}" for k, v in st["skipped"].items()))
+    g = globs(have + keep)
+    uncovered = sorted((ins[i][1], ins[i][4]) for i in own if not (g and g.match(ins[i][4])))
+    stale = [k for k in keep if not any(globs([k]).match(r[4]) for r in ins)]
+    over = over_capture(ins, own, have, keep)
+    kg = globs(keep)
+    kept = [(r[1], r[4]) for i, r in enumerate(ins) if i not in own and r[4].startswith(".text.") and kg and kg.match(r[4])]
+    over_b = sum(s for s, _ in over)
+    print(f"  manifest {len(have)} lines, sram-keep.x {len(keep)} lines ({len(kept)} input sections, {sum(s for s, _ in kept)} B)")
+    print(f"  over-capture: {len(over)} input sections, {over_b} B (at most {OVER_MAX})")
+    for size, sec in sorted(over, reverse=True)[:20]:
+        print(f"    {size:6d} {sec[:120]}")
+    bad = []
+    if uncovered:
+        bad.append(f"{len(uncovered)} closure input sections ({sum(s for s, _ in uncovered)} B) match no line: they are in flash")
+    if stale:
+        bad.append(f"{len(stale)} sram-keep.x lines match no input section (stale)")
+    if over_b > OVER_MAX:
+        bad.append(f"over-capture {over_b} B > {OVER_MAX} B")
+    if have != sorted(set(have)):
+        bad.append("the manifest is not sorted and unique")
+    if not bad:
+        print(f"  PASS: every closure function is in a line of {os.path.basename(manifest)} or {os.path.basename(opts['--keep'])}")
         return 0
-    print(f"  FAIL: {manifest} is not the closure: {len(missing)} lines missing, {len(extra)} extra, {dup} repeated"
-          + ("" if have == sorted(have) else ", not sorted") + "; run tools/place.py --write")
-    for p in missing[:40]:
-        print(f"    missing {p}")
-    for p in extra[:40]:
-        print(f"    extra   {p}")
+    print("  FAIL: " + "; ".join(bad) + "; run tools/place.py --write (docs/resources.md)")
+    for size, sec in uncovered[:40]:
+        print(f"    no line {size:6d} {sec[:120]}")
+    for k in stale:
+        print(f"    stale   {k[:120]}")
     return 1
 
 

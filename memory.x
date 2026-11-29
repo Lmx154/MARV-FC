@@ -80,72 +80,18 @@ PROVIDE(end_to_start = __start_block_addr - __end_block_addr);
 
 /* Flight core in SRAM. INSERT BEFORE .text is load-bearing: an input
  * section goes to the FIRST rule in script order that matches it; after cortex-m-rt's .text/.rodata
- * these rules would match nothing. Patterns are v0-mangled names. They are the mechanism, not the
+ * these rules would match nothing. The code rules are the generated manifest memory-ram-code.x and the
+ * hand-written sram-keep.x (both copied next to this file by build.rs). They are the mechanism, not the
  * proof: tools/check-ram-code.py is the guard. The copy is `__wrap___pre_init` in src/ram.rs. */
 SECTIONS {
     .ram_text : ALIGN(8)
     {
         __sram_text = .;
-        *(.text.SIO_IRQ_FIFO .text.DMA_IRQ_0 .text.IO_IRQ_BANK0 .text.PIO2_IRQ_0)
-        *(.text._critical_section_1_0_acquire .text._critical_section_1_0_release .text._embassy_time_now)
-        *(.text.__aeabi_mem* .text.*17compiler_builtins3mem*)
-        /* 64-bit division: dshot's PioDshot::new (core 1's start) divides u64 by u32 in some inlining layouts. */
-        *(.text.__aeabi_uldivmod .text.__udivmoddi4 .text.*17compiler_builtins3int19specialized_div_rem*)
-        /* Signed 64-bit division and i64-to-float; the Stepper's array compare. */
-        *(.text.__aeabi_ldivmod .text.__divmoddi4 .text.__aeabi_l2f .text.memcmp)
-        /* The Stepper's target-set compare: the f32 arrays' equality, outlined. */
-        *(.text.*4core5slice3cmpfINtB5_14SlicePartialEqfE17equal_same_length*)
-        *(.text.*8icm45686* .text.*11lsm6dsk320x* .text.*5dshot*)
-        *(.text.*9fw_flight3imu* .text.*9fw_flight8liveness* .text.*9fw_flight3esc*)
-        /* The flight step (IMU1's task calls it): fw_flight's step, gnc and gate, and the binary's Stepper; flight::stat (core 0) stays in flash. */
-        *(.text.*9fw_flight4step* .text.*9fw_flight3gnc* .text.*9fw_flight4gate* .text.*16marv_v2_firmware6flight*7Stepper*)
-        /* What the step runs: the estimator, controller, allocator and their helpers, the gate's handshake
-         * calls, libm, and the soft double-precision and integer-to-float routines libm's sinf/cosf and Mahony call. */
-        *(.text.*9fw_flight5alloc* .text.*9fw_flight6mahony* .text.*9fw_flight3pid* .text.*9fw_flight4quat* .text.*9fw_flight6tuning*)
-        *(.text.*7fw_core9handshake* .text.*4libm4math*)
-        *(.text.__aeabi_d* .text.__aeabi_f2d .text.__aeabi_i2d .text.__aeabi_ul2f .text.*17compiler_builtins5float*)
-        *(.text.*16marv_v2_firmware4imu1* .text.*16marv_v2_firmware4imu2*)
-        /* fw_flight::eskf_n0, the ESKF arithmetic. */
-        *(.text.*9fw_flight7eskf_n0*)
-        *(.text.*9fw_flight11mahony_baro*)
-        /* Eskf: the ESKF3 core and ESKF2 of the steering estimator. */
-        *(.text.*9fw_flight4eskf*)
-        /* EskfSteer and SteerMix: the steering estimator the flight image runs. */
-        *(.text.*9fw_flight8eskf_out*)
-        /* The flight log: the dflog encoders the Stepper calls; core 0's stay in flash. */
-        *(.text.*7fw_core5dflog10encode_imu* .text.*7fw_core5dflog10encode_nav* .text.*7fw_core5dflog11encode_setp*)
-        *(.text.*7fw_core5dflog10encode_dmd* .text.*7fw_core5dflog10encode_mot* .text.*7fw_core5dflog10encode_esc*)
-        *(.text.*7fw_core5dflog10encode_rcs*)
-        /* The navigation records. */
-        *(.text.*7fw_core5dflog11encode_nkf1* .text.*7fw_core5dflog11encode_nkf2* .text.*7fw_core5dflog10encode_nki*)
-        *(.text.*7fw_core5dflog11encode_mode* .text.*7fw_core5dflog10encode_spn*)
-        /* The hands-off state machine, stepped by Flight::step, and the MSG record
-         * the Stepper writes at each change of its state. */
-        *(.text.*9fw_flight9hands_off* .text.*7fw_core5dflog10encode_msg*)
-        /* The RPM notch and its two records: fw_flight::notch, PIDT and NTCH. sinf and cosf are
-         * libm::math (above). */
-        *(.text.*9fw_flight5notch* .text.*7fw_core5dflog11encode_pidt* .text.*7fw_core5dflog11encode_ntch*)
-        /* The shadow motor learner (perf-learn M3), stepped by Flight::step, and its records LRN and LRNM. */
-        *(.text.*9fw_flight11motor_learn* .text.*7fw_core5dflog10encode_lrn* .text.*7fw_core5dflog11encode_lrnm*)
-        /* The mission guidance: fw_flight::guidance (LegGuidance), run by the Stepper. */
-        *(.text.*9fw_flight8guidance*)
-        /* The station's flight commands: the Stepper takes and answers them; decode and exchange (core 0) stay in flash. */
-        *(.text.*9fw_flight7station* .text.*7fw_core10flight_cmd*7Mailbox4take* .text.*7fw_core10flight_cmd*7Mailbox6answer*)
-        *(.text.*7fw_core10flight_cmd10request_of*)
-        /* esc: only its core-1 items (the driver's build, the task); its core-0 readers stay in flash. */
-        *(.text.*16marv_v2_firmware3esc6driver* .text.*16marv_v2_firmware3esc4task* .text.*16marv_v2_firmware3esc11___task_task*)
-        *(.text.*16marv_v2_firmware10imu_inject* .text.*16marv_v2_firmware14flight_latency*)
-        *(.text.*16marv_v2_firmware10core1_main* .text.*16marv_v2_firmware12___fbeat_task* .text.*16marv_v2_firmware6now_us*)
-        *(.text.*10embassy_rp3spi* .text.*10embassy_rp3dma* .text.*10embassy_rp4gpio* .text.*10embassy_rp3pio* .text.*8pio_core*)
-        *(.text.*10embassy_rp9multicore* .text.*10embassy_rp*6RegExt*)
-        *(.text.*16embassy_executor3raw5waker* .text.*16embassy_executor3raw*8Executor* .text.*16embassy_executor8platform6thread*)
-        *(.text.*12atomic_waker* .text.*12embassy_time5delay9block_for* .text.*12embassy_time7instant*)
-        *(.text.*7fw_core6health* .text.*7fw_core5xcore* .text.*7fw_core8rotation* .text.*16embedded_hal_bus3spi* .text.*15embassy_futures4join*)
-        /* rustc merges identical functions into aliases, and the section keeps the name of the one it
-         * kept: raw::Executor::spawn is SyncExecutor::spawn's, raw::Executor::poll is
-         * InterruptExecutor::on_interrupt's, _critical_section_1_0_* are RpSpinlockCs's Impl. */
-        *(.text.*16embassy_executor3raw*12SyncExecutor* .text.*16embassy_executor8platform9interrupt*17InterruptExecutor12on_interrupt)
-        *(.text.*10embassy_rp21critical_section_impl*)
+        /* The code manifest: one input-section pattern per function of the core-1 and XIP-off closures,
+         * generated by tools/place.py --write and checked by place.py --check (docs/resources.md). */
+        INCLUDE memory-ram-code.x
+        /* What the closures cannot see but must stay in SRAM, hand-written, with a reason per line. */
+        INCLUDE sram-keep.x
         . = ALIGN(4);
         __eram_code = .;
         *(.rodata .rodata.*)

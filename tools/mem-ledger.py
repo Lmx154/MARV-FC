@@ -13,7 +13,7 @@ Exit 2: tool error, or the classes do not add up to the SRAM.
 Classes (see docs/resources.md R1 to R5 for the layout):
   code core 1          functions of .ram_text that tools/check-ram-code.py's closure reaches from core 1's roots
                        (the long-branch thunks to panic and defmt functions that sit in .ram_text count: core 1 calls them)
-  code core 0          the other functions in .ram_text (the memory.x globs catch them; core 0 only)
+  code core 0          the other functions in .ram_text (sram-keep.x and the linker's thunks; core 0 only)
   rodata core 1        constants (.rodata moved into .ram_text) in the closure's data extents
   rodata core 0        the rest of the constants
   ram_text gaps        alignment bytes between the symbols of .ram_text's code
@@ -62,7 +62,7 @@ BSS_RULES = [
 # name, label, reference ledger (Fable, M5 ELF 5d43f3e), for the report only
 CLASSES = [
     ("code_core1", "code, core 1 closure", 196892),
-    ("code_core0", "code, core 0 only (globs)", 19342),
+    ("code_core0", "code, core 0 only (sram-keep)", 19342),
     ("ram_text_gaps", "code alignment gaps", None),
     ("rodata_core1", "constants, core 1 closure", 12086),
     ("rodata_core0", "constants, core 0 only", 51962),

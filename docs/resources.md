@@ -276,27 +276,17 @@ SRAM8 and SRAM9 (4 KB each) hold the top 8 KB of core 0's stack: `_stack_start` 
    time MSPLIM = `_stack_end` on core 0 and the bottom of `CORE1_STACK` on core 1, so an overflow of either stack
    is a HardFault, not a silent write into the statics). R5: the copy runs before anything uses SRAM code
    (`__wrap___pre_init`, assembly, wrapped ahead of embassy-rp's `__pre_init`; a violation faults at once on
-   every boot). Maintenance: a new core-1 interrupt becomes a checker root and a pattern line in `memory.x`;
-   a new flight crate gets a pattern line. DShot (2026-11-18) added the root `PIO2_IRQ_0` and the lines
-   `.text.PIO2_IRQ_0`, `*5dshot*`, `*10embassy_rp3pio*`, `*8pio_core*` (named by the checker: `set_config` in
-   `PioDshot::new`, called from `core1_main`), `*9fw_flight3esc*` and three narrow `esc` lines
-   (`*16marv_v2_firmware3esc6driver*`, `*3esc4task*`, `*3esc11___task_task*`): the broad
-   `*16marv_v2_firmware3esc*` also moved the core-0 readers of `src/esc.rs` (about 21 KB) into SRAM.
-   `*10embassy_rp3pio*` also moves core 0's PIO0 code (the SD bus's, about 2.4 KB). Removing `*5dshot*`
-   makes the checker FAIL (13 functions). The flight step (2026-11-19) added
-   `*9fw_flight4step*`, `*9fw_flight3gnc*`, `*9fw_flight4gate*` and `*16marv_v2_firmware6flight*7Stepper*`. With today's stand-ins the whole step is inlined into IMU1's
-   `ImuTask::once`, so the checker passes without them; with `Flight::step` forced out of line, removing them makes
-   it FAIL (1 function, `Flight::step`). The flight code (step 5, P4b, 2026-11-19) added `*9fw_flight5alloc*`,
-   `*9fw_flight6mahony*`, `*9fw_flight3pid*`, `*9fw_flight4quat*`, `*9fw_flight6tuning*`, `*7fw_core9handshake*`,
-   `*4libm4math*`, and `.text.__aeabi_d*`, `__aeabi_f2d`, `__aeabi_i2d`, `__aeabi_ul2f` and
-   `*17compiler_builtins5float*` (the soft double-precision code `libm`'s `sinf`/`cosf` use, and Mahony's u64-to-f32);
-   the flight log (2026-11-19) added one line per `fw_core::dflog` encoder the `Stepper` calls (`encode_imu`, `nav`,
-   `setp`, `dmd`, `mot`, `esc`, `rcs`; not the whole module, whose other encoders are core 0's): without them the
-   checker FAILS (7 functions);
-   `Flight::step` is now out of line in SRAM. Removing the `handshake`/`libm` line makes the checker FAIL (21
-   functions: `sinf`, `cosf`, `sqrtf`, `roundf`, `Handshake::try_arm`, `disarm` and their callees). The card's
-   constants need no line: every `.rodata` is in SRAM already. A pattern change is accepted only with a passing checker (v0 back-references and rustc's merging of
-   identical functions make the patterns inexact: three lines exist only for merged functions' sections). A
+   every boot). Placement (decision-placement-20261129, I1): `.ram_text`'s code rules are the generated manifest
+   `memory-ram-code.x` (one `*(.text.<section>*)` line per function of the core-1 and XIP-off closures, crate hashes
+   written `Cs*_`, the union over the positive builds default, `xip-park`, `quiet-stat` and `restart-bench`; never a
+   negative control) and the hand-written `sram-keep.x` (a reason per line: the two `CriticalSectionRawMutex::lock`
+   closures under core 1's spinlock, `core1_startup` and `gpio::init`). A function missing from both lands in flash and
+   the checker fails. `tools/place.py --check <elf>` (run by `tools/run.sh` except with `ram-negative`) fails when a
+   closure function matches no line, a `sram-keep.x` line matches nothing, or the over-capture passes 2 048 B.
+   To regenerate after a change to core-1 code: build each of the four feature sets (`cargo build --release
+   [--features <f>]`) and copy the ELF and its `.map` aside after each; `tools/place.py --write --build default:<elf>
+   --build xip-park:<elf> --build quiet-stat:<elf> --build restart-bench:<elf>`; rebuild; `--check` each build; review
+   the manifest diff (what core 1 gained). A new core-1 interrupt is also a checker root. A
    binary flashed without `tools/run.sh` skips the checker.
 
 ## Not yet decided or measured

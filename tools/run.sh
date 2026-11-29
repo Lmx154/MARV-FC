@@ -11,12 +11,18 @@
 #   FEATURES=no-fbeat tools/run.sh 30    # the negative control (see README)
 # Before flashing, tools/check-ram-code.py (python3, arm-none-eabi-binutils) checks that nothing the
 # flight core runs lies in flash (decision-ram-code-20261115, R1): it must pass, or with the feature
-# ram-negative (its negative control) it must fail; otherwise nothing is flashed (exit 3).
+# ram-negative (its negative control) it must fail; otherwise nothing is flashed (exit 3). Without ram-negative,
+# tools/place.py --check must also pass (every closure function in a line of memory-ram-code.x or sram-keep.x, over-capture
+# at most 2 KiB); with it, that check is skipped. tools/mem-ledger.py prints the SRAM ledger; the default build (no FEATURES)
+# must also keep tools/mem-budget.toml. Either failure flashes nothing (exit 3).
 set -u
 tmo="${1:-120}"
 bin=marv-v2-firmware
 cd "$(dirname "$0")/.." || exit 1
 
+# build.rs writes the link map to one path for every feature set, and a cached build would not link again and leave
+# another build's map there: the package is relinked each time, so tools/place.py --check reads this build's map.
+cargo clean --release -p "$bin" -q || exit $?
 cargo build --release --bin "$bin" ${FEATURES:+--features "$FEATURES"} || exit $?
 
 mkdir -p logs
@@ -32,6 +38,22 @@ features="${FEATURES:-}"
 [[ " ${features//,/ } " == *" ram-negative "* ]] && want=1
 if [ "$check" -ne "$want" ]; then
     echo "check-ram-code: exit $check, $want required: not flashed" | tee -a "$log"
+    exit 3
+fi
+if [ "$want" -eq 0 ]; then
+    python3 tools/place.py --check "$elf" --map "$elf.map" | tee -a "$log"
+    place=${PIPESTATUS[0]}
+    if [ "$place" -ne 0 ]; then
+        echo "place: exit $place, 0 required: not flashed" | tee -a "$log"
+        exit 3
+    fi
+fi
+budget=()
+[ -z "$features" ] && budget=(--budget tools/mem-budget.toml)
+python3 tools/mem-ledger.py "$elf" "${budget[@]}" | tee -a "$log"
+ledger=${PIPESTATUS[0]}
+if [ "$ledger" -ne 0 ]; then
+    echo "mem-ledger: exit $ledger, 0 required: not flashed" | tee -a "$log"
     exit 3
 fi
 

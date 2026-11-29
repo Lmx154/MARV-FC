@@ -4,26 +4,30 @@
 # there plus an allowance of 1 % of the class, rounded up to 64 B, at least 256 B. Raising a `max` is a decision to
 # spend SRAM: say why in the commit that does it. Lowering one after a saving is the way to keep it.
 #
+# I1, 2026-11-29, df8be13 + placement I1 (default ELF sha256 1d3553db081879d7): the generated manifest replaced the memory.x globs, so
+# the core-0 code in SRAM is sram-keep.x's 2 048 B plus the linker's thunks; code_core0, ram_text_gaps and padding set
+# again by the rule above from that ELF; the other classes unchanged. tools/run.sh gates the default build on this file.
+#
 # `unallocated` is the core-0 stack region (_stack_start - _stack_end) minus `stack_required`, the figure the link
 # ASSERT in memory.x enforces (26 204 B of static chains + 2 048 B margin). It must stay at or above `reserve_min`;
-# 3 684 B today.
+# 21 092 B today (3 684 B before I1).
 
 [sram]
 total = 532480            # 0x20000000 .. 0x20082000, the top of SRAM9; the ELF must agree
 stack_required = 28252    # memory.x: _stack_start - _stack_end >= 26204 + 2048
-reserve_min = 2048        # unallocated SRAM under this fails the check (today 3 684)
+reserve_min = 2048        # unallocated SRAM under this fails the check (today 21 092)
 
 [class.code_core1]
 # code in .ram_text that core 1's closure reaches (tools/check-ram-code.py); growth here is flight-core code
 max = 198876   # 196892 + 1984
 
 [class.code_core0]
-# code the memory.x globs catch that only core 0 runs (candidates to move to flash: docs/memory-audit-20261129.md)
-max = 19598   # 19342 + 256
+# code in .ram_text that only core 0 runs: sram-keep.x (2 048 B) and the linker's thunks
+max = 2354   # 2098 + 256 (I1; 19342 under the globs)
 
 [class.ram_text_gaps]
 # alignment bytes between the functions of .ram_text
-max = 354   # 98 + 256
+max = 342   # 86 + 256 (I1)
 
 [class.rodata_core1]
 # constants core 1 reads (must stay in SRAM)
@@ -63,4 +67,4 @@ max = 8448   # 8192 + 256
 
 [class.padding]
 # alignment between .ram_text, .data, .bss and the stack
-max = 648   # 392 + 256
+max = 472   # 216 + 256 (I1)
