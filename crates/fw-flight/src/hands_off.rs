@@ -1270,6 +1270,17 @@ impl HandsOff {
     }
 }
 
+/// Simulator test hook (feature `sim`, not in the flight image; MARV-sim hands-off campaign, H13's rule-off control).
+/// Placed after the flight code so that the flight image is byte-identical without the feature.
+#[cfg(feature = "sim")]
+impl HandsOff {
+    /// Forgets the anchor (and a pending one), so the anchor distance cannot set the track fault.
+    pub fn sim_clear_anchor(&mut self) {
+        self.anchor = None;
+        self.anchor_pending = false;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

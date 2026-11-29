@@ -2246,6 +2246,41 @@ pub fn encode_nkf(
     )
 }
 
+/// Simulator test hooks (feature `sim`, not in the flight image; MARV-sim hands-off campaign, decision-heading-monitor H12
+/// I-H5's control). Placed after the flight code so that the flight image is byte-identical without the feature.
+#[cfg(feature = "sim")]
+impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
+    /// The H12 track fault as the state machine has it latched after the latest step.
+    pub fn sim_track_fault(&self) -> bool {
+        self.hands_off.track_fault()
+    }
+
+    /// The H13 anchor and braking allowance as the state machine has them after the latest step.
+    pub fn sim_anchor(&self) -> Option<([f32; 2], f32)> {
+        self.hands_off.anchor()
+    }
+
+    /// The control with the rule off (X = infinity for both distances): forgets the target distance the latest step
+    /// measured and the anchor, so the next step's state machine can set the track fault by neither. Called after every
+    /// step (read `sim_anchor` first).
+    pub fn sim_clear_track_error(&mut self) {
+        self.track_error_m = None;
+        self.hands_off.sim_clear_anchor();
+    }
+
+    /// N11/N13 after the latest step: the card's m g (N), the learned hover collective H (N), whether H is in use, and
+    /// BLIND's corrected collective (N) once the one-shot correction was made in this episode.
+    pub fn sim_hover(&self) -> (f32, f32, bool, Option<f32>) {
+        (MASS * GRAVITY_MSS, self.hover_n, self.hover_us >= HOVER_VALID_US, self.blind_trim_n)
+    }
+
+    /// Campaign N2 (N15's evidence) after the latest step: how long TD's three conditions have held together (us), the
+    /// time they must hold (`land_detect_us`), and the low mark ("ever airborne").
+    pub fn sim_td(&self) -> (u64, u64, bool) {
+        (self.still_us, self.land_detect_us, self.lifted)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

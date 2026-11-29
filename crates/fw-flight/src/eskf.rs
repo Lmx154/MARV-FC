@@ -1663,6 +1663,17 @@ impl<const R: usize> Estimator for EskfN<R> {
     }
 }
 
+/// Simulator test hook (feature `sim-fault`, not in the flight image; ported from the heading-mon branch, ba3d45f). Placed
+/// after the flight code so that the flight image is byte-identical without the feature (panic locations keep their lines).
+#[cfg(feature = "sim-fault")]
+impl<const R: usize> EskfN<R> {
+    /// The nominal attitude turned about down by `dpsi` rad (yaw + dpsi). P and the events are not touched.
+    pub fn sim_rotate_yaw(&mut self, dpsi: f32) {
+        let turn = [cosf(0.5 * dpsi), 0.0, 0.0, sinf(0.5 * dpsi)];
+        self.nom.q = normalized(qmul(&turn, &self.nom.q));
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     extern crate std;

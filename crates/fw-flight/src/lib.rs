@@ -92,3 +92,6 @@ pub mod hands_off;
 pub mod station;
 pub mod motor_learn;
 pub mod learn_store;
+
+#[cfg(all(any(feature = "sim", feature = "sim-fault"), target_os = "none"))]
+compile_error!("sim hooks must not be built into the board image");
