@@ -344,13 +344,15 @@ impl Learner {
                 self.m[m].short_since = None;
                 continue;
             }
-            // Plateau: more than 8 % short of the prediction for more than 100 ms, only where the map is covered and at
-            // a steady command (learning's gate): a spin-up or a slew is the rotor lag, not a plateau (log 358).
+            // Plateau: more than 8 % short of the prediction for more than 100 ms, only where the map is covered, sure
+            // lifted outside BLIND and TD, and at a steady command (learning's gates): a spin-up or a slew is the rotor
+            // lag, not a plateau (log 358); on the ground or in TD/BLIND nothing counts (amendment 2026-11-29, I-c).
+            let flying = inp.lifted && !inp.blind && !inp.touchdown;
             let covered = self.level_covered(m, c);
             let short = ratio < 1.0 - PLATEAU_SHORT;
             let steady = covered && short && self.steady(m, now);
             let mo = &mut self.m[m];
-            if !covered {
+            if !covered || !flying {
                 mo.short_since = None;
                 mo.plateau = false;
             } else if short && !steady {
@@ -663,14 +665,15 @@ mod tests {
     }
 
     /// Runs the plateau input on a map covered at level 800: 8 % or more short of prediction for `ms`.
-    fn plateau_run(short: f32, ms: u64, fresh: bool) -> ([Option<PlateauEvent>; 8], usize) {
+    fn plateau_run(short: f32, ms: u64, fresh: bool, lifted: bool) -> ([Option<PlateauEvent>; 8], usize) {
         let (mut l, t0) = covered_at_800();
         let mut ev = [None; 8];
         let mut n = 0;
         let mut t = t0;
         while t <= t0 + ms * 1000 {
             let mut i = inp(t, 800, 1.0 - short, 15.0);
-            i.lifted = false; // the plateau check does not need learning's flags
+            i.lifted = lifted;
+            i.new_omega = [false; 4]; // learning off: the plateau check alone
             if !fresh {
                 i.omega_t_us = [t0; 4];
             }
@@ -685,14 +688,47 @@ mod tests {
 
     #[test]
     fn plateau_needs_a_short_speed_for_over_100_ms() {
-        assert_eq!(plateau_run(0.10, 90, true).1, 0);
-        let (ev, n) = plateau_run(0.10, 150, true);
+        assert_eq!(plateau_run(0.10, 90, true, true).1, 0);
+        let (ev, n) = plateau_run(0.10, 150, true, true);
         assert_eq!(n, 4, "one event per motor, once");
         let e0 = ev[0].unwrap();
         assert_eq!(e0.level, 800);
         assert!(e0.omega < 0.91 * e0.predicted);
         // 5 % short is not a plateau.
-        assert_eq!(plateau_run(0.05, 400, true).1, 0);
+        assert_eq!(plateau_run(0.05, 400, true, true).1, 0);
+    }
+
+    /// Invariant I-c (amendment 2026-11-29): no plateau on the ground (not sure-lifted) or in BLIND or TD.
+    #[test]
+    fn plateau_counts_only_sure_lifted_outside_blind_and_td() {
+        assert_eq!(plateau_run(0.10, 400, true, false).1, 0, "on the ground");
+        // The negative control: the same run sure-lifted fires once per motor.
+        assert_eq!(plateau_run(0.10, 400, true, true).1, 4);
+        for (blind, touchdown) in [(true, false), (false, true)] {
+            let (mut l, t0) = covered_at_800();
+            let mut n = 0;
+            let mut t = t0;
+            while t <= t0 + 400_000 {
+                let mut i = inp(t, 800, 0.90, 15.0);
+                (i.blind, i.touchdown, i.new_omega) = (blind, touchdown, [false; 4]);
+                n += l.update(&i).iter().flatten().count();
+                t += 5_000;
+            }
+            assert_eq!(n, 0, "blind {blind} touchdown {touchdown}");
+            assert!(!(0..4).any(|m| l.plateau(m)));
+        }
+        // A flagged plateau drops when the quad is no longer sure-lifted.
+        let (mut l, t0) = covered_at_800();
+        let mut t = t0;
+        for lifted in [true, false] {
+            for _ in 0..40 {
+                let mut i = inp(t, 800, 0.90, 15.0);
+                (i.lifted, i.new_omega) = (lifted, [false; 4]);
+                l.update(&i);
+                t += 5_000;
+            }
+            assert_eq!((0..4).all(|m| l.plateau(m)), lifted);
+        }
     }
 
     #[test]
@@ -711,7 +747,7 @@ mod tests {
 
     #[test]
     fn plateau_stops_with_stale_erpm_and_recovers() {
-        assert_eq!(plateau_run(0.10, 400, false).1, 0);
+        assert_eq!(plateau_run(0.10, 400, false, true).1, 0);
         // Short, then recovered, then short again: a second event.
         let (mut l, t0) = covered_at_800();
         let mut n = 0;
@@ -719,7 +755,7 @@ mod tests {
         for phase in [0.10, 0.0, 0.10] {
             for _ in 0..60 {
                 let mut i = inp(t, 800, 1.0 - phase, 15.0);
-                i.lifted = false;
+                i.new_omega = [false; 4]; // learning off: the plateau check alone
                 n += l.update(&i).iter().flatten().count();
                 t += 5_000;
             }
@@ -737,7 +773,7 @@ mod tests {
             let mut t = 0;
             while t < 1_000_000 {
                 let mut i = inp(t, level, 0.85, 15.0);
-                i.lifted = false;
+                i.new_omega = [false; 4]; // learning off: the plateau check alone
                 n += l.update(&i).iter().flatten().count();
                 t += 5_000;
             }
@@ -752,13 +788,13 @@ mod tests {
         let mut t = t;
         for _ in 0..200 {
             let mut i = inp(t, 800, 0.85, 15.0);
-            i.lifted = false;
+            i.new_omega = [false; 4]; // learning off: the plateau check alone
             n += l.update(&i).iter().flatten().count();
             t += 5_000;
         }
         assert_eq!(n, 0);
         // The same once both knots are covered: it fires (the control).
-        assert_eq!(plateau_run(0.15, 200, true).1, 4);
+        assert_eq!(plateau_run(0.15, 200, true, true).1, 4);
     }
 
     #[test]
@@ -784,7 +820,7 @@ mod tests {
     #[test]
     fn plateau_ignores_glitch_samples() {
         // 0.4 x prediction is a dropout/glitch, not a plateau.
-        assert_eq!(plateau_run(0.6, 400, true).1, 0);
+        assert_eq!(plateau_run(0.6, 400, true, true).1, 0);
     }
 
     /// The spin-up of log 358 on a map covered at 800: the command ramps 600 -> 800 over 100 ms (5 ms calls) and holds; the
@@ -796,7 +832,7 @@ mod tests {
         let mut t = t0;
         let mut step = |l: &mut Learner, t: u64, level: u16, ratio: f32| {
             let mut i = inp(t, level, ratio, 15.0);
-            i.lifted = false;
+            i.new_omega = [false; 4]; // learning off: the plateau check alone
             n += l.update(&i).iter().flatten().count();
             run_ms = if ratio < 1.0 - PLATEAU_SHORT { run_ms + 5 } else { 0 };
             longest = longest.max(run_ms);
@@ -832,7 +868,7 @@ mod tests {
         let mut t = t0;
         for j in 0..200u16 {
             let mut i = inp(t, 790 + (j % 2) * 30, 0.90, 15.0);
-            i.lifted = false;
+            i.new_omega = [false; 4]; // learning off: the plateau check alone
             n += l.update(&i).iter().flatten().count();
             t += 5_000;
         }

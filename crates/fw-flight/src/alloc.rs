@@ -134,8 +134,9 @@ pub enum MapSource {
 }
 
 /// The allocator on a per-motor map theta (rad/s per volt at the learner's knots), frozen at construction (it has no
-/// setter): thrust K_F (V̄ theta_m(level))^2 with the card's K_F, levels in [IDLE_LEVEL, L_top,m], T_hi(V̄) and the
-/// plateau latch (decision-m4-allocator-20261129).
+/// setter): thrust K_F (V̄ theta_m(level))^2 with the card's K_F, levels in [IDLE_LEVEL, L_top,m], T_hi(V̄); a plateau
+/// never changes T_hi or T_lo, it only raises the anti-windup flags while flagged (decision-m4-allocator-20261129,
+/// amendment 2026-11-29).
 #[derive(Clone, Copy, Debug)]
 pub struct MapAllocator {
     theta: [[f32; KNOTS]; 4],
@@ -150,8 +151,8 @@ pub struct MapAllocator {
     last_t_us: Option<u64>,
     /// T_hi(V̄) after its rise limit, N.
     t_hi: f32,
-    /// By line, K_F w_meas^2 at the plateau, N, until disarm; only falls.
-    latch: [Option<f32>; 4],
+    /// Lines flagged (bit m) at some time since arming, for the log only; cleared at disarm.
+    flagged: u8,
     /// Lines whose plateau the learner flags now.
     plateau: u8,
 }
@@ -241,7 +242,7 @@ impl MapAllocator {
             vbar: V_DEFAULT,
             last_t_us: None,
             t_hi: 0.0,
-            latch: [None; 4],
+            flagged: 0,
             plateau: 0,
         };
         a.t_hi = a.t_hi_target();
@@ -268,14 +269,14 @@ impl MapAllocator {
         self.vbar
     }
 
-    /// The T_hi in force, N: T_hi(V̄) after its rise limit, cut by the plateau latches.
+    /// The T_hi in force, N: T_hi(V̄) after its rise limit; the plateau never changes it (invariant I-a).
     pub fn t_hi(&self) -> f32 {
-        self.latch.iter().flatten().fold(self.t_hi, |h, &l| h.min(l)).max(self.t_lo)
+        self.t_hi.max(self.t_lo)
     }
 
-    /// Lines latched (bit m) since arming.
+    /// Lines flagged (bit m) at some time since arming (the log's field; no effect on the allocation).
     pub fn latched(&self) -> u8 {
-        (0..4).fold(0, |b, m| b | u8::from(self.latch[m].is_some()) << m)
+        self.flagged
     }
 
     /// Lines whose plateau is flagged now (bit m).
@@ -361,7 +362,7 @@ impl Allocator for MapAllocator {
         let target = self.t_hi_target();
         self.t_hi = if target <= self.t_hi { target } else { target.min(self.t_hi * (1.0 + T_HI_RISE_PER_S * dt_s)) };
         if !obs.armed {
-            self.latch = [None; 4];
+            self.flagged = 0;
             self.plateau = 0;
             return;
         }
@@ -371,11 +372,10 @@ impl Allocator for MapAllocator {
                 && w.is_finite()
                 && w > 0.0
             {
-                let t = K_F * w * w;
-                self.latch[m] = Some(self.latch[m].map_or(t, |l| l.min(t)));
                 self.plateau |= 1 << m;
             }
         }
+        self.flagged |= self.plateau;
     }
 }
 
@@ -710,7 +710,7 @@ mod tests {
     }
 
     #[test]
-    fn invariant_8_the_plateau_latch_only_falls_and_clears_at_disarm() {
+    fn invariant_8_the_plateau_flags_follow_the_learner_and_clear_at_disarm() {
         let (theta, covered) = learned_map();
         let mut a = MapAllocator::learned(&theta, &covered, &[false; 4], &Prior::card()).unwrap();
         let hover = MASS * GRAVITY_MSS;
@@ -718,27 +718,66 @@ mod tests {
         let free = a.t_hi();
         assert_eq!(a.allocate(&demand(hover, [0.0; 3])).saturation, NO_FLAGS);
         a.observe(&obs(1250, true, None, [None, Some(1000.0), None, None]));
-        let low = K_F * 1000.0 * 1000.0;
-        assert!((a.t_hi() - low).abs() < 1e-6 && low < free);
+        assert_eq!(a.t_hi(), free, "no cut of T_hi");
         let s = a.allocate(&demand(hover, [0.0; 3])).saturation;
         assert!(s.thrust_high && s.roll && s.pitch && !s.yaw, "{s:?}");
-        // A higher speed later does not raise it; a lower one lowers it; the flag drops with the plateau.
-        a.observe(&obs(2500, true, None, [None, Some(1200.0), Some(990.0), None]));
-        assert!((a.t_hi() - K_F * 990.0 * 990.0).abs() < 1e-6);
+        assert_eq!(a.plateau(), 0b0010);
+        // No latch: the flags drop with the learner's flag, the log field remembers the lines until disarm.
+        a.observe(&obs(2500, true, None, [None, None, Some(990.0), None]));
+        assert_eq!(a.plateau(), 0b0100);
         a.observe(&obs(3750, true, None, [None; 4]));
-        assert!((a.t_hi() - K_F * 990.0 * 990.0).abs() < 1e-6, "held until disarm");
-        assert_eq!(a.latched(), 0b0110);
         assert_eq!(a.plateau(), 0);
-        a.observe(&obs(5000, false, None, [None, Some(500.0), None, None]));
-        assert_eq!(a.latched(), 0);
-        assert!((a.t_hi() - free).abs() < 1e-6);
-        // Negative: eRPM None (no plateau input) never lowers T_hi or raises a flag.
+        assert_eq!(a.allocate(&demand(hover, [0.0; 3])).saturation, NO_FLAGS);
+        assert_eq!(a.latched(), 0b0110);
+        assert_eq!(a.t_hi(), free);
+        // Disarm clears both, even with a plateau input present.
+        a.observe(&obs(5000, true, None, [None, Some(500.0), None, None]));
+        a.observe(&obs(6250, false, None, [None, Some(500.0), None, None]));
+        assert_eq!((a.plateau(), a.latched()), (0, 0));
+        assert_eq!(a.allocate(&demand(hover, [0.0; 3])).saturation, NO_FLAGS);
+        // Negative: eRPM None (no plateau input) never raises a flag.
         let mut b = MapAllocator::learned(&theta, &covered, &[false; 4], &Prior::card()).unwrap();
         for i in 0..100 {
             b.observe(&obs(i * 1250, true, None, [None; 4]));
             assert_eq!(b.allocate(&demand(hover, [0.0; 3])).saturation, NO_FLAGS);
         }
         assert_eq!(b.t_hi(), free);
+    }
+
+    /// Invariant I-a (amendment 2026-11-29): over random sequences of pack volts, arming and plateau inputs, T_hi and
+    /// the levels with the plateau inputs are bit-identical to the same sequence without them; the flags only add.
+    #[test]
+    fn invariant_i_a_plateau_inputs_never_change_t_hi_or_levels() {
+        let (theta, covered) = learned_map();
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rnd = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 40) as f32 / (1u64 << 24) as f32
+        };
+        let hover = MASS * GRAVITY_MSS;
+        let mut plateaus = 0;
+        for _ in 0..20 {
+            let mut with = MapAllocator::learned(&theta, &covered, &[false; 4], &Prior::card()).unwrap();
+            let mut without = with;
+            for i in 0..2000u64 {
+                let v = if rnd() < 0.1 { None } else { Some(13.0 + 4.0 * rnd()) };
+                let armed = rnd() < 0.97;
+                let p: [Option<f32>; 4] = core::array::from_fn(|_| (rnd() < 0.2).then(|| 200.0 + 1500.0 * rnd()));
+                plateaus += p.iter().flatten().count();
+                with.observe(&obs(i * 1250, armed, v, p));
+                without.observe(&obs(i * 1250, armed, v, [None; 4]));
+                assert_eq!(with.t_hi().to_bits(), without.t_hi().to_bits(), "step {i}");
+                let d = demand(hover * (0.2 + 2.0 * rnd()), [0.3 * (rnd() - 0.5), 0.3 * (rnd() - 0.5), 0.05 * (rnd() - 0.5)]);
+                let (yw, yo) = (with.allocate(&d), without.allocate(&d));
+                assert_eq!(yw.levels.level, yo.levels.level, "step {i}");
+                let (sw, so) = (yw.saturation, yo.saturation);
+                assert!(sw.thrust_high >= so.thrust_high && sw.roll >= so.roll && sw.pitch >= so.pitch, "step {i}");
+                assert_eq!((sw.thrust_low, sw.yaw), (so.thrust_low, so.yaw), "step {i}");
+            }
+        }
+        assert!(plateaus > 1000, "the fixture feeds plateau inputs ({plateaus})");
     }
 
     #[test]
