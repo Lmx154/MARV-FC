@@ -40,17 +40,23 @@ parameter change is saved with it. `param reset-all` also resets the `LRN_*` par
 
 ## Station commands: `MAV_CMD_USER_1` (31010)
 
-Answered at once on core 0 (`src/learn.rs`; the decisions are `learn_store::plan_write` and `learn_store::read`).
+On core 0 (`src/learn.rs`; the decisions are `learn_store::plan_write` and `learn_store::read`). A read and every refusal are
+answered at once. An accepted save or clear is an action of the one action book (placement I4, 2026-11-29): the answer is
+IN_PROGRESS 0 %, the core-0 thread-mode task `flash_saver` runs it (never the radio's interrupt), and one final ACK follows
+on the link the command came from; the task checks again before it writes (armed, the live map), so the final ACK can also
+be DENIED 1 or 2. A resend of the same command while it runs is answered IN_PROGRESS. `marv-cli learn save` / `clear`
+print the `0 %` line, then the result.
 
 | param1 | Operation | Answer |
 |---|---|---|
 | 1 | read, param2 = index | ACCEPTED with the value in `COMMAND_ACK.result_param2` |
-| 2 | save | ACCEPTED, `result_param2` = knots written, INFO `LRN saved: n knots, KF k e-9` |
-| 3 | clear (every `LRN_*` to 0, then the flash save) | ACCEPTED, INFO `LRN cleared: card prior from next boot` |
+| 2 | save | IN_PROGRESS 0 %, then ACCEPTED, `result_param2` = knots written, INFO `LRN saved: n knots, KF k e-9` |
+| 3 | clear (every `LRN_*` to 0, then the flash save) | IN_PROGRESS 0 %, then ACCEPTED, INFO `LRN cleared: card prior from next boot` |
 
 Refusals: DENIED code 1 armed (or throttles sent, or a motor-test spin), DENIED 2 no live map yet, DENIED 3 unknown
 operation or index, TEMPORARILY_REJECTED 4 an action is running; FAILED 5 the flash save failed (the parameters are put
-back in RAM). Save and clear send `LRN <save|clear> refused: <why>` (WARNING) with a refusal.
+back in RAM). DENIED 1 and 2 also come as the final ACK when the task finds them at execution; FAILED with code 0 when the
+action passed the storage time limit (3 s). Save and clear send `LRN <save|clear> refused: <why>` (WARNING) with a refusal.
 
 Read indices: 0..67 live knot m x 17 + k; 68 live K_F (f32 bits); 100..167 saved knot (0: nothing saved there, or the
 stored map not usable); 168 `LRN_KF` (f32 bits); 169 the stored map's status (0 none, 1 usable, 2 schema version,

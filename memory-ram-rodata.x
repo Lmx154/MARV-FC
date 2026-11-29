@@ -3,11 +3,11 @@
  * objects, that owns a function of the core-1 closure (data roots included) or of the XIP-off closure, or a
  * constant those closures reach; the union over the builds below, positive builds only. memory.x INCLUDEs it in
  * .ram_text after the code; every other archive's constants go to .rodata in flash (cortex-m-rt's link.x).
- * build default: ELF sha256 40364f6931d36a95fae99e7d1d25218b4a79eaa85d9eb0dd8b2555f80c0de448, 17 archives
- * build xip-park: ELF sha256 219ee0212849d5dcef06ea9c88172b3f718f618953ee31f0450e9c7a8a6e9ea5, 17 archives
- * build quiet-stat: ELF sha256 18cb05b7c83caf3eb14faac8921a9858fc97df8451d054cfa6358a393a51cf99, 17 archives
- * build restart-bench: ELF sha256 7239a0dcfd94ca6a6ebb721e1cbc0d38161227d368d8afbaf031f3d5d39a72c4, 17 archives
- * build fake-armed: ELF sha256 144a60e23cd6f793c7ff7b0de93eabf9b6e46d5da0a905e372380b359ed74900, 17 archives
+ * build default: ELF sha256 90eaa92d46e448118bacefe7e1db806565be2d5c21e2aa6463ceb2bc3ebb084f, 17 archives
+ * build xip-park: ELF sha256 52a56bbb724b7955854e0778fdc4651e8b6ddb3089668bb29286687d8fcdc5c1, 17 archives
+ * build quiet-stat: ELF sha256 f50618307b825c501a2e0a8b78737a07bf80b0e9e29efe7ec459fe4749cf0ddb, 17 archives
+ * build restart-bench: ELF sha256 eed3abc29ee289b94ef711723ae34024a3075e5e264735a4eb7a6f47f0ca143c, 17 archives
+ * build fake-armed: ELF sha256 c33d063d62bcce95913f4d69ede1104173f0a89696beae0a18a28c78219c731d, 17 archives
  * 16 archives from the closures, 1 kept. */
 */libatomic_waker-*.rlib:*(.rodata .rodata.*)
 */libcompiler_builtins-*.rlib:*(.rodata .rodata.*)

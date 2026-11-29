@@ -84,11 +84,11 @@ priority (P3). Data-ready and PPS inputs (GPIO15, 7, 6, 21, 4, 5) all go through
 
 | Item | Assignment | Status |
 |---|---|---|
-| Core 0, the I/O core: thread-mode executor | `embassy_rp::init`, the time driver; usb_link (`usb-cdc`'s futures are not `Send`: built here), rc_link, baro, mag, gnss, batt, supervisor, actions, settings and flash_saver, beat0, led (BUILT 2026-11-18: `src/led.rs`, a 20 ms `Ticker`, PIO1 SM1, GPIO43; run on the board 2026-11-18 and seen by the owner, README, Status LED); later sd_logger | DECIDED (design, two-core amendment) |
+| Core 0, the I/O core: thread-mode executor | `embassy_rp::init`, the time driver; usb_link (`usb-cdc`'s futures are not `Send`: built here), rc_link, baro, mag, gnss, batt, supervisor, actions, settings and flash_saver (BUILT 2026-11-29, placement I4: `actions::flash_saver`, woken by `SAVE_WAKE`; it runs the book's save, reload, learn save and learn clear, whichever link admitted them), beat0, led (BUILT 2026-11-18: `src/led.rs`, a 20 ms `Ticker`, PIO1 SM1, GPIO43; run on the board 2026-11-18 and seen by the owner, README, Status LED); later sd_logger | DECIDED (design, two-core amendment) |
 | Core 0: `SWI_IRQ_1` interrupt executor | the watchdog's monitor only, priority 1 (BUILT: `src/watchdog.rs`) | DECIDED |
-| Core 0: `SWI_IRQ_0` | the receiver task `rc_link` alone, priority P3 (0xC0), below the monitor's `SWI_IRQ_1` (P1) (2026-11-15) | DECIDED |
+| Core 0: `SWI_IRQ_0` | the receiver task `rc_link` alone, priority P3 (0xC0), below the monitor's `SWI_IRQ_1` (P1) (2026-11-15). No settings flash work since placement I4 (S4: `tools/stack-chain.py --gate` fails when `settings::save`, `reload`, `guarded` or `load_from_flash` is reachable from any interrupt; negative control `save-irq-negative`); its chain with the 108 B frame at most 9 400 B (9 340 B at I4, 11 980 B before) | DECIDED |
 | Core 1, the FLIGHT core: thread-mode executor | imu1 (BUILT: `fw_flight::imu` over the ICM-45686), imu2 (BUILT: `fw_flight::imu` over the LSM6DSK320X), fbeat (liveness, BUILT), esc (BUILT 2026-11-18: one DShot exchange per 1 ms, paced with `SpinDelay`); the flight step runs inside imu1, once per sample, after the publish (BUILT 2026-11-19, `src/flight.rs`; since step 5 P6 with the sticks from `rc::FLIGHT_RC`, arming on channel 5, and the esc task sending its command). The esc task's wait is a clock poll that wakes itself, so core 1's executor no longer sleeps: a core-1 load figure must come from task timings, not idle time. Every flight peripheral is built inside core 1's entry closure so its interrupt lands there. No interrupt executor on core 1 (it could not be woken from core 0) | DECIDED |
-| Core 1 stack | a `static`, 20 KiB (placement I2, 2026-11-29: the owner's 2 KiB margin rule for core 1); `tools/stack-chain.py --gate` (run by `tools/run.sh`) fails when core 1's computed chain from its entry `core1_startup` + 2 KiB exceeds it (14 236 B today); MSPLIM guard set by `spawn_core1`; the `[STAT] watchdog:` line prints its high-water mark | DECIDED |
+| Core 1 stack | a `static`, 20 KiB (placement I2, 2026-11-29: the owner's 2 KiB margin rule for core 1); `tools/stack-chain.py --gate` (run by `tools/run.sh`) fails when core 1's computed chain from its entry `core1_startup` + 2 KiB exceeds it (14 396 B at I4, 14 236 B at I3: rustc no longer inlines `imu2::adapter` into `core1_main`); MSPLIM guard set by `spawn_core1`; the `[STAT] watchdog:` line prints its high-water mark | DECIDED |
 | Hardware watchdog | owned and fed by core 0's monitor, 1600 ms period, `pause_on_debug(true)`, only while `BEAT0` and `PONG` both changed less than 200 ms ago; scratch registers 0 to 3 hold the reset record (layout version 2; 4 to 7 are the boot ROM's). BUILT | DECIDED |
 
 ## Internal SRAM (measured from the ELF, normal build, 2026-11-16)
@@ -198,8 +198,9 @@ SRAM8 and SRAM9 (4 KB each) hold the top 8 KB of core 0's stack: `_stack_start` 
    (`embassy_rp::flash`, `in_ram`), and afterwards the PSRAM mapping must be redone (`qmi-psram` `remap()`). While
    it runs no device is sampled, no DShot frame is sent, and the watchdog is not fed. Measured (2026-11-15,
    100 saves of one 4 KB sector: erase, then program of one 256-byte page): 30.6 to 44.8 ms, mean 40.2 ms,
-   almost all of it the erase. Today the save runs inside the `245` command's action on the link task
-   (`src/settings.rs`, ONLY on an explicit save), not in a separate `flash_saver` task; the PSRAM is mapped since
+   almost all of it the erase. Since placement I4 (2026-11-29) every settings save and reload (`245`, and the learn save
+   and clear of `31010`) runs in the core-0 thread-mode task `flash_saver` (`src/settings.rs`, ONLY on an explicit save),
+   never on an interrupt (S4; `psram::after_flash_op` counts a call outside thread mode as a violation); the PSRAM is mapped since
    decision-psram-offload-20261121 (W2, W3), so `settings::guarded` calls `psram::after_flash_op()` (`remap()`, then a canary
    check) right after each flash erase and program.
 2. A bus call of a sensor driver is never cancelled (embassy-rp 0.10): the timeout goes around the data-ready
@@ -294,7 +295,8 @@ SRAM8 and SRAM9 (4 KB each) hold the top 8 KB of core 0's stack: `_stack_start` 
    `core1_startup` (since I2), so `spawn_core1`'s closure and what runs before `core1_main` are in it. A function missing from both lands in flash and
    the checker fails. `tools/place.py --check <elf>` (run by `tools/run.sh` except with `ram-negative` or `rodata-negative`) fails when a
    closure function matches no line, a `sram-keep.x` line matches nothing, or the over-capture passes 2 048 B, and on `memory-ram-rodata.x` as under R3' above.
-   To regenerate after a change to core-1 code: build each of the five feature sets (`cargo build --release
+   To regenerate after a change to core-1 code (or to any code of the binary crate: its codegen units move with it, and
+   with them rustc's inlining in core-1 functions, as at I4): build each of the five feature sets (`cargo build --release
    [--features <f>]`) and copy the ELF and its `.map` aside after each; `tools/place.py --write --build default:<elf>
    --build xip-park:<elf> --build quiet-stat:<elf> --build restart-bench:<elf> --build fake-armed:<elf>` (it also writes `memory-ram-rodata.x`, the union of the archive sets); rebuild; `--check` each build; review
    the diffs of both files (what core 1 gained). A new core-1 interrupt is also a checker root. A

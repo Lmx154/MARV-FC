@@ -1331,6 +1331,7 @@ async fn main(spawner: Spawner) {
     spawner.spawn(defmt::unwrap!(usb_device(device)));
     spawner.spawn(defmt::unwrap!(usb_link(tx, rx, link)));
     spawner.spawn(defmt::unwrap!(supervisor()));
+    spawner.spawn(defmt::unwrap!(actions::flash_saver()));
     spawner.spawn(defmt::unwrap!(beat0()));
     spawner.spawn(defmt::unwrap!(led::task(p.PIO1, p.PIN_43)));
     spawner.spawn(defmt::unwrap!(baro::task(baro::adapter(

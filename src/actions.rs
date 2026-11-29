@@ -2,7 +2,7 @@
 //! Link id 0 is USB, 1 the radio (`crate::LINK_*`); the final ACK goes only to the origin link. `armed` is the flight core's handshake (`settings::HANDSHAKE`),
 //! flight throttles sent (`esc::ESC`) or a motor-test spin; `hil` is false.
 //! Actions: restart of every registry row, the self-test of MAG, IMU1 and IMU2 (the driver's test, then the restart under the same request number; one STATUSTEXT with the result before the final ACK),
-//! parameters to defaults (all, calibration), save to and reload from the flash settings region (`settings`), reboot (the watchdog monitor resets the board 100 ms after the final ACK was handed to the link; nothing is saved),
+//! parameters to defaults (all, calibration), save to and reload from the flash settings region (`settings`) and the motor learner's save and clear (`learn`), these four in the [`flash_saver`] task on core 0 in thread mode, never on an interrupt; reboot (the watchdog monitor resets the board 100 ms after the final ACK was handed to the link; nothing is saved),
 //! and the gyro, the one-position accelerometer and the compass calibrations (`calibration`). Every other action the book admits ends FAILED at once with one STATUSTEXT "<what>: not built yet".
 
 use core::cell::{Cell, RefCell};
@@ -10,6 +10,7 @@ use core::cell::{Cell, RefCell};
 use core::sync::atomic::{AtomicU8, Ordering};
 use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::signal::Signal;
 use fw_core::admission::{Action, ActionBook, Effect, MotorTest};
 use fw_core::calib::Kind;
 use fw_core::esc::TestCmd;
@@ -57,9 +58,33 @@ pub fn motor_spin() -> bool {
     })
 }
 
-/// An action of the book is running (core 0): the motor learner's save and clear wait for it (`learn`).
-pub fn busy(now_ms: u64) -> bool {
-    BOOK.lock(|b| b.borrow_mut().busy(now_ms))
+/// Wakes [`flash_saver`]: a save, a reload, a learn save or a learn clear was admitted.
+static SAVE_WAKE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+
+/// The motor learner's save or clear (`learn`), admitted into the book: `refusal(busy)`, asked inside the book's lock,
+/// is the station's own check; a refused request is not admitted, unless it is a retransmission of the running one
+/// (IN_PROGRESS). `Ok`: the answer to send (the action started, or the retransmission's IN_PROGRESS).
+pub fn admit_learn<R>(
+    action: Action,
+    req: &CommandRequest,
+    link: u8,
+    now_ms: u64,
+    refusal: impl FnOnce(bool) -> Result<(), R>,
+) -> Result<CommandOutcome, R> {
+    let (decision, refused) = BOOK.lock(|b| {
+        let mut book = b.borrow_mut();
+        let refused = refusal(book.busy(now_ms)).err();
+        (book.admit_action(action, req, link, refused.is_some(), now_ms), refused)
+    });
+    if let Effect::Start(action) = decision.effect {
+        defmt::info!("[INFO] action {=str} starts", action_name(action));
+        start(action, now_ms);
+        return Ok(decision.outcome);
+    }
+    match refused {
+        Some(r) if decision.outcome.result != MavResult::MAV_RESULT_IN_PROGRESS => Err(r),
+        _ => Ok(decision.outcome),
+    }
 }
 
 /// The pre-arm reasons the supervisor tick last found (`fw_core::arming::Reasons` bits), for the
@@ -135,6 +160,8 @@ fn action_name(action: Action) -> &'static str {
         Action::DeviceRestart(MarvDevice::MARV_DEVICE_SD) => "restart SD",
         Action::DeviceRestart(_) => "restart",
         Action::DeviceSelfTest(_) => "self-test",
+        Action::LearnSave => "learn save",
+        Action::LearnClear => "learn clear",
     }
 }
 
@@ -154,7 +181,7 @@ pub fn command(req: &CommandRequest, link: u8, now_ms: u64) -> CommandOutcome {
         return motor_test(req, link, now_ms);
     }
     if req.command == MavCmd::MAV_CMD_USER_1 {
-        return crate::learn::command(req, now_ms);
+        return crate::learn::command(req, link, now_ms);
     }
     // While armed, while flight throttles are sent or while a motor-test spin runs, every other action is refused.
     // The permit is cleared before ARMED is loaded (the Dekker pair with the gate, `fw_core::handshake`); no await from here to the action's state.
@@ -346,8 +373,14 @@ fn run(action: Action, now_ms: u64) {
     match action {
         Action::StorageDefaultsAll => defaults(false, now_ms),
         Action::StorageDefaultsCalibration => defaults(true, now_ms),
-        Action::StorageSave => save(),
-        Action::StorageReload => reload(),
+        Action::StorageSave | Action::StorageReload | Action::LearnSave | Action::LearnClear => {
+            // NEGATIVE CONTROL of S4 (feature `save-irq-negative`): the save runs in place, so a radio save reaches the flash from SWI_IRQ_0.
+            #[cfg(feature = "save-irq-negative")]
+            if action == Action::StorageSave {
+                return save();
+            }
+            SAVE_WAKE.signal(());
+        }
         Action::Reboot => {
             crate::watchdog::request_reboot(now_ms as u32);
             end(now_ms, action, MavResult::MAV_RESULT_ACCEPTED);
@@ -442,14 +475,64 @@ fn now() -> u64 {
     embassy_time::Instant::now().as_millis()
 }
 
+/// Core 0's flash saver, a thread-mode task: at each wake it runs the book's running action if that is a save, a reload,
+/// a learn save or a learn clear, and nothing on a stale or expired wake (`ActionBook::saver_job`, S3). The action ends
+/// through [`end_outcome`]; its final ACK goes out through [`next_ack`] on the origin link.
+#[embassy_executor::task]
+pub async fn flash_saver() -> ! {
+    fw_flight::tagged(&crate::watchdog::RUNNING0, task::ACTION, async {
+        loop {
+            SAVE_WAKE.wait().await;
+            let Some(action) = BOOK.lock(|b| b.borrow_mut().saver_job(now())) else {
+                defmt::info!("[INFO] flash saver: wake with no job");
+                continue;
+            };
+            #[cfg(feature = "arm-after-admit")]
+            arm_after_admit(true);
+            match action {
+                Action::StorageSave => save(),
+                Action::StorageReload => reload(),
+                Action::LearnSave | Action::LearnClear => {
+                    let outcome = crate::learn::execute(action == Action::LearnSave);
+                    end_outcome(now(), action, outcome);
+                }
+                _ => {}
+            }
+            #[cfg(feature = "arm-after-admit")]
+            arm_after_admit(false);
+        }
+    })
+    .await
+}
+
+/// Feature `arm-after-admit`: the handshake's armed flag is set after the admission and before the action runs
+/// (standing in for the flight core's gate), so the save must end FAILED "armed"; cleared again after it.
+#[cfg(feature = "arm-after-admit")]
+fn arm_after_admit(arm: bool) {
+    let hs = &crate::settings::HANDSHAKE;
+    if arm {
+        hs.set_permit(true);
+        let armed = hs.try_arm();
+        defmt::info!("[INFO] arm-after-admit: armed flag set before the action: {=bool}", armed);
+    } else {
+        hs.disarm();
+        hs.set_permit(false);
+        defmt::info!("[INFO] arm-after-admit: armed flag cleared after the action");
+    }
+}
+
 fn end(now_ms: u64, action: Action, result: MavResult) {
-    if BOOK.lock(|b| b.borrow_mut().finish(now_ms, result)) {
+    end_outcome(now_ms, action, CommandOutcome::new(result));
+}
+
+fn end_outcome(now_ms: u64, action: Action, outcome: CommandOutcome) {
+    if BOOK.lock(|b| b.borrow_mut().finish_outcome(now_ms, outcome)) {
         defmt::info!(
             "[INFO] action {=str} ended: {=str}",
             action_name(action),
-            result_name(result)
+            result_name(outcome.result)
         );
-        led_event(action, result);
+        led_event(action, outcome.result);
     }
 }
 

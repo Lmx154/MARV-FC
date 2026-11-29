@@ -21,14 +21,20 @@
 # counts extents up to the next symbol and the neighbours moved); padding raised to 356 + 256: .bss is aligned to 512 B, so the
 # gap after .data moves with its end (0 to 511 B); the other classes unchanged. "closure constants in XIP" must be 0 (R3').
 #
+# I4, 2026-11-29, 10b38ce + placement I4 (default ELF sha256 df57a560d53fe498): the settings and learn saves moved from the radio's
+# SWI_IRQ_0 into the core-0 task flash_saver. .bss grew 368 B: the task's pool (88 B, in bss_pools: 99 904 B, within its max),
+# SAVE_WAKE 12 B, 12 B of merged statics, and 256 B of alignment inside .bss that the ledger counts in .bss other; so bss_other
+# is set again by the rule above from that ELF (13 011 B; 12 731 B at I3); the other classes unchanged (code_core1 197 186 B,
+# +42 B: rustc no longer inlines imu2::adapter into core1_main).
+#
 # `unallocated` is the core-0 stack region (_stack_start - _stack_end) minus `stack_required`, the figure the link
 # ASSERT in memory.x enforces (the 26 204 B floor, kept at or above the static chains, + 2 048 B margin). It must stay
-# at or above `reserve_min`; 25 700 B today (16 996 B at I2, 21 092 B at I1, 3 684 B before I1).
+# at or above `reserve_min`; 25 332 B today (25 700 B at I3, 16 996 B at I2, 21 092 B at I1, 3 684 B before I1).
 
 [sram]
 total = 532480            # 0x20000000 .. 0x20082000, the top of SRAM9; the ELF must agree
 stack_required = 28252    # memory.x: _stack_start - _stack_end >= 26204 + 2048
-reserve_min = 2048        # unallocated SRAM under this fails the check (today 25 700)
+reserve_min = 2048        # unallocated SRAM under this fails the check (today 25 332)
 
 [class.code_core1]
 # code in .ram_text that core 1's closure reaches (tools/check-ram-code.py); growth here is flight-core code
@@ -72,7 +78,7 @@ max = 12545   # 12289 + 256
 
 [class.bss_other]
 # the rest of .bss (statics, rings, buffers)
-max = 12987   # 12731 + 256
+max = 13267   # 13011 + 256 (I4; 12987 before)
 
 [class.uninit_defmt]
 # defmt-rtt's buffer

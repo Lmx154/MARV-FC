@@ -151,6 +151,13 @@ corrupt-newest = []
 # firmware version might (save-foreign).
 guard-negative = []
 save-foreign = []
+# The settings check of S1 (decided at execution): the flash saver task sets the handshake's armed flag after a save, reload,
+# learn save or learn clear was admitted and before it runs (clearing it after), so a save must end FAILED "armed" and a
+# learn save or clear DENIED 1 (arm-after-admit). NEGATIVE CONTROL of S4: a save admitted on the radio runs in place on its
+# SWI_IRQ_0 executor, so tools/stack-chain.py --gate must FAIL naming settings::save (save-irq-negative; a static check,
+# never flashed, never in the place.py union).
+arm-after-admit = []
+save-irq-negative = []
 # NEGATIVE CONTROL of core 0's stack guard (memory.x `_stack_end`, MSPLIM): 10 s after a start the watchdog
 # did not cause, a core-0 task recurses until the stack pointer is 2 KiB below `_stack_end`: with the
 # guard it faults (the watchdog resets, boot report "TimedOut, record false"); without it `[FAIL]`.

@@ -8,7 +8,12 @@ Usage: tools/stack-chain.py <elf> [--all] [--root REGEX] [--strict] [--gate]
                     G3, core 1: its computed chain + 2 048 B > its stack (the SIZE of `spawn_core1::<_, SIZE>`);
                     core-0 floor: core 0's larger computed figure (after start-up, or the boot sequence) > the
                     constant of memory.x's stack ASSERT (`_stack_start - _stack_end >= <floor> + 2048`), so the
-                    floor cannot go stale below the chain
+                    floor cannot go stale below the chain;
+                    rc: SWI_IRQ_0 (the radio's executor, with its 108 B frame) > 9 400 B (placement I4);
+                    S4: a function of the settings flash work (settings::save, reload, guarded, load_from_flash,
+                    their closures) reachable from any interrupt root of either core, over the edges below with the
+                    dispatch resolved to that interrupt's task (none of those functions in the ELF is a tool error);
+                    its negative control is the feature save-irq-negative
 
 How a depth is computed
   Per function, the bytes it holds on the stack: sp's delta from its prologue, followed through the function's
@@ -308,6 +313,9 @@ CORE1_ENTRY = r"10embassy_rp9multicore11spawn_core113core1_startup"
 CORE1_ENTRY_ARGS = 8
 SPAWN_CORE1 = re.compile(r"^embassy_rp::multicore::spawn_core1::<.*, (\d+)>$")
 MARGIN = 2048  # B, memory.x's margin, for both cores
+RC_MAX = 9400  # B, SWI_IRQ_0 with its exception frame, since the saves left it (placement I4)
+# S4: the settings flash work, which runs only in thread mode (the flash saver task, main at boot, save-loop's task).
+SAVE_FNS = re.compile(r"(?<!\w)marv_v2_firmware::settings::(save|reload|guarded|load_from_flash)(::|$)")
 MEMORY_X = os.path.join(os.path.dirname(HERE), "memory.x")
 FLOOR_ASSERT = re.compile(r"ASSERT\(_stack_start - _stack_end >= (\d+) \+ 2048\b")
 
@@ -396,6 +404,30 @@ class Walk:
             return res
 
         return go(root)
+
+    def path_to(self, root, targets, goal):
+        """A call path from root to a function in `goal` over the same edges as `deepest` (the dispatch resolved to
+        `targets`), or None."""
+        prev, todo = {root: None}, [root]
+        while todo:
+            f = todo.pop()
+            if f in goal:
+                out = []
+                while f is not None:
+                    out.append(f)
+                    f = prev[f]
+                return out[::-1]
+            fn = self.F.get(f)
+            if f in self.panic or fn is None:
+                continue
+            nxt = [g for d, g, s in fn.calls]
+            if any(s in self.dispatch for s, d, t in fn.indirect):
+                nxt += list(targets)
+            for g in nxt:
+                if g not in prev:
+                    prev[g] = f
+                    todo.append(g)
+        return None
 
 
 def find_one(elf, pat, what, required=True):
@@ -532,6 +564,7 @@ def main():
         res = reach("IRQ0:" + nm, w.deepest(a, (irq_task[nm],) if nm in irq_task else ()))
         if res is not None:
             levels[pr].append((nm, res[0] + EXC_FRAME, res[2]))
+    rc_bytes = next((b for nm, b, u in levels.get(CORE0_PRIO["SWI_IRQ_0"], []) if nm == "SWI_IRQ_0"), None)
     print(f"core 0 interrupts, each with its {EXC_FRAME} B exception frame (equal priorities do not nest):")
     worst_level = {}
     for pr in sorted(levels):
@@ -615,6 +648,13 @@ def main():
         print("UNBOUNDED: none")
     bad = False
     if gate:
+        save_fns = {a for a in F if SAVE_FNS.search(w.name(a))}
+        if not save_fns:
+            raise SystemExit(f"stack-chain: ERROR: S4: no function matches /{SAVE_FNS.pattern}/")
+        irq_roots = [("IRQ0:" + nm, a, (irq_task[nm],) if nm in irq_task else ()) for nm, a in sorted(irq.items())
+                     if nm not in CORE0_NOT_ENABLED]
+        irq_roots += [("IRQ1:" + nm, irq[nm], ()) for nm in CORE1_IRQS if nm in irq]
+        s4 = [(rid, p) for rid, a, tg in irq_roots if (p := w.path_to(a, tg, save_fns))]
         try:
             floors = FLOOR_ASSERT.findall(open(MEMORY_X).read())
         except OSError as e:
@@ -624,10 +664,16 @@ def main():
         floor = int(floors[0])
         g3 = total1 + MARGIN <= size1
         f0 = worst0 <= floor
+        rc_ok = rc_bytes is not None and rc_bytes <= RC_MAX
         print("gates:")
         print(f"  G3 core 1: chain {total1} + margin {MARGIN} = {total1 + MARGIN} B <= its stack {size1} B: {'PASS' if g3 else 'FAIL'}")
         print(f"  core-0 floor: computed {worst0} B (after start-up {total0}, boot {bt[0] + worst_level[0][1]}) <= memory.x's floor {floor} B: {'PASS' if f0 else 'FAIL'}")
-        bad = not (g3 and f0)
+        print(f"  rc: SWI_IRQ_0 {rc_bytes} B (with its {EXC_FRAME} B frame) <= {RC_MAX} B: {'PASS' if rc_ok else 'FAIL'}")
+        print(f"  S4: settings flash work ({len(save_fns)} functions) from the {len(irq_roots)} interrupt roots: "
+              f"{'PASS, reached from none' if not s4 else 'FAIL, reached from ' + str(len(s4))}")
+        for rid, p in s4:
+            print(f"    {rid}: " + " -> ".join(w.name(f)[:70] for f in p))
+        bad = not (g3 and f0 and rc_ok and not s4)
         print(f"stack-chain: gates {'FAIL' if bad else 'ok'}")
     return 1 if bad or (strict and sites) else 0
 

@@ -55,6 +55,7 @@ A check is only trusted if its negative control fails as expected.
 | `stack-negative` | A core-0 task overruns its stack: it must fault; without the guard it logs `[FAIL]` |
 | `f4-negative` | A DMA channel built on core 0 before the start-up check: the check must FAIL |
 | `guard-negative` | Settings flash writes outside the region are refused before any flash call |
+| `save-irq-negative` | A save admitted on the radio runs on its `SWI_IRQ_0` executor: `tools/stack-chain.py --gate` must FAIL its S4 line naming `settings::save` (static check, never flashed) |
 
 ## Feature flags
 
@@ -65,7 +66,7 @@ Cargo features are off by default; they add board checks and fault injections. B
 | Fault injection, BARO | `inject-baro-transient`, `-persistent`, `-missed-edge`, `-silent`, `-verify`, `-por`, `-stuck`, `-fail-until-restart`, `-hang-once`, `-hang-boot`, `-hang-forever` | Wrap the barometer adapter or its I2C bus ([device-layer](device-layer.md)) |
 | Fault injection, other devices | `inject-mag-fail-until-restart`, `inject-gnss-silent`, `inject-mag-rotation`, `inject-imu1-persistent`, `-imu1-missed-edge`, `inject-imu2-persistent`, `-imu2-verify`, `inject-late` | MAG, GNSS and IMU adapters; `inject-late` delays the IMU injections to 60 s so the vehicle can be armed first |
 | SD and log | `inject-sd-no-card`, `inject-sd-wrong-format`, `inject-sd-write-fail`, `log-verify`, `inject-log-small-volume`, `inject-log-delete-big`, `sd-irq-negative` | Test hooks of the SD task ([logging](logging.md)) |
-| Settings | `save-loop`, `fake-armed`, `corrupt-newest`, `guard-negative`, `save-foreign` | Flash save checks ([parameters](parameters.md)) |
+| Settings | `save-loop`, `fake-armed`, `arm-after-admit`, `corrupt-newest`, `guard-negative`, `save-foreign`, `save-irq-negative` | Flash save checks ([parameters](parameters.md)); `arm-after-admit`: the armed flag is set between a save's admission and its run, so it must end FAILED "armed" |
 | Watchdog | `hang-core0`, `hang-flight`, `spin-1s`, `hang-irqoff`, `stall-core0` | Each acts once, 20 s after a start the watchdog did not cause ([health](health.md)) |
 | PSRAM | `psram-skip-remap`, `psram-absent`, `psram-negative` | PSRAM checks |
 | Measurement | `xip-park`, `quiet-stat` | Parked-core check, silent `[STAT]` |

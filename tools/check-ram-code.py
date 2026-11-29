@@ -26,7 +26,8 @@ A constant in the window but beyond the end of the flash image (a register value
 Tool errors exit 2. PASS exits 0.
 
 Blind spot: a function pointer formed only by core 0 and called on core 1 (none today); the board
-check of the feature `xip-park` covers it.
+check of the feature `xip-park` covers it. A pointer core 0 forms at run time into a constant of an archive whose
+constants are in flash (R3', since I3), and hands to core 1, is an instance of it: no static edge leads there.
 
 Needs python3 (stdlib only) and arm-none-eabi-binutils (readelf, objdump). Symbol types come from
 `readelf -sW` (FUNC/OBJECT): `.ram_text` holds code and constants, so nm's section-based letters

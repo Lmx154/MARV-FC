@@ -111,9 +111,9 @@ fn canary_mismatches() -> u32 {
     bad
 }
 
-/// The access-context check (invariant P2): core 0, and thread mode, or `SWI_IRQ_0` when `allow_swi` (the
-/// flash hook, because a radio save runs there). A violation is counted (release) and asserted (debug); the
-/// call goes on, because skipping a remap would be worse.
+/// The access-context check (invariant P2): core 0, and thread mode, or `SWI_IRQ_0` when `allow_swi` (no caller
+/// since every flash save runs in the flash saver task, `actions::flash_saver`). A violation is counted (release) and
+/// asserted (debug); the call goes on, because skipping a remap would be worse.
 fn context_ok(allow_swi: bool) -> bool {
     let core0 = embassy_rp::pac::SIO.cpuid().read() == 0;
     let context = match SCB::vect_active() {
@@ -303,12 +303,12 @@ pub fn periodic() {
 }
 
 /// The hook after a flash erase or program (`settings::guarded`, on success or failure, synchronously): programming the in-package flash through the boot ROM resets the QMI window registers, so the window is re-programmed (`remap`, contents kept) and the canary read back. A failure makes the state FAULT (P4). Before [`init`] nothing is mapped and it does nothing.
-/// No access can fall between the flash operation and this remap (P2): this runs synchronously, right after `blocking_erase`/`blocking_write` return, on the context that called them (a thread-mode task, or `SWI_IRQ_0`, where the radio's save runs: `rc.rs`). Another thread-mode task cannot run before it returns, a preempting interrupt cannot return into one, and the interrupt handlers that can run in between do not touch the PSRAM; another save cannot interleave (`with_storage` hands the flash out once).
+/// No access can fall between the flash operation and this remap (P2): this runs synchronously, right after `blocking_erase`/`blocking_write` return, on the context that called them (a thread-mode task: the flash saver, `main` at boot, or the feature `save-loop`'s task; never an interrupt, S4). Another thread-mode task cannot run before it returns, a preempting interrupt cannot return into one, and the interrupt handlers that can run in between do not touch the PSRAM; another save cannot interleave (`with_storage` hands the flash out once).
 pub fn after_flash_op() {
     if STATE.load(Ordering::Acquire) != READY {
         return;
     }
-    context_ok(true);
+    context_ok(false);
     if !cfg!(feature = "psram-skip-remap") {
         let remapped = match DRIVER.lock(Cell::take) {
             Some(mut psram) => {
