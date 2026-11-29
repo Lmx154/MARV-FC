@@ -275,14 +275,26 @@ SRAM8 and SRAM9 (4 KB each) hold the top 8 KB of core 0's stack: `_stack_start` 
    and its link ASSERT): no constant in flash that core 1's closure or the XIP-off closure reaches; constants of core-1 crates
    stay in SRAM. `.ram_text` keeps the `.rodata` of the archives in the generated `memory-ram-rodata.x` (every rlib, or the
    binary crate's objects, that owns a function of the core-1 closure, data roots included, or of the XIP-off closure, or a
-   constant they reach; plus `fw_settings`, kept until I5); every other archive's constants are in cortex-m-rt's `.rodata` in
+   constant they reach; plus `fw_settings`, kept by I5, below); every other archive's constants are in cortex-m-rt's `.rodata` in
    flash (19 archives, 9 605 B at I3: `core` 3 794, `crc_any` 512, `marv_dialect` 389, `bmp581` 383, `embassy_usb` 326, ...;
    2 937 B of it their merged strings: the linker merges strings per output section, so each lands with its archive's).
    Guards: `tools/check-ram-code.py` fails on any constant the core-1, XIP-off or data-root closures reach in XIP (negative
    control: the feature `rodata-negative`, core 1 reading `rp_binary_info::MAPPING_TABLE`, must FAIL naming it; `tools/run.sh`
    requires exit 1 as with `ram-negative`); `tools/mem-ledger.py` prints "closure constants in XIP" (0; with `--budget`
    above 0 fails); `tools/place.py --check` fails when an archive of the closures has no line, the lines name archives
-   outside the set holding more than 2 048 B of constants, or a `.rodata` input section of the map is on the wrong side. R4: at least 28 252 B (26 204 B of static call chain plus 2 KiB; memory.x's ASSERT) of SRAM above the statics for core 0's stack (link ASSERT on
+   outside the set holding more than 2 048 B of constants, or a `.rodata` input section of the map is on the wrong side.
+   I5 (R3'-b, 2026-11-29): `fw_settings` (TABLE 5 580 B, its names, ~9.4 KB) stays in SRAM. No core-1 or XIP-off function reaches it
+   (place.py: 16 archives from the closures + 1 kept), but every `store::with` runs in embassy-rp's critical section, spinlock 31,
+   and core 1 takes the same spinlock (`AtomicWaker::register`/`wake` from its DMA_IRQ_0 and IMU tasks, `esc::driver`). Feature
+   `lock-timing` (src/lock_timing.rs): TABLE and its names evicted from the XIP cache before every `store::with` (invalidate by
+   address), its closure timed on core 0's DWT; core 1 times one empty critical section per IMU-task poll; 160 s each with
+   `marv-cli param list` (19 full lists), 6 `param get` per list and one `param save`. A full name scan: 2 805 cycles in SRAM;
+   in flash 26 082 cold, 2 962 warm. SRAM (log `20261129-055657`) vs flash (`20261129-060031`): core-0 hold max (boot window)
+   429 vs 917 us, after 10 s 133 vs 360 us, steady 10 s windows 46 vs 126 us; core-1 wait max 236 vs 150 us, its 10 s windows
+   49-236 vs 127-150 us (every flash window at the cold hold); IMU1/IMU2 missed edges 0/0 both, largest gap 41.7/41.9 vs
+   46.0/46.3 ms (both the save's erase, stall 43.3 vs 46.1 ms), longest run outside the save window 562/291 vs 473/485 us,
+   verify max 106/132 vs 164/148 us. The sampled maximum did not grow, but the windows show core 1 waiting out the cold holds,
+   and the bound on its wait, the hold, grows from 133 to 360 us against the 1 245 us IMU period: not "unchanged", so kept. R4: at least 28 252 B (26 204 B of static call chain plus 2 KiB; memory.x's ASSERT) of SRAM above the statics for core 0's stack (link ASSERT on
    `_stack_end`, defined in `memory.x` as `__euninit` rounded up to 8; an overflow of RAM fails the link; at run
    time MSPLIM = `_stack_end` on core 0 and the bottom of `CORE1_STACK` on core 1, so an overflow of either stack
    is a HardFault, not a silent write into the statics). R5: the copy runs before anything uses SRAM code

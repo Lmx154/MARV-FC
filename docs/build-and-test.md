@@ -69,7 +69,7 @@ Cargo features are off by default; they add board checks and fault injections. B
 | Settings | `save-loop`, `fake-armed`, `arm-after-admit`, `corrupt-newest`, `guard-negative`, `save-foreign`, `save-irq-negative` | Flash save checks ([parameters](parameters.md)); `arm-after-admit`: the armed flag is set between a save's admission and its run, so it must end FAILED "armed" |
 | Watchdog | `hang-core0`, `hang-flight`, `spin-1s`, `hang-irqoff`, `stall-core0` | Each acts once, 20 s after a start the watchdog did not cause ([health](health.md)) |
 | PSRAM | `psram-skip-remap`, `psram-absent`, `psram-negative` | PSRAM checks |
-| Measurement | `xip-park`, `quiet-stat` | Parked-core check, silent `[STAT]` |
+| Measurement | `xip-park`, `quiet-stat`, `lock-timing` | Parked-core check, silent `[STAT]`, `store::with` hold and core 1's spinlock-31 wait (`[STAT] lock`, placement I5) |
 | Bench, PROPS OFF | `restart-bench` | The in-air restart on the bench (below); never for flight |
 
 **`restart-bench` (props off only).** Measures how fast the motors spin up when the in-air restart re-arms

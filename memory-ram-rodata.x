@@ -3,11 +3,11 @@
  * objects, that owns a function of the core-1 closure (data roots included) or of the XIP-off closure, or a
  * constant those closures reach; the union over the builds below, positive builds only. memory.x INCLUDEs it in
  * .ram_text after the code; every other archive's constants go to .rodata in flash (cortex-m-rt's link.x).
- * build default: ELF sha256 90eaa92d46e448118bacefe7e1db806565be2d5c21e2aa6463ceb2bc3ebb084f, 17 archives
- * build xip-park: ELF sha256 52a56bbb724b7955854e0778fdc4651e8b6ddb3089668bb29286687d8fcdc5c1, 17 archives
- * build quiet-stat: ELF sha256 f50618307b825c501a2e0a8b78737a07bf80b0e9e29efe7ec459fe4749cf0ddb, 17 archives
- * build restart-bench: ELF sha256 eed3abc29ee289b94ef711723ae34024a3075e5e264735a4eb7a6f47f0ca143c, 17 archives
- * build fake-armed: ELF sha256 c33d063d62bcce95913f4d69ede1104173f0a89696beae0a18a28c78219c731d, 17 archives
+ * build default: ELF sha256 ca7acc3b26018e8d6daa031144278e727464533f3c87d25a16fb9647a8a6488b, 17 archives
+ * build xip-park: ELF sha256 dfcffa85b64700339ae55386d30ee278c2c08428f0074ad93c1503196d28bc93, 17 archives
+ * build quiet-stat: ELF sha256 f813bf9993b566290965bb570add912ea92b1215605b8c940889e0bd8983dcb6, 17 archives
+ * build restart-bench: ELF sha256 d0226836a1cc270fb3bf1bbcd4fadbce4c7d6c10d710eb616ad5d275d92a32e3, 17 archives
+ * build fake-armed: ELF sha256 43bf4bc911a4e73ebd7aec84769dff69fd0895402a750eb70ec31fdca47efa04, 17 archives
  * 16 archives from the closures, 1 kept. */
 */libatomic_waker-*.rlib:*(.rodata .rodata.*)
 */libcompiler_builtins-*.rlib:*(.rodata .rodata.*)
@@ -25,5 +25,5 @@
 */libpio_core-*.rlib:*(.rodata .rodata.*)
 */libqmi_psram-*.rlib:*(.rodata .rodata.*)
 */marv_v2_firmware-*.rcgu.o(.rodata .rodata.*)
-/* KEPT, not from the closures: fw_settings: kept in SRAM until placement I5 (R3'-b measures it in flash first). */
+/* KEPT, not from the closures: fw_settings: kept in SRAM by placement I5 (R3'-b): in flash, a cold TABLE lengthens store::with's critical section, spinlock 31, which core 1 takes too (docs/resources.md). */
 */libfw_settings-*.rlib:*(.rodata .rodata.*)

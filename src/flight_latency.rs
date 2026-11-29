@@ -62,6 +62,8 @@ impl Stretch {
 pub async fn measured<F: Future>(stretch: &Stretch, fut: F) -> F::Output {
     let mut fut = pin!(fut);
     poll_fn(|cx| {
+        #[cfg(feature = "lock-timing")]
+        crate::lock_timing::probe();
         let begun = crate::now_us();
         let poll = fut.as_mut().poll(cx);
         let ended = crate::now_us();

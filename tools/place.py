@@ -21,7 +21,7 @@ sram-keep.x line matches (the trailing `*` absorbs `.llvm.<n>` suffixes, and als
 The rodata archive set (default memory-ram-rodata.x, next to memory.x), one `<file pattern>(.rodata .rodata.*)` line per
 archive: every input file (an rlib, or the binary crate's objects) that owns a function of the core-1 closure (data
 roots included, panic terminals not) or of the XIP-off closure, or a constant those closures reach; plus fw_settings
-(KEPT: in SRAM until I5). A reached constant in a merged section (the linker's `<internal>` `.rodata.str1.1`, `.cst*`)
+(KEPT: in SRAM, measured at I5). A reached constant in a merged section (the linker's `<internal>` `.rodata.str1.1`, `.cst*`)
 belongs to the archive of whatever refers to it (the function that forms its address, or the object holding a pointer
 to it): the linker keeps each output section's merged strings apart, so it lies where its referrer's archive's
 constants go. Every other archive's constants go to cortex-m-rt's `.rodata` in flash.
@@ -57,7 +57,7 @@ MANIFEST = os.path.join(os.path.dirname(HERE), "memory-ram-code.x")
 KEEP = os.path.join(os.path.dirname(HERE), "sram-keep.x")
 RODATA = os.path.join(os.path.dirname(HERE), "memory-ram-rodata.x")
 # Archives whose constants stay in SRAM though no closure needs them, with the reason.
-KEPT = {"*/libfw_settings-*.rlib:*": "fw_settings: kept in SRAM until placement I5 (R3'-b measures it in flash first)"}
+KEPT = {"*/libfw_settings-*.rlib:*": "fw_settings: kept in SRAM by placement I5 (R3'-b): in flash, a cold TABLE lengthens store::with's critical section, spinlock 31, which core 1 takes too (docs/resources.md)"}
 RLINE = re.compile(r"^\s*(\S+)\(\.rodata \.rodata\.\*\)\s*$")
 DISAMBIGUATOR = re.compile(r"Cs[0-9A-Za-z]+_(?=[0-9])")
 OVER_MAX = 2048

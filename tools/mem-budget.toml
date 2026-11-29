@@ -31,6 +31,9 @@
 # gate is one word in SRAM; .bss task pools 99 904 -> 100 000 B (the SD task's and the flash saver's futures hold the lease and
 # the drain wait), .bss other 13 011 -> 12 827 B (alignment inside .bss), code_core1 197 186 B (unchanged), unallocated 25 420 B.
 #
+# I5, 2026-11-29, 282b3cb + I5 (default ELF sha256 ca7acc3b26018e8d): R3'-b measured (feature lock-timing, docs/resources.md):
+# fw_settings stays in SRAM (9 355 B in rodata_core0), so no max changed; unallocated 25 420 B.
+#
 # `unallocated` is the core-0 stack region (_stack_start - _stack_end) minus `stack_required`, the figure the link
 # ASSERT in memory.x enforces (the 26 204 B floor, kept at or above the static chains, + 2 048 B margin). It must stay
 # at or above `reserve_min`; 25 332 B today (25 700 B at I3, 16 996 B at I2, 21 092 B at I1, 3 684 B before I1).
