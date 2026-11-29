@@ -27,6 +27,10 @@
 # is set again by the rule above from that ELF (13 011 B; 12 731 B at I3); the other classes unchanged (code_core1 197 186 B,
 # +42 B: rustc no longer inlines imu2::adapter into core1_main).
 #
+# I4b, 2026-11-29, e565704 + I4b (default ELF sha256 bb67f781cfadb22c): PSRAM leases (P7, fw_core::lease): no max changed. The
+# gate is one word in SRAM; .bss task pools 99 904 -> 100 000 B (the SD task's and the flash saver's futures hold the lease and
+# the drain wait), .bss other 13 011 -> 12 827 B (alignment inside .bss), code_core1 197 186 B (unchanged), unallocated 25 420 B.
+#
 # `unallocated` is the core-0 stack region (_stack_start - _stack_end) minus `stack_required`, the figure the link
 # ASSERT in memory.x enforces (the 26 204 B floor, kept at or above the static chains, + 2 048 B margin). It must stay
 # at or above `reserve_min`; 25 332 B today (25 700 B at I3, 16 996 B at I2, 21 092 B at I1, 3 684 B before I1).

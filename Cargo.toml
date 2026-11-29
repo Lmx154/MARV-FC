@@ -158,6 +158,10 @@ save-foreign = []
 # never flashed, never in the place.py union).
 arm-after-admit = []
 save-irq-negative = []
+# NEGATIVE CONTROL of P7 (src/psram.rs): 30 s after start a task holds a PSRAM lease across a 1 s await while a save is
+# requested, which must end FAILED "storage busy" with no flash operation; then a 100 ms hold, which the save must wait for
+# (lease-hold).
+lease-hold = []
 # NEGATIVE CONTROL of core 0's stack guard (memory.x `_stack_end`, MSPLIM): 10 s after a start the watchdog
 # did not cause, a core-0 task recurses until the stack pointer is 2 KiB below `_stack_end`: with the
 # guard it faults (the watchdog resets, boot report "TimedOut, record false"); without it `[FAIL]`.

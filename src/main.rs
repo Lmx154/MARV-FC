@@ -1357,6 +1357,8 @@ async fn main(spawner: Spawner) {
     spawner.spawn(defmt::unwrap!(stack_negative()));
     #[cfg(feature = "save-loop")]
     spawner.spawn(defmt::unwrap!(settings::save_loop()));
+    #[cfg(feature = "lease-hold")]
+    spawner.spawn(defmt::unwrap!(settings::lease_hold()));
     #[cfg(feature = "xip-park")]
     spawner.spawn(defmt::unwrap!(xip_park::task()));
 

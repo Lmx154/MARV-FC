@@ -490,6 +490,13 @@ pub async fn flash_saver() -> ! {
             };
             #[cfg(feature = "arm-after-admit")]
             arm_after_admit(true);
+            // P7: the saves close the PSRAM leases first; a reload does no flash operation.
+            let window = match action {
+                Action::StorageSave | Action::LearnSave | Action::LearnClear => {
+                    Some(crate::psram::flash_window().await)
+                }
+                _ => None,
+            };
             match action {
                 Action::StorageSave => save(generation),
                 Action::StorageReload => reload(generation),
@@ -499,6 +506,7 @@ pub async fn flash_saver() -> ! {
                 }
                 _ => {}
             }
+            drop(window);
             #[cfg(feature = "arm-after-admit")]
             arm_after_admit(false);
         }

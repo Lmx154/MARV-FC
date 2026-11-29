@@ -9,6 +9,9 @@
 //! - No access before `init` and its canary, and none after a flash operation before the remap and the canary (P4): [`ready`] says whether the memory may be used;
 //!   each producer and consumer checks it before a batch of PSRAM accesses.
 //! - No DMA to or from it (P5), uncached alias only (P6). A missing or failing chip never panics: the state reads FAULT, the log says why, and the board goes on.
+//! - A slice of it held across an `.await` is held under a [`lease`], taken before the slice and dropped after its last use (P7); a flash save
+//!   runs inside a [`flash_window`], which closes admission and waits (at most 200 ms) for the leases to drain, and `settings::save` refuses
+//!   ("storage busy", nothing written) unless the region is [`quiesced`]. After the save the window reopens admission, unless the remap failed.
 
 use core::cell::Cell;
 use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
@@ -20,8 +23,9 @@ use embassy_rp::pac::Interrupt;
 use embassy_rp::peripherals::{PIN_0, QMI_CS1};
 use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
-use embassy_time::{Delay, Instant};
+use embassy_time::{Delay, Instant, Timer};
 use fw_core::extring::{PsramBuf, PsramReady};
+use fw_core::lease::{Drain, Lease, LeaseGate};
 use qmi_psram::Psram;
 use qmi_psram::rp2350::{Cs1Pin, Rp2350Qmi};
 
@@ -51,6 +55,11 @@ static REMAPS: AtomicU32 = AtomicU32::new(0);
 /// Entry points called outside their context (P2): not on core 0, or in an interrupt where only thread mode
 /// is allowed. A release counter, shown in the `[STAT]` line; a debug build also panics.
 static VIOLATIONS: AtomicU32 = AtomicU32::new(0);
+
+/// The leases on the rings' storage (P7), in SRAM.
+static GATE: LeaseGate = LeaseGate::new();
+/// The longest [`flash_window`] waits for the leases to drain.
+const DRAIN_LIMIT_MS: u32 = 200;
 
 /// The driver, kept for `remap`. Taken out and put back (as `settings::with_storage` does) so that no lock is
 /// held while the window is re-programmed.
@@ -328,6 +337,75 @@ pub fn after_flash_op() {
         }
     }
     check(R_AFTER_FLASH);
+}
+
+/// A lease for a slice held across an `.await` (P7): waits while a [`flash_window`] has admission closed; `None` once
+/// the memory is not [`ready`] (a FAULT, which also leaves admission closed for good).
+pub async fn lease() -> Option<Lease<'static>> {
+    loop {
+        if !ready() {
+            return None;
+        }
+        if let Some(lease) = GATE.try_lease() {
+            return Some(lease);
+        }
+        Timer::after_millis(1).await;
+    }
+}
+
+/// The flash saver's side of P7: admission closed while it lives; dropping it reopens admission if the memory is
+/// still [`ready`] (after a failed remap or canary it stays closed).
+pub struct FlashWindow(());
+
+/// Closes admission and waits for the active leases to drain, at most `DRAIN_LIMIT_MS`; whether they did is
+/// [`quiesced`], which `settings::save` checks before any flash operation. Thread mode on core 0 only.
+pub async fn flash_window() -> FlashWindow {
+    context_ok(false);
+    if !ready() {
+        return FlashWindow(());
+    }
+    GATE.close();
+    let held = GATE.active();
+    let started = Instant::now();
+    loop {
+        let waited_ms = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
+        match GATE.drain_step(waited_ms, DRAIN_LIMIT_MS) {
+            Drain::Drained => {
+                if held > 0 {
+                    defmt::info!(
+                        "[INFO] psram: flash window: {=u32} lease(s) drained in {=u64} us",
+                        held,
+                        started.elapsed().as_micros()
+                    );
+                }
+                break;
+            }
+            Drain::Busy => {
+                defmt::warn!(
+                    "[INFO] psram: flash window: {=u32} lease(s) still held after {=u32} ms: no flash operation (storage busy)",
+                    GATE.active(),
+                    waited_ms
+                );
+                break;
+            }
+            Drain::Wait => Timer::after_millis(1).await,
+        }
+    }
+    FlashWindow(())
+}
+
+impl Drop for FlashWindow {
+    fn drop(&mut self) {
+        if ready() {
+            GATE.reopen();
+        }
+    }
+}
+
+/// True when a flash operation cannot unmap memory in use: the memory is not [`ready`] (nothing may use it), or
+/// admission is closed and no lease is held.
+pub fn quiesced() -> bool {
+    !ready() || GATE.quiesced()
 }
 
 /// The feature `psram-negative`: a read of the canary from code that core 1 reaches (`now_us`), which

@@ -32,6 +32,7 @@ pub mod flight_cmd;
 pub mod handshake;
 pub mod health;
 pub mod i2c;
+pub mod lease;
 pub mod led;
 pub mod logfile;
 pub mod mbr;

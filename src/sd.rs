@@ -788,10 +788,15 @@ async fn logging(
                 break;
             }
             let len = (PIECE - w.tail as usize % PIECE).min(readable);
+            // The slice is held across the write: under a lease, so that no flash save unmaps it meanwhile (P7).
+            let Some(lease) = psram::lease().await else {
+                break;
+            };
             let (piece, _) = w.consumer.peek_up_to(len);
             let written = write_piece(&mut file, piece, row.dev, &mut w.inject_calls).await;
             row.dev.mark();
             let len = piece.len();
+            drop(lease);
             w.consume(len);
             match written {
                 Ok(n) => {
@@ -1097,11 +1102,16 @@ async fn serve<'f, 'v, 'a>(
             continue;
         }
         if write_due {
+            // The slice is held across the write: under a lease, so that no flash save unmaps it meanwhile (P7).
+            let Some(lease) = psram::lease().await else {
+                continue;
+            };
             let (piece, _) = w.consumer.peek_up_to(need.min(readable));
             let began = Instant::now();
             let written = write_piece(file, piece, dev, &mut w.inject_calls).await;
             dev.mark();
             let len = piece.len();
+            drop(lease);
             w.consume(len);
             last_write = Instant::now();
             let event = match written {

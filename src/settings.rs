@@ -364,6 +364,11 @@ pub fn save() -> Result<u64, &'static str> {
         );
         return Err("flight core not answering");
     }
+    // P7: no flash operation while a task holds a PSRAM slice across an await (the caller's `psram::flash_window`).
+    if !crate::psram::quiesced() {
+        defmt::warn!("[INFO] settings save refused: a PSRAM lease is still held, nothing written");
+        return Err("storage busy");
+    }
     let result = with_storage(|st| {
         if !HANDSHAKE.begin_save() {
             defmt::warn!("[INFO] settings save refused: armed, nothing written");
@@ -609,6 +614,71 @@ pub fn fake_arm() {
     defmt::info!("[INFO] fake-armed: armed flag set at boot: {=bool}", armed);
 }
 
+/// Feature `lease-hold`, the negative control of P7: a lease held across a 1 s await while a save is requested 20 ms in
+/// (FAILED "storage busy", no remap: nothing written), then across 100 ms (the save waits and runs after the drop).
+#[cfg(feature = "lease-hold")]
+#[embassy_executor::task]
+pub async fn lease_hold() {
+    use embassy_futures::join::join;
+    use embassy_time::{Duration, Timer};
+
+    Timer::after(Duration::from_secs(30)).await;
+    let t0 = Instant::now();
+    for (hold_ms, want_busy) in [(1000u64, true), (100, false)] {
+        let remaps_before = crate::psram::remaps();
+        let (dropped_us, (result, ended_us)) = join(
+            async {
+                let lease = crate::psram::lease().await;
+                defmt::info!(
+                    "[INFO] lease-hold: lease taken ({=bool}) at {=u64} us, held {=u64} ms across an await",
+                    lease.is_some(),
+                    t0.elapsed().as_micros(),
+                    hold_ms
+                );
+                Timer::after(Duration::from_millis(hold_ms)).await;
+                drop(lease);
+                let t = t0.elapsed().as_micros();
+                defmt::info!("[INFO] lease-hold: lease dropped at {=u64} us", t);
+                t
+            },
+            async {
+                Timer::after(Duration::from_millis(20)).await;
+                defmt::info!("[INFO] lease-hold: save requested at {=u64} us", t0.elapsed().as_micros());
+                let result = {
+                    let _window = crate::psram::flash_window().await;
+                    save()
+                };
+                let t = t0.elapsed().as_micros();
+                defmt::info!(
+                    "[INFO] lease-hold: save ended at {=u64} us: {=str}",
+                    t,
+                    match result {
+                        Ok(_) => "verified",
+                        Err(e) => e,
+                    }
+                );
+                (result, t)
+            },
+        )
+        .await;
+        let remaps = crate::psram::remaps().wrapping_sub(remaps_before);
+        let pass = if want_busy {
+            matches!(result, Err("storage busy")) && remaps == 0 && ended_us < dropped_us
+        } else {
+            result.is_ok() && remaps > 0 && ended_us > dropped_us
+        };
+        defmt::info!(
+            "[{=str}] lease-hold: hold {=u64} ms: save {=str}, flash operations (remaps) {=u32}, save ended {=str} the lease was dropped",
+            if pass { "PASS" } else { "FAIL" },
+            hold_ms,
+            if result.is_ok() { "verified" } else { "refused" },
+            remaps,
+            if ended_us < dropped_us { "before" } else { "after" }
+        );
+        Timer::after(Duration::from_secs(2)).await;
+    }
+}
+
 /// Feature `save-loop`: 60 s after start, 100 saves one second apart, `BARO_IIR_T` alternating
 /// between 1 and 3 (both valid, both not the default), then one summary line.
 #[cfg(feature = "save-loop")]
@@ -644,7 +714,11 @@ pub async fn save_loop() {
     for i in 0..SAVES {
         let value = if i % 2 == 0 { 1 } else { 3 };
         let _ = params.set(index, ParamValue::I32(value));
-        match save() {
+        let saved = {
+            let _window = crate::psram::flash_window().await;
+            save()
+        };
+        match saved {
             Ok(stall_us) => {
                 verified += 1;
                 min_us = min_us.min(stall_us);
