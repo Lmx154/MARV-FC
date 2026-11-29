@@ -185,6 +185,10 @@ sd-irq-negative = []
 # NEGATIVE CONTROL of the RAM-code guard: `now_us` is linked into flash (section `.text.ram_negative`, never inlined),
 # so tools/check-ram-code.py must FAIL naming it; tools/run.sh then requires that failure (exit 1) before it flashes.
 ram-negative = []
+# NEGATIVE CONTROL of R3' (constants by archive): core 1's `now_us` reads `rp_binary_info::MAPPING_TABLE`, a constant of an archive
+# that no closure needs (memory-ram-rodata.x has no line for it), so it is in flash: tools/check-ram-code.py must FAIL naming it;
+# tools/run.sh then requires that failure (exit 1), as with ram-negative. Never in the place.py union.
+rodata-negative = []
 # The board check of the RAM-code design (src/xip_park.rs): 30 s after start a 1 s window of both cores' XIP accesses (more than 100 000: the counter runs),
 # then core 0 parks 1.0 s in SRAM with interrupts off and the XIP accesses counted meanwhile (core 1's) must be 0 with both IMUs sampling; with ram-negative at least 1000.
 xip-park = []

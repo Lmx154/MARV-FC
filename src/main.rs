@@ -197,6 +197,11 @@ const TEXT_UP: &str = concat!("MARV V2 fw ", env!("CARGO_PKG_VERSION"), ": fligh
 fn now_us() -> u64 {
     #[cfg(feature = "psram-negative")]
     let _ = psram::negative_touch();
+    // The feature `rodata-negative`: core 1 reads a constant of `rp_binary_info`, an archive no closure needs, so its
+    // constants are in flash (R3'): tools/check-ram-code.py must FAIL naming it.
+    #[cfg(feature = "rodata-negative")]
+    // SAFETY: a volatile read of the first word of an initialised `static`; no side effect.
+    let _ = unsafe { core::ptr::addr_of!(embassy_rp::binary_info::MAPPING_TABLE).cast::<u32>().read_volatile() };
     Instant::now().as_micros()
 }
 

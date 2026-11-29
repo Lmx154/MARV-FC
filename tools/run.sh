@@ -10,10 +10,10 @@
 #   already running (build with the same FEATURES, for its symbols); default off.
 #   FEATURES=no-fbeat tools/run.sh 30    # the negative control (see README)
 # Before flashing, tools/check-ram-code.py (python3, arm-none-eabi-binutils) checks that nothing the
-# flight core runs lies in flash (decision-ram-code-20261115, R1): it must pass, or with the feature
-# ram-negative (its negative control) it must fail; otherwise nothing is flashed (exit 3). Without ram-negative,
+# flight core runs or reads lies in flash (decision-ram-code-20261115, R1, R3'): it must pass, or with the feature
+# ram-negative or rodata-negative (its negative controls) it must fail; otherwise nothing is flashed (exit 3). Without them,
 # tools/place.py --check must also pass (every closure function in a line of memory-ram-code.x or sram-keep.x, over-capture
-# at most 2 KiB); with it, that check is skipped. tools/stack-chain.py --gate must pass on every build (core 1's computed
+# at most 2 KiB; memory-ram-rodata.x the archive set of the closures); with them, that check is skipped. tools/stack-chain.py --gate must pass on every build (core 1's computed
 # chain + 2 KiB within its stack; core 0's computed chain at most memory.x's floor). tools/mem-ledger.py prints the SRAM
 # ledger; the default build (no FEATURES) must also keep tools/mem-budget.toml. Any failure flashes nothing (exit 3).
 set -u
@@ -37,6 +37,7 @@ check=${PIPESTATUS[0]}
 want=0
 features="${FEATURES:-}"
 [[ " ${features//,/ } " == *" ram-negative "* ]] && want=1
+[[ " ${features//,/ } " == *" rodata-negative "* ]] && want=1
 if [ "$check" -ne "$want" ]; then
     echo "check-ram-code: exit $check, $want required: not flashed" | tee -a "$log"
     exit 3

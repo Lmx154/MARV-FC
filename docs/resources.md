@@ -96,7 +96,7 @@ priority (P3). Data-ready and PPS inputs (GPIO15, 7, 6, 21, 4, 5) all go through
 | Item | Bytes | Note |
 |---|---|---|
 | `.ram_text`, the flight core's code, from 0x20000000 | 75 668 | selected in `memory.x`, copied from flash at boot (rule 10) |
-| `.ram_text`, every constant (`.rodata`) | 35 592 | none left in flash (link ASSERT) |
+| `.ram_text`, every constant (`.rodata`) | 35 592 | none left in flash (link ASSERT, until placement I3: rule 10, R3') |
 | `.data` | 4 548 | |
 | `.bss` | 103 972 | core 1's vector table (512 B at 0x2002b600) among it |
 | `.uninit` | 1 024 | |
@@ -270,8 +270,18 @@ SRAM8 and SRAM9 (4 KB each) hold the top 8 KB of core 0's stack: `_stack_start` 
    `FEATURES=xip-park` with its negative control `xip-park,ram-negative` (0 accesses in a 1 s window with
    core 0 parked, 2026-11-16; again with the DShot task running, 2026-11-18, 0d25909: 0 accesses, log
    `20261118-194106`, control 184 035, log `20261118-194357`); run it again when the control loop lands. R2: core 1's VTOR points at
-   its vector table in SRAM (start-up check). R3: no constants in flash (link ASSERT
-   `__erodata == __srodata`). R4: at least 28 252 B (26 204 B of static call chain plus 2 KiB; memory.x's ASSERT) of SRAM above the statics for core 0's stack (link ASSERT on
+   its vector table in SRAM (start-up check). R3' (the owner, 2026-11-29, from placement I3; it replaces R3, "no constants in flash",
+   and its link ASSERT): no constant in flash that core 1's closure or the XIP-off closure reaches; constants of core-1 crates
+   stay in SRAM. `.ram_text` keeps the `.rodata` of the archives in the generated `memory-ram-rodata.x` (every rlib, or the
+   binary crate's objects, that owns a function of the core-1 closure, data roots included, or of the XIP-off closure, or a
+   constant they reach; plus `fw_settings`, kept until I5); every other archive's constants are in cortex-m-rt's `.rodata` in
+   flash (19 archives, 9 605 B at I3: `core` 3 794, `crc_any` 512, `marv_dialect` 389, `bmp581` 383, `embassy_usb` 326, ...;
+   2 937 B of it their merged strings: the linker merges strings per output section, so each lands with its archive's).
+   Guards: `tools/check-ram-code.py` fails on any constant the core-1, XIP-off or data-root closures reach in XIP (negative
+   control: the feature `rodata-negative`, core 1 reading `rp_binary_info::MAPPING_TABLE`, must FAIL naming it; `tools/run.sh`
+   requires exit 1 as with `ram-negative`); `tools/mem-ledger.py` prints "closure constants in XIP" (0; with `--budget`
+   above 0 fails); `tools/place.py --check` fails when an archive of the closures has no line, the lines name archives
+   outside the set holding more than 2 048 B of constants, or a `.rodata` input section of the map is on the wrong side. R4: at least 28 252 B (26 204 B of static call chain plus 2 KiB; memory.x's ASSERT) of SRAM above the statics for core 0's stack (link ASSERT on
    `_stack_end`, defined in `memory.x` as `__euninit` rounded up to 8; an overflow of RAM fails the link; at run
    time MSPLIM = `_stack_end` on core 0 and the bottom of `CORE1_STACK` on core 1, so an overflow of either stack
    is a HardFault, not a silent write into the statics). R5: the copy runs before anything uses SRAM code
@@ -282,12 +292,12 @@ SRAM8 and SRAM9 (4 KB each) hold the top 8 KB of core 0's stack: `_stack_start` 
    never a negative control) and the hand-written `sram-keep.x` (a reason per line: the two
    `CriticalSectionRawMutex::lock` closures under core 1's spinlock). The closure's root is core 1's entry, embassy-rp's
    `core1_startup` (since I2), so `spawn_core1`'s closure and what runs before `core1_main` are in it. A function missing from both lands in flash and
-   the checker fails. `tools/place.py --check <elf>` (run by `tools/run.sh` except with `ram-negative`) fails when a
-   closure function matches no line, a `sram-keep.x` line matches nothing, or the over-capture passes 2 048 B.
+   the checker fails. `tools/place.py --check <elf>` (run by `tools/run.sh` except with `ram-negative` or `rodata-negative`) fails when a
+   closure function matches no line, a `sram-keep.x` line matches nothing, or the over-capture passes 2 048 B, and on `memory-ram-rodata.x` as under R3' above.
    To regenerate after a change to core-1 code: build each of the five feature sets (`cargo build --release
    [--features <f>]`) and copy the ELF and its `.map` aside after each; `tools/place.py --write --build default:<elf>
-   --build xip-park:<elf> --build quiet-stat:<elf> --build restart-bench:<elf> --build fake-armed:<elf>`; rebuild; `--check` each build; review
-   the manifest diff (what core 1 gained). A new core-1 interrupt is also a checker root. A
+   --build xip-park:<elf> --build quiet-stat:<elf> --build restart-bench:<elf> --build fake-armed:<elf>` (it also writes `memory-ram-rodata.x`, the union of the archive sets); rebuild; `--check` each build; review
+   the diffs of both files (what core 1 gained). A new core-1 interrupt is also a checker root. A
    binary flashed without `tools/run.sh` skips the checker.
 
 ## Not yet decided or measured

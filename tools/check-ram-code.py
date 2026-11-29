@@ -431,8 +431,9 @@ def verdict(elf, xconst, parent, dparent, seen_d, terminals, fail_head, pass_lin
     print(f"  FAIL: {fail_head}{len(bad_f)} functions, {len(bad_d)} data objects, {len(bad_c)} constant addresses in XIP")
     for f in bad_f[:40]:
         print(f"  function {f:#010x} {short(chain(f))}")
+    names = {a: n for n, starts in elf.onames.items() for a in starts}
     for d in bad_d[:20]:
-        print(f"  data     {d:#010x} ({seen_d[d]} B) used by {short(chain(dparent[d]))}")
+        print(f"  data     {d:#010x} {names.get(d, '(no symbol)')} ({seen_d[d]} B) used by {short(chain(dparent[d]))}")
     for v, f in bad_c[:20]:
         print(f"  constant {v:#010x} formed in {short(chain(f))}")
     shown = min(len(bad_f), 40) + min(len(bad_d), 20) + min(len(bad_c), 20)

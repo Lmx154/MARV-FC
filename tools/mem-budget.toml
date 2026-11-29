@@ -14,14 +14,21 @@
 # lock closures (1 896 B); code_core0, ram_text_gaps and padding set again by the rule above from that ELF; the other
 # classes unchanged (code_core1 197 144 B, +90 B: spawn_core1's closure in SRAM, its two long-branch thunks gone).
 #
+# I3, 2026-11-29, a5c0329 + placement I3 (default ELF sha256 40364f6931d36a95): constants by archive (R3'-a): memory-ram-rodata.x
+# keeps in .ram_text the .rodata of the 16 archives the core-1 and XIP-off closures use, and fw_settings (until I5); the other 19
+# archives' constants (6 668 B, and 2 937 B of their merged strings) are in flash, so .ram_text is 8 924 B smaller. rodata_core0
+# lowered and rodata_core1 set by the rule above from that ELF (rodata_core1 11 858 B: no constant left the closure, the figure
+# counts extents up to the next symbol and the neighbours moved); padding raised to 356 + 256: .bss is aligned to 512 B, so the
+# gap after .data moves with its end (0 to 511 B); the other classes unchanged. "closure constants in XIP" must be 0 (R3').
+#
 # `unallocated` is the core-0 stack region (_stack_start - _stack_end) minus `stack_required`, the figure the link
 # ASSERT in memory.x enforces (the 26 204 B floor, kept at or above the static chains, + 2 048 B margin). It must stay
-# at or above `reserve_min`; 16 996 B today (21 092 B at I1, 3 684 B before I1).
+# at or above `reserve_min`; 25 700 B today (16 996 B at I2, 21 092 B at I1, 3 684 B before I1).
 
 [sram]
 total = 532480            # 0x20000000 .. 0x20082000, the top of SRAM9; the ELF must agree
 stack_required = 28252    # memory.x: _stack_start - _stack_end >= 26204 + 2048
-reserve_min = 2048        # unallocated SRAM under this fails the check (today 16 996)
+reserve_min = 2048        # unallocated SRAM under this fails the check (today 25 700)
 
 [class.code_core1]
 # code in .ram_text that core 1's closure reaches (tools/check-ram-code.py); growth here is flight-core code
@@ -37,11 +44,11 @@ max = 336   # 80 + 256 (I2; 86 at I1)
 
 [class.rodata_core1]
 # constants core 1 reads (must stay in SRAM)
-max = 12342   # 12086 + 256
+max = 12114   # 11858 + 256 (I3; 12086 before)
 
 [class.rodata_core0]
-# constants only core 0 reads (all .rodata is placed in .ram_text by memory.x)
-max = 52538   # 51962 + 576
+# constants only core 0 reads that stay in SRAM: those of the archives in memory-ram-rodata.x (fw_settings 9 355 B among them)
+max = 43734   # 43286 + 448 (I3; 51962 before, every .rodata in .ram_text)
 
 [class.data]
 # .data: flash routines, qmi-psram, flight::LOG (16 440 B), the statics with a non-zero start value
@@ -73,4 +80,4 @@ max = 8448   # 8192 + 256
 
 [class.padding]
 # alignment between .ram_text, .data, .bss and the stack
-max = 392   # 136 + 256 (I2; 216 at I1)
+max = 612   # 356 + 256 (I3: .bss's 512 B alignment; 136 at I2, 216 at I1)

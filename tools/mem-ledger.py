@@ -8,14 +8,17 @@ Usage: tools/mem-ledger.py <elf> [--budget tools/mem-budget.toml] [--audit]
                unallocated SRAM (the core-0 stack minus its required size) is under `reserve_min`.
   --audit      prints the placement audit (docs/memory-audit-20261129.md's tables): every SRAM-resident symbol
                of 256 B or more with its section, size, who reaches it and its placement class.
+It also prints "closure constants in XIP": the data extents of the core-1, data-root and XIP-off closures that lie in
+the XIP window (R3': 0; tools/check-ram-code.py fails on any); with --budget a figure above 0 fails (exit 1).
 Exit 2: tool error, or the classes do not add up to the SRAM.
 
 Classes (see docs/resources.md R1 to R5 for the layout):
   code core 1          functions of .ram_text that tools/check-ram-code.py's closure reaches from core 1's roots
                        (the long-branch thunks to panic and defmt functions that sit in .ram_text count: core 1 calls them)
   code core 0          the other functions in .ram_text (sram-keep.x and the linker's thunks; core 0 only)
-  rodata core 1        constants (.rodata moved into .ram_text) in the closure's data extents
-  rodata core 0        the rest of the constants
+  rodata core 1        constants (the .rodata memory-ram-rodata.x keeps in .ram_text) in the closure's data extents
+  rodata core 0        the rest of the constants in .ram_text (fw_settings, and the archives core 1 uses); the
+                       other archives' constants are in flash (R3') and not in the ledger
   ram_text gaps        alignment bytes between the symbols of .ram_text's code
   .data                the whole section: the flash-operation routines and qmi-psram's, the flight log ring, the statics with a non-zero start value
   .bss pools           the task pools, `<task>::POOL` (the futures, with the executor's task header)
@@ -156,6 +159,10 @@ def load(path):
             if re.search(r"::poll$", elf.funcs[a][2]):
                 irq_roots.append(a)
     c.irq_funcs, c.irq_data = closure_from(elf, c.calls, c.drefs, sorted(set(irq_roots)))
+    # R3': the constants (data extents) the core-1, data-root and XIP-off closures reach that lie in the XIP window
+    _, _, _, droot_data, _ = crc.reach(elf, c.calls, c.drefs, roots=[], droots=crc.data_roots(elf))
+    c.xip_consts = sorted({a: s for d in (c.c1_data, droot_data, c.xo_data) for a, s in d.items()
+                           if crc.XIP_LO <= a < crc.XIP_HI}.items())
     return c
 
 
@@ -226,9 +233,12 @@ def print_ledger(c, L, total):
         r = "" if ref is None else f"{ref:8d}  {100.0 * (L[k] - ref) / ref:+6.2f} %"
         print(f"  {label:34s} {L[k]:8d} {100.0 * L[k] / total:5.1f}%   {r}")
     print(f"  {'total':34s} {sum(L.values()):8d} {100.0:5.1f}%")
+    print(f"  closure constants in XIP = {len(c.xip_consts)} ({sum(s for _, s in c.xip_consts)} B; core 1, data roots and XIP-off closures; R3')")
+    for a, s in c.xip_consts[:20]:
+        print(f"    {a:#010x} ({s} B)")
 
 
-def check_budget(L, total, path):
+def check_budget(c, L, total, path):
     import tomllib
 
     try:
@@ -259,6 +269,8 @@ def check_budget(L, total, path):
           f"   (core 0 stack {L['stack_core0']} - required {need})")
     if not ok:
         bad.append(f"unallocated SRAM {unalloc} B is under the reserve {mn} B")
+    if c.xip_consts:
+        bad.append(f"closure constants in XIP = {len(c.xip_consts)}, 0 required (R3')")
     if bad:
         print("mem-ledger: FAIL")
         for m in bad:
@@ -444,7 +456,7 @@ def main():
         return 0
     print_ledger(c, L, total)
     if budget:
-        return check_budget(L, total, budget)
+        return check_budget(c, L, total, budget)
     return 0
 
 

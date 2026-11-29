@@ -50,6 +50,7 @@ A check is only trusted if its negative control fails as expected.
 |---|---|
 | `no-fbeat` | Core 1 starts without its liveness task: `[FAIL] PONG follows PING`; the watchdog is not started |
 | `ram-negative` | `now_us` linked into flash: the guard must FAIL naming it (`tools/run.sh` requires exit 1, then flashes) |
+| `rodata-negative` | Core 1's `now_us` reads `rp_binary_info::MAPPING_TABLE`, a constant in flash (R3'): the guard must FAIL naming it (`tools/run.sh` requires exit 1, then flashes) |
 | `psram-negative` | Core 1's `now_us` reads PSRAM: the guard must FAIL (static check, never flashed) |
 | `stack-negative` | A core-0 task overruns its stack: it must fault; without the guard it logs `[FAIL]` |
 | `f4-negative` | A DMA channel built on core 0 before the start-up check: the check must FAIL |

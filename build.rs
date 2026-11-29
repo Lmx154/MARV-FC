@@ -8,13 +8,16 @@ use std::path::PathBuf;
 fn main() {
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     fs::write(out.join("memory.x"), include_bytes!("memory.x")).unwrap();
-    // memory.x INCLUDEs these two in .ram_text: the generated code manifest (tools/place.py) and the hand-kept lines.
+    // memory.x INCLUDEs these three in .ram_text: the generated code manifest (tools/place.py), the hand-kept lines and
+    // the generated constants by archive.
     fs::write(out.join("memory-ram-code.x"), include_bytes!("memory-ram-code.x")).unwrap();
     fs::write(out.join("sram-keep.x"), include_bytes!("sram-keep.x")).unwrap();
+    fs::write(out.join("memory-ram-rodata.x"), include_bytes!("memory-ram-rodata.x")).unwrap();
     println!("cargo:rustc-link-search={}", out.display());
     println!("cargo:rerun-if-changed=memory.x");
     println!("cargo:rerun-if-changed=memory-ram-code.x");
     println!("cargo:rerun-if-changed=sram-keep.x");
+    println!("cargo:rerun-if-changed=memory-ram-rodata.x");
 
     println!("cargo:rustc-link-arg-bins=--nmagic");
     println!("cargo:rustc-link-arg-bins=-Tlink.x");
