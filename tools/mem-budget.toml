@@ -1,0 +1,66 @@
+# SRAM budget for tools/mem-ledger.py (run: tools/mem-ledger.py <elf> --budget tools/mem-budget.toml).
+#
+# INITIAL, set 2026-11-29 from 5d43f3e (the M5 release ELF, 532 480 B of SRAM). Each `max` is the figure measured
+# there plus an allowance of 1 % of the class, rounded up to 64 B, at least 256 B. Raising a `max` is a decision to
+# spend SRAM: say why in the commit that does it. Lowering one after a saving is the way to keep it.
+#
+# `unallocated` is the core-0 stack region (_stack_start - _stack_end) minus `stack_required`, the figure the link
+# ASSERT in memory.x enforces (26 204 B of static chains + 2 048 B margin). It must stay at or above `reserve_min`;
+# 3 684 B today.
+
+[sram]
+total = 532480            # 0x20000000 .. 0x20082000, the top of SRAM9; the ELF must agree
+stack_required = 28252    # memory.x: _stack_start - _stack_end >= 26204 + 2048
+reserve_min = 2048        # unallocated SRAM under this fails the check (today 3 684)
+
+[class.code_core1]
+# code in .ram_text that core 1's closure reaches (tools/check-ram-code.py); growth here is flight-core code
+max = 198876   # 196892 + 1984
+
+[class.code_core0]
+# code the memory.x globs catch that only core 0 runs (candidates to move to flash: docs/memory-audit-20261129.md)
+max = 19598   # 19342 + 256
+
+[class.ram_text_gaps]
+# alignment bytes between the functions of .ram_text
+max = 354   # 98 + 256
+
+[class.rodata_core1]
+# constants core 1 reads (must stay in SRAM)
+max = 12342   # 12086 + 256
+
+[class.rodata_core0]
+# constants only core 0 reads (all .rodata is placed in .ram_text by memory.x)
+max = 52538   # 51962 + 576
+
+[class.data]
+# .data: flash routines, qmi-psram, flight::LOG (16 440 B), the statics with a non-zero start value
+max = 29824   # 29504 + 320
+
+[class.bss_pools]
+# the task pools, `<task>::POOL` (99 816 B exactly; the reference ledger's ~97 000 leaves out those under 1 KB)
+max = 100840   # 99816 + 1024
+
+[class.bss_estimators]
+# flight::STEER_CORE, VERT, STEER, LEARNER
+max = 41272   # 40824 + 448
+
+[class.bss_core1_stack]
+# CORE1_STACK (src/main.rs CORE1_STACK_BYTES)
+max = 16672   # 16416 + 256
+
+[class.bss_settings_bufs]
+# settings::BUFS (3 staging sectors)
+max = 12545   # 12289 + 256
+
+[class.bss_other]
+# the rest of .bss (statics, rings, buffers)
+max = 12987   # 12731 + 256
+
+[class.uninit_defmt]
+# defmt-rtt's buffer
+max = 8448   # 8192 + 256
+
+[class.padding]
+# alignment between .ram_text, .data, .bss and the stack
+max = 648   # 392 + 256

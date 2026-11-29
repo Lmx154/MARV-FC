@@ -209,13 +209,10 @@ def scan_code(elf, path):
     return calls, drefs, xconst
 
 
-def main():
-    if len(sys.argv) != 2:
-        fail("usage: tools/check-ram-code.py <elf>")
-    path = sys.argv[1]
-    elf = Elf(path)
-    calls, drefs, xconst = scan_code(elf, path)
-
+def reach(elf, calls, drefs):
+    """The may-reach closure from the flight core's roots: (roots, parent, dparent, seen_d, terminals).
+    parent: function -> the function it was reached from; seen_d: data object start -> size; dparent: data object -> the
+    function that reached it; terminals: the panic functions reached and not followed."""
     bounds = sorted(set(elf.ostarts) | set(elf.fstarts) | {v for s in drefs.values() for v in s})
 
     def extent(v):
@@ -272,6 +269,17 @@ def main():
             if g not in parent:
                 parent[g] = f
                 queue.append(g)
+    return roots, parent, dparent, seen_d, terminals
+
+
+def main():
+    if len(sys.argv) != 2:
+        fail("usage: tools/check-ram-code.py <elf>")
+    path = sys.argv[1]
+    elf = Elf(path)
+    calls, drefs, xconst = scan_code(elf, path)
+
+    roots, parent, dparent, seen_d, terminals = reach(elf, calls, drefs)
 
     def chain(f):
         out = []

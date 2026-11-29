@@ -2,12 +2,15 @@
 
 Part of [MARV V2 firmware](../README.md)
 
-Two scripts: one builds, guards, flashes and runs; one is the guard that keeps the flight core's code out of flash.
+`run.sh` builds, guards, flashes and runs; the Python scripts read the linked ELF: the guard that keeps the flight core's code out of flash, the SRAM ledger and the static stack depth.
 
 | File | What it does |
 |---|---|
 | `run.sh` | Builds release, runs the guard, flashes through the debug probe with `probe-rs`, runs for a timeout, prints the report lines and keeps the full log under `logs/` |
 | `check-ram-code.py` | Static check of the linked ELF: nothing core 1 can reach may lie in flash or PSRAM |
+| `mem-ledger.py` | Every byte of the 532 480 B of SRAM in one class (core 1's code and constants, core 0's, `.data`, the task pools, the estimators, stacks, the residual); `--budget tools/mem-budget.toml` fails when a class exceeds its budget or the unallocated SRAM falls under the reserve; `--audit` prints the placement audit of [docs/memory-audit-20261129.md](../docs/memory-audit-20261129.md) |
+| `stack-chain.py` | Static worst-case stack depth per root (thread base and each task, `SWI_IRQ_0`, `SWI_IRQ_1`, every interrupt with its 108 B frame, core 1), with the worst chain and its frames; indirect calls and recursion it cannot bound are listed as UNBOUNDED |
+| `mem-budget.toml` | The SRAM budget `mem-ledger.py --budget` checks (initial, set 2026-11-29 from 5d43f3e) |
 
 ```mermaid
 flowchart LR
