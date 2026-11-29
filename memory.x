@@ -116,9 +116,9 @@ ASSERT(__siram_text % 4 == 0 && __eram_text % 4 == 0, "ram-code: .ram_text not w
 _stack_end = ALIGN(__euninit, 8);
 _stack_start = ORIGIN(SRAM9) + LENGTH(SRAM9);
 ASSERT(_stack_end >= ORIGIN(RAM) && _stack_end < ORIGIN(RAM) + LENGTH(RAM), "stack guard: _stack_end not in RAM");
-/* Core 0's stack budget: static call chains of the release ELF (push + sub sp along direct calls and tail calls, thunks resolved; interrupt priorities as set: SWI_IRQ_0 P3, SWI_IRQ_1 P1, the hardware interrupts P0; each nesting level adds a 104 B FP exception frame, counted as 108 B).
- * At boot, before rc::start and the watchdog monitor: the thread base 240 B (main, Executor::run, poll) + the main task's poll 4 384 B + the largest builder flight::steer_core()/vert() 16 668 B (run one after the other) + one P0 interrupt (TIMER0_IRQ_0, 224 + 108 B) = 21 624 B, plus 1 080 B for the difference between the two counting methods: 22 704 B.
- * After start-up: 240 + the deepest other thread task (sd, 13 088 B) + SWI_IRQ_0 (rc, 11 880 + 24 + 108) + SWI_IRQ_1 (monitor, 400 + 24 + 108) + one P0 interrupt (332) = 26 204 B.
- * The budget is the larger chain, 26 204 B, plus the 2 KiB margin for what the analysis cannot bound (calls through vtables and wakers, the boot ROM's flash routines).
- * Redo the figures when a frame grows; the `[STAT] watchdog:` line prints both cores' high-water marks. */
+/* Core 0's stack budget: tools/stack-chain.py's static call chains of the release ELF (push + sub sp along direct calls and tail calls, thunks resolved; interrupt priorities as set: SWI_IRQ_0 P3, SWI_IRQ_1 P1, the hardware interrupts P0; each nesting level adds a 104 B FP exception frame, counted as 108 B).
+ * Computed on the default build of placement I2: after start-up, the thread base 56 B + the deepest thread task (sd, 13 016 B) + SWI_IRQ_0 (rc, 11 980 B) + SWI_IRQ_1 (monitor, 444 B) + one P0 interrupt (UART0_IRQ, 252 B) = 25 748 B;
+ * at boot, main's own code and the main task 23 016 B + one P0 interrupt (252 B) = 23 268 B. The feature builds differ by tens of bytes (quiet-stat 25 772 B).
+ * 26 204 B is a floor kept at or above the computed chain, not the chain itself: tools/stack-chain.py --gate fails (and tools/run.sh flashes nothing) when the larger computed figure exceeds it.
+ * The budget is that floor plus the 2 KiB margin for what the analysis cannot bound (calls through vtables and wakers, the boot ROM's flash routines); the `[STAT] watchdog:` line prints both cores' high-water marks. */
 ASSERT(_stack_start - _stack_end >= 26204 + 2048, "stack: core 0's stack under its budget (26 204 B after start-up + 2 KiB)");

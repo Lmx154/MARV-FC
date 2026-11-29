@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
 """Static worst-case stack depth of the release ELF, per root, for both cores.
 
-Usage: tools/stack-chain.py <elf> [--all] [--root REGEX] [--strict]
+Usage: tools/stack-chain.py <elf> [--all] [--root REGEX] [--strict] [--gate]
   --all, --root   also print the worst chain of every root (or of those whose id matches REGEX), with frame sizes
   --strict        exit 1 when any root has an UNBOUNDED site (default: exit 0; tool errors exit 2)
+  --gate          exit 1 when a stack gate fails (tools/run.sh flashes nothing then):
+                    G3, core 1: its computed chain + 2 048 B > its stack (the SIZE of `spawn_core1::<_, SIZE>`);
+                    core-0 floor: core 0's larger computed figure (after start-up, or the boot sequence) > the
+                    constant of memory.x's stack ASSERT (`_stack_start - _stack_end >= <floor> + 2048`), so the
+                    floor cannot go stale below the chain
 
 How a depth is computed
   Per function, the bytes it holds on the stack: sp's delta from its prologue, followed through the function's
@@ -20,8 +25,8 @@ Roots (priorities as set: CORE0_PRIO and CORE1_IRQS below; a lower P preempts a 
   the thread executor's base, i.e. the stack at the executor's task dispatch (Reset, main, Executor::run, poll),
   plus each task's own poll chain; SWI_IRQ_0 (rc_link, P3) and SWI_IRQ_1 (the watchdog monitor, P1) with their one
   task each; every other core-0 interrupt handler of the vector table (P0, or P3 for IO_IRQ_BANK0 and DMA_IRQ_1);
-  the boot sequence (main's own code, then the main task); core 1: core1_main with its executor and tasks, and
-  its four interrupts (core 1's NVIC priorities are never set: all P0).
+  the boot sequence (main's own code, then the main task); core 1: its entry core1_startup (with the 8 B of its
+  arguments spawn_core1 pushes), spawn_core1's closure, core1_main with its executor and tasks, and its four interrupts (core 1's NVIC priorities are never set: all P0).
   Each interrupt carries a 108 B exception frame (8 words + 18 FP words = 104 B, counted 108 as memory.x does).
   The deepest nesting of core 0 is the thread chain + the worst interrupt of each priority level (equal
   priorities do not nest).
@@ -297,6 +302,14 @@ CORE1_IRQS = ["DMA_IRQ_0", "IO_IRQ_BANK0", "SIO_IRQ_FIFO", "PIO2_IRQ_0"]
 # The interrupt executors: the one task each runs.
 IRQ_EXEC = {"SWI_IRQ_0": r"rc::__task_task", "SWI_IRQ_1": r"watchdog::__monitor_task"}
 BOOT_TASK = r"____embassy_main_task"
+# Core 1's entry: spawn_core1 starts core 1 in core1_startup with sp 8 B below the stack's top (its two stack
+# arguments); the stack's size is spawn_core1's const generic SIZE (embassy-rp 0.10.0 multicore.rs:190, 246-264).
+CORE1_ENTRY = r"10embassy_rp9multicore11spawn_core113core1_startup"
+CORE1_ENTRY_ARGS = 8
+SPAWN_CORE1 = re.compile(r"^embassy_rp::multicore::spawn_core1::<.*, (\d+)>$")
+MARGIN = 2048  # B, memory.x's margin, for both cores
+MEMORY_X = os.path.join(os.path.dirname(HERE), "memory.x")
+FLOOR_ASSERT = re.compile(r"ASSERT\(_stack_start - _stack_end >= (\d+) \+ 2048\b")
 
 SITE_KIND = [
     (r"core::fmt|core::panic::panic_info|core::char|debug_(struct|tuple)", "dyn core::fmt::Write / Debug (formatting)"),
@@ -419,6 +432,7 @@ def fmt_unb(unb):
 def main():
     args = sys.argv[1:]
     strict = "--strict" in args
+    gate = "--gate" in args
     allpaths = "--all" in args
     only = None
     if "--root" in args:
@@ -427,7 +441,7 @@ def main():
         del args[i + 1]
     args = [a for a in args if not a.startswith("--")]
     if len(args) != 1:
-        print("usage: tools/stack-chain.py <elf> [--all] [--strict] [--root REGEX]", file=sys.stderr)
+        print("usage: tools/stack-chain.py <elf> [--all] [--strict] [--gate] [--root REGEX]", file=sys.stderr)
         return 2
     path = args[0]
     elf = crc.Elf(path)
@@ -536,19 +550,22 @@ def main():
         print(f"  UNBOUNDED: {len(unb0)} site(s) on the roots of this sum: the bound is a lower bound")
     if boot and bt:
         print(f"  boot sequence instead: {bt[0]} + the worst P0 interrupt {worst_level[0][1]} = {bt[0] + worst_level[0][1]} B")
+    worst0 = max(total0, bt[0] + worst_level[0][1])
     if "_stack_start" in sym and "_stack_end" in sym:
         avail = sym["_stack_start"] - sym["_stack_end"]
         print(f"  the stack (_stack_start - _stack_end): {avail} B; headroom over the larger bounded figure: {avail - max(total0, bt[0] + worst_level[0][1])} B")
     print()
 
     print("== CORE 1 ==")
-    c1root = find_one(elf, r"16marv_v2_firmware10core1_main$", "core1_main")
+    c1root = find_one(elf, CORE1_ENTRY, "core1_startup")
     tg1 = tuple(sorted(core1_tasks))
-    b1 = reach("core1_main", w.deepest(c1root, tg1))
-    print(f"core1_main (its init, or the executor with the worst task): {b1[0]} B{fmt_unb(b1[2])}")
+    b1 = reach("core1_startup", w.deepest(c1root, tg1))
+    b1 = (CORE1_ENTRY_ARGS + b1[0], b1[1], b1[2])
+    print(f"core1_startup, core 1's entry ({CORE1_ENTRY_ARGS} B of its arguments, then core1_main's init, or the executor with the worst task): {b1[0]} B{fmt_unb(b1[2])}")
     print(fmt_chain(w, b1[0], b1[1]))
     base1 = w.deepest(c1root, None)
-    print(f"  thread base (core1_main to the dispatch): {base1[0]} B")
+    base1 = (CORE1_ENTRY_ARGS + base1[0],) + base1[1:]
+    print(f"  thread base (core 1's entry to the dispatch, with the {CORE1_ENTRY_ARGS} B): {base1[0]} B")
     for a, n in sorted(core1_tasks.items(), key=lambda x: x[1]):
         b = reach("T1:" + n, w.deepest(a, (a,)))
         print(f"  task {n[:40]:40s} {b[0]:6d} B  {b[0] + base1[0]:6d} B{fmt_unb(b[2])}")
@@ -562,8 +579,16 @@ def main():
         print(f"  P0 {nm:14s} {res[0] + EXC_FRAME:6d} B{fmt_unb(res[2])}   (core 1's NVIC priorities are never set: all P0, no nesting)")
     wi = max(c1irq, key=lambda x: x[1])
     unb1 = set(b1[2]) | set(wi[2])
-    print(f"core 1 after start-up, deepest = core1_main chain + the worst interrupt: {b1[0]} + {wi[1]} ({wi[0]}) = {b1[0] + wi[1]} B"
+    total1 = b1[0] + wi[1]
+    print(f"core 1 after start-up, deepest = the chain from its entry + the worst interrupt: {b1[0]} + {wi[1]} ({wi[0]}) = {total1} B"
           + (f"; UNBOUNDED: {len(unb1)} site(s): a lower bound" if unb1 else ""))
+    sizes = sorted({int(m.group(1)) for a, f in elf.funcs.items() if (m := SPAWN_CORE1.match(f[2]))})
+    stack1 = [a for n, st in elf.onames.items() if re.search(r"(?<!\w)marv_v2_firmware::CORE1_STACK$", n) for a in st]
+    if len(sizes) != 1 or len(stack1) != 1 or elf.objs[stack1[0]] < sizes[0]:
+        raise SystemExit(f"stack-chain: ERROR: core 1's stack size: spawn_core1::<_, SIZE> gave {sizes}, "
+                         f"CORE1_STACK {[elf.objs[a] for a in stack1]} B (one size, held by the one CORE1_STACK, wanted)")
+    size1 = sizes[0] // 8 * 8
+    print(f"  the stack (spawn_core1::<_, {sizes[0]}>, CORE1_STACK {elf.objs[stack1[0]]} B): {size1} B; headroom: {size1 - total1} B")
     print()
 
     if allpaths or only:
@@ -588,8 +613,30 @@ def main():
             print(f"  {len(lst):2d} x {ins or kind:12s} deepest {deepest:6d} B, {nroots:2d} root(s)  [{k}]  {w.name(f)[:100]}")
     else:
         print("UNBOUNDED: none")
-    return 1 if (strict and sites) else 0
+    bad = False
+    if gate:
+        try:
+            floors = FLOOR_ASSERT.findall(open(MEMORY_X).read())
+        except OSError as e:
+            raise SystemExit(f"stack-chain: ERROR: {MEMORY_X}: {e}")
+        if len(floors) != 1:
+            raise SystemExit(f"stack-chain: ERROR: {MEMORY_X}: the stack ASSERT /{FLOOR_ASSERT.pattern}/ matched {len(floors)} times (once wanted)")
+        floor = int(floors[0])
+        g3 = total1 + MARGIN <= size1
+        f0 = worst0 <= floor
+        print("gates:")
+        print(f"  G3 core 1: chain {total1} + margin {MARGIN} = {total1 + MARGIN} B <= its stack {size1} B: {'PASS' if g3 else 'FAIL'}")
+        print(f"  core-0 floor: computed {worst0} B (after start-up {total0}, boot {bt[0] + worst_level[0][1]}) <= memory.x's floor {floor} B: {'PASS' if f0 else 'FAIL'}")
+        bad = not (g3 and f0)
+        print(f"stack-chain: gates {'FAIL' if bad else 'ok'}")
+    return 1 if bad or (strict and sites) else 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except SystemExit as e:
+        if isinstance(e.code, str):  # a tool error (raise SystemExit(<message>)): exit 2, not 1, the gates' failure
+            print(e.code, file=sys.stderr)
+            sys.exit(2)
+        raise

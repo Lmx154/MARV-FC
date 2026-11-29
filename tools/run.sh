@@ -13,8 +13,9 @@
 # flight core runs lies in flash (decision-ram-code-20261115, R1): it must pass, or with the feature
 # ram-negative (its negative control) it must fail; otherwise nothing is flashed (exit 3). Without ram-negative,
 # tools/place.py --check must also pass (every closure function in a line of memory-ram-code.x or sram-keep.x, over-capture
-# at most 2 KiB); with it, that check is skipped. tools/mem-ledger.py prints the SRAM ledger; the default build (no FEATURES)
-# must also keep tools/mem-budget.toml. Either failure flashes nothing (exit 3).
+# at most 2 KiB); with it, that check is skipped. tools/stack-chain.py --gate must pass on every build (core 1's computed
+# chain + 2 KiB within its stack; core 0's computed chain at most memory.x's floor). tools/mem-ledger.py prints the SRAM
+# ledger; the default build (no FEATURES) must also keep tools/mem-budget.toml. Any failure flashes nothing (exit 3).
 set -u
 tmo="${1:-120}"
 bin=marv-v2-firmware
@@ -47,6 +48,12 @@ if [ "$want" -eq 0 ]; then
         echo "place: exit $place, 0 required: not flashed" | tee -a "$log"
         exit 3
     fi
+fi
+python3 tools/stack-chain.py "$elf" --gate | tee -a "$log" | sed -n '/^gates:/,$p'
+gates=${PIPESTATUS[0]}
+if [ "$gates" -ne 0 ]; then
+    echo "stack-chain: exit $gates, 0 required: not flashed" | tee -a "$log"
+    exit 3
 fi
 budget=()
 [ -z "$features" ] && budget=(--budget tools/mem-budget.toml)

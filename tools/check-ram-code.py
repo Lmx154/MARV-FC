@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """The guard of invariant R1 (_plan/decision-ram-code-20261115.md in MARV-V2-drivers, Q5): after
-`core1_main` starts, the flight core makes no XIP access.
+`core1_main` starts, the flight core makes no XIP access. Checked from core 1's entry, embassy-rp's `core1_startup`
+(it runs `spawn_core1`'s closure, which calls `core1_main`), so the code before `core1_main` is held to it too.
 
 Usage: tools/check-ram-code.py <elf> [--by-archive [--map <map>]]
 
 A static may-reach closure over the linked Thumb ELF, from the flight core's roots:
-  roots      `core1_main`, `DMA_IRQ_0`, `IO_IRQ_BANK0`, `SIO_IRQ_FIFO`, `PIO2_IRQ_0`, and the park function of the
+  roots      `core1_startup`, `DMA_IRQ_0`, `IO_IRQ_BANK0`, `SIO_IRQ_FIFO`, `PIO2_IRQ_0`, and the park function of the
              feature `xip-park` when present; each must match exactly once.
   edges      direct branches that leave the function (long-branch thunks included); constants formed
              by movw/movt pairs; pc-relative literal loads; adr; and the code and data pointers in every
@@ -42,7 +43,7 @@ import sys
 XIP_LO, XIP_HI = 0x1000_0000, 0x2000_0000
 
 ROOTS = [
-    (r"16marv_v2_firmware10core1_main$", True),
+    (r"10embassy_rp9multicore11spawn_core113core1_startup", True),  # core 1's entry (spawn_core1 starts it there)
     (r"^DMA_IRQ_0$", True),
     (r"^IO_IRQ_BANK0$", True),
     (r"^SIO_IRQ_FIFO$", True),
@@ -468,7 +469,7 @@ def main():
         f"{len(terminals)} panic terminals"
     )
     bad = verdict(elf, xconst, parent, dparent, seen_d, terminals, "",
-                  "  PASS: nothing the flight core can reach after core1_main lies in XIP (0x10000000-0x1FFFFFFF)")
+                  "  PASS: nothing the flight core can reach from its entry (core1_startup) lies in XIP (0x10000000-0x1FFFFFFF)")
 
     # The XIP-off closure: what runs while XIP is off. No terminal: a panic there would fetch from flash.
     xroots = xip_off_roots(elf)

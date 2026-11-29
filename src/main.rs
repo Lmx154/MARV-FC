@@ -133,7 +133,7 @@ struct Core1Vectors(UnsafeCell<[u32; CORE1_VECTORS]>);
 unsafe impl Sync for Core1Vectors {}
 static CORE1_VECTOR_TABLE: Core1Vectors = Core1Vectors(UnsafeCell::new([0; CORE1_VECTORS]));
 
-const CORE1_STACK_BYTES: usize = 16 * 1024;
+const CORE1_STACK_BYTES: usize = 20 * 1024;
 static CORE1_STACK: ConstStaticCell<Stack<CORE1_STACK_BYTES>> = ConstStaticCell::new(Stack::new());
 static EXECUTOR1: StaticCell<Executor> = StaticCell::new();
 

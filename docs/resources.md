@@ -88,7 +88,7 @@ priority (P3). Data-ready and PPS inputs (GPIO15, 7, 6, 21, 4, 5) all go through
 | Core 0: `SWI_IRQ_1` interrupt executor | the watchdog's monitor only, priority 1 (BUILT: `src/watchdog.rs`) | DECIDED |
 | Core 0: `SWI_IRQ_0` | the receiver task `rc_link` alone, priority P3 (0xC0), below the monitor's `SWI_IRQ_1` (P1) (2026-11-15) | DECIDED |
 | Core 1, the FLIGHT core: thread-mode executor | imu1 (BUILT: `fw_flight::imu` over the ICM-45686), imu2 (BUILT: `fw_flight::imu` over the LSM6DSK320X), fbeat (liveness, BUILT), esc (BUILT 2026-11-18: one DShot exchange per 1 ms, paced with `SpinDelay`); the flight step runs inside imu1, once per sample, after the publish (BUILT 2026-11-19, `src/flight.rs`; since step 5 P6 with the sticks from `rc::FLIGHT_RC`, arming on channel 5, and the esc task sending its command). The esc task's wait is a clock poll that wakes itself, so core 1's executor no longer sleeps: a core-1 load figure must come from task timings, not idle time. Every flight peripheral is built inside core 1's entry closure so its interrupt lands there. No interrupt executor on core 1 (it could not be woken from core 0) | DECIDED |
-| Core 1 stack | a `static`, 16 KB default, set from stack painting; MSPLIM guard set by `spawn_core1` | DECIDED |
+| Core 1 stack | a `static`, 20 KiB (placement I2, 2026-11-29: the owner's 2 KiB margin rule for core 1); `tools/stack-chain.py --gate` (run by `tools/run.sh`) fails when core 1's computed chain from its entry `core1_startup` + 2 KiB exceeds it (14 236 B today); MSPLIM guard set by `spawn_core1`; the `[STAT] watchdog:` line prints its high-water mark | DECIDED |
 | Hardware watchdog | owned and fed by core 0's monitor, 1600 ms period, `pause_on_debug(true)`, only while `BEAT0` and `PONG` both changed less than 200 ms ago; scratch registers 0 to 3 hold the reset record (layout version 2; 4 to 7 are the boot ROM's). BUILT | DECIDED |
 
 ## Internal SRAM (measured from the ELF, normal build, 2026-11-16)
@@ -278,14 +278,15 @@ SRAM8 and SRAM9 (4 KB each) hold the top 8 KB of core 0's stack: `_stack_start` 
    (`__wrap___pre_init`, assembly, wrapped ahead of embassy-rp's `__pre_init`; a violation faults at once on
    every boot). Placement (decision-placement-20261129, I1): `.ram_text`'s code rules are the generated manifest
    `memory-ram-code.x` (one `*(.text.<section>*)` line per function of the core-1 and XIP-off closures, crate hashes
-   written `Cs*_`, the union over the positive builds default, `xip-park`, `quiet-stat` and `restart-bench`; never a
-   negative control) and the hand-written `sram-keep.x` (a reason per line: the two `CriticalSectionRawMutex::lock`
-   closures under core 1's spinlock, `core1_startup` and `gpio::init`). A function missing from both lands in flash and
+   written `Cs*_`, the union over the positive builds default, `xip-park`, `quiet-stat`, `restart-bench` and (since I2) `fake-armed`;
+   never a negative control) and the hand-written `sram-keep.x` (a reason per line: the two
+   `CriticalSectionRawMutex::lock` closures under core 1's spinlock). The closure's root is core 1's entry, embassy-rp's
+   `core1_startup` (since I2), so `spawn_core1`'s closure and what runs before `core1_main` are in it. A function missing from both lands in flash and
    the checker fails. `tools/place.py --check <elf>` (run by `tools/run.sh` except with `ram-negative`) fails when a
    closure function matches no line, a `sram-keep.x` line matches nothing, or the over-capture passes 2 048 B.
-   To regenerate after a change to core-1 code: build each of the four feature sets (`cargo build --release
+   To regenerate after a change to core-1 code: build each of the five feature sets (`cargo build --release
    [--features <f>]`) and copy the ELF and its `.map` aside after each; `tools/place.py --write --build default:<elf>
-   --build xip-park:<elf> --build quiet-stat:<elf> --build restart-bench:<elf>`; rebuild; `--check` each build; review
+   --build xip-park:<elf> --build quiet-stat:<elf> --build restart-bench:<elf> --build fake-armed:<elf>`; rebuild; `--check` each build; review
    the manifest diff (what core 1 gained). A new core-1 interrupt is also a checker root. A
    binary flashed without `tools/run.sh` skips the checker.
 

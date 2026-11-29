@@ -9,14 +9,16 @@ Part of [MARV V2 firmware](../README.md)
 | `run.sh` | Builds release, runs the guard, flashes through the debug probe with `probe-rs`, runs for a timeout, prints the report lines and keeps the full log under `logs/` |
 | `check-ram-code.py` | Static check of the linked ELF: nothing core 1 can reach may lie in flash or PSRAM |
 | `mem-ledger.py` | Every byte of the 532 480 B of SRAM in one class (core 1's code and constants, core 0's, `.data`, the task pools, the estimators, stacks, the residual); `--budget tools/mem-budget.toml` fails when a class exceeds its budget or the unallocated SRAM falls under the reserve; `--audit` prints the placement audit of [docs/memory-audit-20261129.md](../docs/memory-audit-20261129.md) |
-| `stack-chain.py` | Static worst-case stack depth per root (thread base and each task, `SWI_IRQ_0`, `SWI_IRQ_1`, every interrupt with its 108 B frame, core 1), with the worst chain and its frames; indirect calls and recursion it cannot bound are listed as UNBOUNDED |
+| `stack-chain.py` | Static worst-case stack depth per root (thread base and each task, `SWI_IRQ_0`, `SWI_IRQ_1`, every interrupt with its 108 B frame, core 1 from its entry `core1_startup`), with the worst chain and its frames; indirect calls and recursion it cannot bound are listed as UNBOUNDED. `--gate` exits 1 when core 1's chain + 2 048 B exceeds its stack (G3) or core 0's computed chain exceeds the floor in `memory.x`'s stack ASSERT (26 204 B) |
 | `place.py` | `--write` generates `memory-ram-code.x` (repository root), one `*(.text.<section>*)` line per function of the core-1 closure and the XIP-off closure, section names from the link map `build.rs` writes next to the ELF (`<elf>.map`); crate hashes written `Cs*_`, the union over `--build <name>:<elf>` builds (positive ones only); `--check <elf>` exits 1 when a closure function matches no line of it or of `sram-keep.x`, a `sram-keep.x` line matches nothing, or the over-capture passes 2 048 B. `memory.x` includes both in `.ram_text` |
 | `mem-budget.toml` | The SRAM budget `mem-ledger.py --budget` checks (initial, set 2026-11-29 from 5d43f3e) |
 
 ```mermaid
 flowchart LR
   r["run.sh"] --> b["cargo build --release"] --> c["check-ram-code.py"]
-  c -- "ok" --> f["probe-rs run"]
+  c -- "ok" --> g["stack-chain.py --gate"]
+  g -- "ok" --> f["probe-rs run"]
+  g -- "not ok" --> e
   c -- "not ok" --> e["exit 3"]
 ```
 
@@ -35,7 +37,7 @@ HardFault. The script takes a probe lock so two runs wait for each other.
 
 ## check-ram-code.py
 
-`python3 tools/check-ram-code.py <elf>`. From the flight core's roots (`core1_main` and its interrupt handlers) it follows
+`python3 tools/check-ram-code.py <elf>`. From the flight core's roots (its entry `core1_startup`, which runs `spawn_core1`'s closure and `core1_main`, and its interrupt handlers) it follows
 branches, address constants and the pointers inside constants. Exit 0 pass, 1 a reachable function, data object or constant in
 the flash or PSRAM window (printed with its call chain), 2 tool error. With feature `ram-negative` or `psram-negative` it must
 fail. It also checks the XIP-off closure, from every function in `.data` (the flash and PSRAM-window routines), with no
