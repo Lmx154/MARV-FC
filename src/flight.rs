@@ -40,7 +40,7 @@ pub type BoardMix = SteerMix<'static, RING>;
 /// The flight code this image runs.
 pub type BoardFlight = Flight<&'static mut BoardMix, CascadedPid, CardAllocator>;
 
-// `Flight` must hold the estimator by reference: an `Eskf` by value (about 16 KB) would be built on core 1's 16 KB stack.
+// `Flight` must hold the estimator by reference: an `Eskf` by value (about 16 KB) would be built on core 1's 20 KiB stack.
 const _: () = assert!(
     core::mem::size_of::<BoardFlight>() < core::mem::size_of::<Eskf>(),
     "BoardFlight holds an estimator by value: it must hold the &'static mut into STEER"
