@@ -1,0 +1,34 @@
+name: check
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: binutils
+        run: sudo apt-get update -q && sudo apt-get install -y -q binutils-arm-none-eabi
+      - name: toolchain
+        run: |
+          rustup toolchain install
+          rustc -V
+          cargo clippy -V
+          python3 --version
+          arm-none-eabi-objdump --version | head -1
+      - name: tools/check.sh --negative
+        run: |
+          set -o pipefail
+          if ! tools/check.sh --negative 2>&1 | tee check.log; then
+            tail=$(grep -vE '^test .* \.\.\. ok$|^\s+(Compiling|Downloaded|Downloading|Checking) ' check.log | tail -n 60)
+            tail="${tail//'%'/'%25'}"
+            tail="${tail//$'\n'/'%0A'}"
+            echo "::error title=tools/check.sh::$tail"
+            exit 1
+          fi
