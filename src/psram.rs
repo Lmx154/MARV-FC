@@ -273,8 +273,10 @@ fn bind_rings() -> bool {
     let ready = unsafe { PsramReady::new() };
     // SAFETY: each `&'static mut` below is made exactly once, here: `init` runs once (it consumes `QMI_CS1`, a
     // singleton), nothing else names these statics, and no ring is bound yet, so no other reference exists.
+    #[expect(clippy::deref_addrof)]
     let log = crate::logger::RING.bind(unsafe { &mut *(&raw mut LOG_BUF) }, &ready);
     // SAFETY: as above.
+    #[expect(clippy::deref_addrof)]
     let handover = crate::logdl::HANDOVER.bind(unsafe { &mut *(&raw mut HANDOVER_BUF) }, &ready);
     log.is_ok() && handover.is_ok()
 }

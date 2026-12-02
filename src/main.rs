@@ -6,6 +6,15 @@
 #![no_main]
 // The SD task's file-system futures nest deeper than the default limit allows for their layout.
 #![recursion_limit = "256"]
+#![deny(
+    clippy::undocumented_unsafe_blocks,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unreachable,
+    clippy::todo,
+    clippy::unimplemented
+)]
 
 mod actions;
 mod baro;

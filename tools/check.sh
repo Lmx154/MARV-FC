@@ -8,9 +8,10 @@ usage() {
 Usage: tools/check.sh [--negative]
 Every gate that needs no hardware, stopping at the first failing step:
   1. host-clippy  cargo host-clippy -p fw-core -p fw-flight -p fw-settings -- -D warnings
-  2. host-test    cargo host-test -p fw-core -p fw-flight -p fw-settings
-  3. build        cargo clean --release -p marv-v2-firmware, then cargo build --release (no features)
-  4. gates        tools/gates.sh on that ELF (the gates tools/run.sh applies before flashing)
+  2. firmware-clippy  cargo clippy --release --bin marv-v2-firmware -- -D warnings
+  3. host-test    cargo host-test -p fw-core -p fw-flight -p fw-settings
+  4. build        cargo clean --release -p marv-v2-firmware, then cargo build --release (no features)
+  5. gates        tools/gates.sh on that ELF (the gates tools/run.sh applies before flashing)
 --negative also builds each static negative control alone and requires its tool to fail:
   ram-negative, rodata-negative, psram-negative  tools/check-ram-code.py exits 1
   save-irq-negative                              tools/stack-chain.py --gate exits nonzero
@@ -41,11 +42,13 @@ elf="${target_dir:?cargo metadata gave no target directory}/thumbv8m.main-none-e
 
 echo "== step 1: host-clippy"
 cargo host-clippy -p fw-core -p fw-flight -p fw-settings -- -D warnings || fail "host-clippy"
-echo "== step 2: host-test"
+echo "== step 2: firmware-clippy"
+cargo clippy --release --bin "$bin" -- -D warnings || fail "firmware-clippy"
+echo "== step 3: host-test"
 cargo host-test -p fw-core -p fw-flight -p fw-settings || fail "host-test"
-echo "== step 3: build (no features)"
+echo "== step 4: build (no features)"
 build "" || fail "build"
-echo "== step 4: gates"
+echo "== step 5: gates"
 work="$(mktemp -d)"
 tools/gates.sh "$elf" "$work/check-gates.log" "" || fail "gates"
 

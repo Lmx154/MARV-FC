@@ -142,7 +142,7 @@ impl Collector {
         // Every tick: the flight ring is drained whether a log is open or not.
         relay_with(
             &mut self.flight,
-            (self.open != 0).then(|| |record: &[u8]| p.push(record)),
+            (self.open != 0).then_some(|record: &[u8]| p.push(record)),
         );
         if self.open == 0 {
             return;

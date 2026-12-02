@@ -347,7 +347,7 @@ fn repaint_core0() {
 
 /// Paints core 1's stack (all of it) and records where it is. Call on core 0 before `spawn_core1`.
 pub fn paint_core1(mem: &mut [u8]) {
-    for word in mem.chunks_exact_mut(4) {
+    for word in mem.as_chunks_mut::<4>().0 {
         word.copy_from_slice(&STACK_PAINT.to_ne_bytes());
     }
     let lo = mem.as_ptr() as u32;

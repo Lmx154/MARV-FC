@@ -53,7 +53,7 @@ const _: () = assert!(
 );
 const _: () = assert!(
     Tuning::DEFAULT.nav_predict_us != 0
-        && Tuning::DEFAULT.nav_buffer_us / Tuning::DEFAULT.nav_predict_us + 1 <= fw_flight::eskf_out::OUT as u64,
+        && Tuning::DEFAULT.nav_buffer_us / Tuning::DEFAULT.nav_predict_us < fw_flight::eskf_out::OUT as u64,
     "EskfSteer::new(&Tuning::DEFAULT) would refuse the compiled tuning"
 );
 
@@ -722,7 +722,7 @@ impl Stepper {
         let c = mix.steer().corrected();
         if c != self.corrected {
             self.corrected = c;
-            if c % 20 == 0 {
+            if c.is_multiple_of(20) {
                 let tr = mix.steer().tracking();
                 let t_us = out.nav.t_us;
                 self.log.push_with(dflog::NKI.length.into(), |b| {
@@ -748,7 +748,7 @@ impl Stepper {
                 });
             }
         }
-        if self.step % 64 == 0 {
+        if self.step.is_multiple_of(64) {
             self.stat.write(NavStat {
                 steps: self.step,
                 mb: EstStat::of(&out.nav),
@@ -830,9 +830,9 @@ impl SampleSink for Stepper {
         // The log, after the command is out. A record that does not fit is dropped and counted by the ring.
         let due = log_due(self.step, out.armed);
         // LRN every 80th step while armed (about 10 Hz).
-        let lrn_due = out.armed && self.step % 80 == 0;
+        let lrn_due = out.armed && self.step.is_multiple_of(80);
         // The learner's map to core 0 every 80th disarmed step (and at the disarm, in `log_learner`).
-        let map_due = !out.armed && self.step % 80 == 0;
+        let map_due = !out.armed && self.step.is_multiple_of(80);
         self.step = self.step.wrapping_add(1);
         if due.imu {
             let r = &sample.reading;
