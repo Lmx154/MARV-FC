@@ -277,18 +277,20 @@ const MISSION_OFF: GdnTargets = GdnTargets {
     alt_max_m: fw_core::mission::ALT_MAX_DEFAULT,
 };
 
+fn home_to_waypoint_m(origin: &GeoPoint, home: &hands_off::Home, (lat_e7, lon_e7): (i32, i32)) -> f32 {
+    let [n, e, _] = ned_from_geo(origin, &GeoPoint { lat_e7, lon_e7, alt_mm: origin.alt_mm });
+    let (dn, de) = (n - home.ne_m[0], e - home.ne_m[1]);
+    libm::sqrtf(dn * dn + de * de)
+}
+
 /// The state machine's mission facts from `set`, the target set in force.
 fn mission_facts(set: &GdnTargets, home: Option<hands_off::Home>, origin: Option<GeoPoint>, start: bool) -> MissionFacts {
     let far = match (home, origin) {
         (Some(h), Some(o)) if start => {
             let mut far = 0.0f32;
-            for &(lat_e7, lon_e7) in set.targets.iter().take(usize::from(set.count)) {
-                let [n, e, _] = ned_from_geo(&o, &GeoPoint { lat_e7, lon_e7, alt_mm: o.alt_mm });
-                let (dn, de) = (n - h.ne_m[0], e - h.ne_m[1]);
-                // Not `max`: a NaN distance must win (Start then answers WaypointDistanceUnknown)
-                let d = libm::sqrtf(dn * dn + de * de);
-                #[expect(clippy::neg_cmp_op_on_partial_ord)]
-                if !(d <= far) {
+            for &target in set.targets.iter().take(usize::from(set.count)) {
+                let d = home_to_waypoint_m(&o, &h, target);
+                if d > far {
                     far = d;
                 }
             }

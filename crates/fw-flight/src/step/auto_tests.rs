@@ -201,10 +201,45 @@ fn mission_facts_from_the_pushed_set_reach_start() {
 }
 
 #[test]
-fn a_nan_waypoint_distance_reaches_the_facts_as_nan() {
-    let home = hands_off::Home { ne_m: [f32::NAN, 0.0], d_m: 0.0 };
-    let facts = mission_facts(&square(), Some(home), Some(ORIGIN), true);
-    assert!(facts.max_waypoint_distance_m.is_some_and(f32::is_nan));
+fn with_a_finite_home_the_waypoint_distance_is_never_nan_and_is_finite_within_the_earth() {
+    let e7 = [i32::MIN, -1_800_000_000, -900_000_000, -1, 0, 1, 900_000_000, 1_800_000_000, i32::MAX];
+    let homes = [0.0, 1.0, -1.0, 2.0e7, -2.0e7, f32::MAX, f32::MIN];
+    for origin_lat in e7 {
+        for origin_lon in e7 {
+            let origin = GeoPoint { lat_e7: origin_lat, lon_e7: origin_lon, alt_mm: 0 };
+            for lat in e7 {
+                for lon in e7 {
+                    for hn in homes {
+                        for he in homes {
+                            let home = hands_off::Home { ne_m: [hn, he], d_m: 0.0 };
+                            let d = home_to_waypoint_m(&origin, &home, (lat, lon));
+                            assert!(!d.is_nan(), "{origin:?} {lat} {lon} {hn} {he}");
+                            if hn.abs() <= 2.0e7 && he.abs() <= 2.0e7 {
+                                assert!(d.is_finite(), "{origin:?} {lat} {lon} {hn} {he}: {d}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn the_waypoint_distance_start_is_judged_on_is_the_farthest_one() {
+    let home = hands_off::Home { ne_m: [0.0, 0.0], d_m: 0.0 };
+    let set = square();
+    let each = set.targets.iter().take(usize::from(set.count)).map(|&t| home_to_waypoint_m(&ORIGIN, &home, t));
+    let farthest = each.fold(0.0f32, f32::max);
+    assert!(farthest > 0.0);
+    assert_eq!(mission_facts(&set, Some(home), Some(ORIGIN), true).max_waypoint_distance_m, Some(farthest));
+}
+
+#[test]
+fn without_a_home_or_an_origin_there_is_no_waypoint_distance() {
+    let home = hands_off::Home { ne_m: [0.0, 0.0], d_m: 0.0 };
+    assert_eq!(mission_facts(&square(), None, Some(ORIGIN), true).max_waypoint_distance_m, None);
+    assert_eq!(mission_facts(&square(), Some(home), None, true).max_waypoint_distance_m, None);
 }
 
 /// Horizontal distance of the vehicle from the waypoint put at (n, e), m: from where it lands after `geo`'s rounding
