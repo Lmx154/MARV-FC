@@ -7,6 +7,7 @@ usage() {
     cat <<'USAGE'
 Usage: tools/check.sh [--negative]
 Every gate that needs no hardware, stopping at the first failing step:
+  0. docs         README.md is the only tracked Markdown, at most 60 lines, and links only to tracked files
   1. host-clippy  cargo host-clippy -p fw-core -p fw-flight -p fw-settings -- -D warnings
   2. firmware-clippy  cargo clippy --release --bin marv-v2-firmware -- -D warnings
   3. host-test    cargo host-test -p fw-core -p fw-flight -p fw-settings
@@ -25,6 +26,7 @@ fail() {
 }
 
 negative=0
+readme_max_lines=60
 case "${1:-}" in
     "") ;;
     --negative) negative=1 ;;
@@ -40,6 +42,14 @@ build() {
 target_dir="$(cargo metadata --format-version 1 --no-deps | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')"
 elf="${target_dir:?cargo metadata gave no target directory}/thumbv8m.main-none-eabihf/release/${bin}"
 
+echo "== step 0: docs"
+tracked_markdown="$(git ls-files '*.md')"
+[ "$tracked_markdown" = "README.md" ] || fail "docs: tracked Markdown other than README.md: $(echo $tracked_markdown)"
+readme_lines="$(wc -l < README.md)"
+[ "$readme_lines" -le "$readme_max_lines" ] || fail "docs: README.md has $readme_lines lines, at most $readme_max_lines"
+for target in $(grep -oE '(\]\(|(src|href)=")[^)"#]+' README.md | sed -E 's/^(\]\(|(src|href)=")//' | grep -vE '^https?://'); do
+    [ -n "$(git ls-files "$target")" ] || fail "docs: README.md links to $target, which is not tracked"
+done
 echo "== step 1: host-clippy"
 cargo host-clippy -p fw-core -p fw-flight -p fw-settings -- -D warnings || fail "host-clippy"
 echo "== step 2: firmware-clippy"
