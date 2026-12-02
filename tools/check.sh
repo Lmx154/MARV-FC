@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+set -u
+bin=marv-v2-firmware
+cd "$(dirname "$0")/.." || exit 1
+
+usage() {
+    cat <<'USAGE'
+Usage: tools/check.sh [--negative]
+Every gate that needs no hardware, stopping at the first failing step:
+  1. host-clippy  cargo host-clippy -p fw-core -p fw-flight -p fw-settings -- -D warnings
+  2. host-test    cargo host-test -p fw-core -p fw-flight -p fw-settings
+  3. build        cargo clean --release -p marv-v2-firmware, then cargo build --release (no features)
+  4. gates        tools/gates.sh on that ELF (the gates tools/run.sh applies before flashing)
+--negative also builds each static negative control alone and requires its tool to fail:
+  ram-negative, rodata-negative, psram-negative  tools/check-ram-code.py exits 1
+  save-irq-negative                              tools/stack-chain.py --gate exits nonzero
+Nothing is flashed. Exit 0 only if every step gave the required result.
+USAGE
+}
+
+fail() {
+    echo "check: FAILED at step: $1" >&2
+    exit 1
+}
+
+negative=0
+case "${1:-}" in
+    "") ;;
+    --negative) negative=1 ;;
+    -h|--help) usage; exit 0 ;;
+    *) usage >&2; exit 2 ;;
+esac
+
+build() {
+    cargo clean --release -p "$bin" -q || return $?
+    cargo build --release --bin "$bin" ${1:+--features "$1"}
+}
+
+target_dir="$(cargo metadata --format-version 1 --no-deps | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')"
+elf="${target_dir:?cargo metadata gave no target directory}/thumbv8m.main-none-eabihf/release/${bin}"
+
+echo "== step 1: host-clippy"
+cargo host-clippy -p fw-core -p fw-flight -p fw-settings -- -D warnings || fail "host-clippy"
+echo "== step 2: host-test"
+cargo host-test -p fw-core -p fw-flight -p fw-settings || fail "host-test"
+echo "== step 3: build (no features)"
+build "" || fail "build"
+echo "== step 4: gates"
+work="$(mktemp -d)"
+tools/gates.sh "$elf" "$work/check-gates.log" "" || fail "gates"
+
+if [ "$negative" -eq 1 ]; then
+    for feature in ram-negative rodata-negative psram-negative save-irq-negative; do
+        echo "== negative control: $feature"
+        build "$feature" || fail "negative build $feature"
+        if [ "$feature" = save-irq-negative ]; then
+            python3 tools/stack-chain.py "$elf" --gate >"$work/check-$feature.log" 2>&1
+            status=$?
+            [ "$status" -ne 0 ] && grep -q 'settings::save' "$work/check-$feature.log"
+            named=$?
+            echo "negative $feature: stack-chain.py --gate exit $status (nonzero required), names settings::save: $([ "$named" -eq 0 ] && echo yes || echo no)"
+            { [ "$status" -ne 0 ] && [ "$named" -eq 0 ]; } || fail "negative control $feature passed its tool"
+        else
+            python3 tools/check-ram-code.py "$elf" >"$work/check-$feature.log" 2>&1
+            status=$?
+            echo "negative $feature: check-ram-code.py exit $status (1 required)"
+            [ "$status" -eq 1 ] || fail "negative control $feature did not fail its tool"
+        fi
+    done
+fi
+echo "check: all steps passed"

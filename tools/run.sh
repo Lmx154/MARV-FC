@@ -32,38 +32,7 @@ log="logs/${bin}-$(date +%Y%m%d-%H%M%S).log"
 target_dir="$(cargo metadata --format-version 1 --no-deps | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')"
 elf="${target_dir:?cargo metadata gave no target directory}/thumbv8m.main-none-eabihf/release/${bin}"
 
-python3 tools/check-ram-code.py "$elf" | tee "$log"
-check=${PIPESTATUS[0]}
-want=0
-features="${FEATURES:-}"
-[[ " ${features//,/ } " == *" ram-negative "* ]] && want=1
-[[ " ${features//,/ } " == *" rodata-negative "* ]] && want=1
-if [ "$check" -ne "$want" ]; then
-    echo "check-ram-code: exit $check, $want required: not flashed" | tee -a "$log"
-    exit 3
-fi
-if [ "$want" -eq 0 ]; then
-    python3 tools/place.py --check "$elf" --map "$elf.map" | tee -a "$log"
-    place=${PIPESTATUS[0]}
-    if [ "$place" -ne 0 ]; then
-        echo "place: exit $place, 0 required: not flashed" | tee -a "$log"
-        exit 3
-    fi
-fi
-python3 tools/stack-chain.py "$elf" --gate | tee -a "$log" | sed -n '/^gates:/,$p'
-gates=${PIPESTATUS[0]}
-if [ "$gates" -ne 0 ]; then
-    echo "stack-chain: exit $gates, 0 required: not flashed" | tee -a "$log"
-    exit 3
-fi
-budget=()
-[ -z "$features" ] && budget=(--budget tools/mem-budget.toml)
-python3 tools/mem-ledger.py "$elf" "${budget[@]}" | tee -a "$log"
-ledger=${PIPESTATUS[0]}
-if [ "$ledger" -ne 0 ]; then
-    echo "mem-ledger: exit $ledger, 0 required: not flashed" | tee -a "$log"
-    exit 3
-fi
+tools/gates.sh "$elf" "$log" "${FEATURES:-}" || exit 3
 
 sub=run
 [ -n "${ATTACH:-}" ] && sub=attach

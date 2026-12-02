@@ -442,6 +442,7 @@ pub struct EskfN<const R: usize> {
     /// The time of the sample whose nominal state [`EskfN::snapshot`] is to keep.
     snap_req: Option<u64>,
     /// That sample's time and nominal q, v, p right after its integration, in the step it was integrated.
+    #[expect(clippy::type_complexity)]
     snap: Option<(u64, [f32; 4], [f32; 3], [f32; 3])>,
     /// The reset of this step's job, if it was one.
     reset: Option<Reset>,
@@ -715,6 +716,7 @@ impl<const R: usize> EskfN<R> {
 
     /// The requested sample's time and nominal q, v, p right after its nominal step, in the `update` that integrated it;
     /// none in every other step (with a repeated timestamp, the last integrated in the step).
+    #[expect(clippy::type_complexity)]
     pub fn snapshot(&self) -> Option<(u64, [f32; 4], [f32; 3], [f32; 3])> {
         self.snap
     }
@@ -852,7 +854,7 @@ impl<const R: usize> EskfN<R> {
         }
         let f = [dv[0] / t, dv[1] / t, dv[2] / t];
         let nf = sqrtf(f[0] * f[0] + f[1] * f[1] + f[2] * f[2]);
-        if !(nf >= ACCEL_MIN_G * GRAVITY_MSS && nf <= ACCEL_MAX_G * GRAVITY_MSS && f[2] < 0.0) {
+        if !((ACCEL_MIN_G * GRAVITY_MSS..=ACCEL_MAX_G * GRAVITY_MSS).contains(&nf) && f[2] < 0.0) {
             return;
         }
         let roll = atan2f(-f[1], -f[2]);
@@ -897,7 +899,7 @@ impl<const R: usize> EskfN<R> {
             return false;
         };
         let nf = sqrtf(f[0] * f[0] + f[1] * f[1] + f[2] * f[2]);
-        if !(nf >= ACCEL_MIN_G * GRAVITY_MSS && nf <= ACCEL_MAX_G * GRAVITY_MSS && f[2] < 0.0) {
+        if !((ACCEL_MIN_G * GRAVITY_MSS..=ACCEL_MAX_G * GRAVITY_MSS).contains(&nf) && f[2] < 0.0) {
             return false;
         }
         let roll = atan2f(-f[1], -f[2]);

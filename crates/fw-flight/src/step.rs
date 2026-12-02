@@ -287,6 +287,7 @@ fn mission_facts(set: &GdnTargets, home: Option<hands_off::Home>, origin: Option
                 let (dn, de) = (n - h.ne_m[0], e - h.ne_m[1]);
                 // Not `max`: a NaN distance must win (Start then answers WaypointDistanceUnknown)
                 let d = libm::sqrtf(dn * dn + de * de);
+                #[expect(clippy::neg_cmp_op_on_partial_ord)]
                 if !(d <= far) {
                     far = d;
                 }
@@ -1424,7 +1425,7 @@ impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
         // The airborne latch, after the gate: a disarmed step clears it, so Position is never in effect on the arming
         // step.
         let thrust_ok = demand.is_ok_and(|d| d.thrust_n >= self.ground_thrust_n);
-        let low = allocation.map_or(true, |a| a.saturation.thrust_low);
+        let low = allocation.is_none_or(|a| a.saturation.thrust_low);
         let floor = low;
         // The low mark, set by an armed step's collective at `EVER_AIRBORNE_G` x m g, cleared on a disarmed step.
         self.lifted = self.gate.armed()
@@ -1748,7 +1749,7 @@ pub fn log_due(step: u32, armed: bool) -> LogDue {
             esc: true,
         }
     } else {
-        let every_8th = step % 8 == 0;
+        let every_8th = step.is_multiple_of(8);
         LogDue {
             imu: true,
             block: every_8th,

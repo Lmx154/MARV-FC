@@ -325,9 +325,7 @@ fn validate(armed: bool, last: bool, limits: (f32, f32), it: &RxItem) -> Result<
         Err(result::UNSUPPORTED)
     } else if armed {
         Err(result::ERROR)
-    } else if last && it.command != COMMAND_RETURN {
-        Err(result::INVALID)
-    } else if !last && it.command == COMMAND_RETURN {
+    } else if last != (it.command == COMMAND_RETURN) {
         Err(result::INVALID)
     } else if !last && it.command != COMMAND_WAYPOINT {
         Err(result::UNSUPPORTED)

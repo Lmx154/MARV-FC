@@ -273,7 +273,7 @@ impl Pps {
 
     /// A fix with GPS time of week `tow_ms`, published at board time `t_us`.
     pub fn fix(&mut self, tow_ms: u32, t_us: u64) -> Option<PpsPair> {
-        if tow_ms % 1000 != 0 {
+        if !tow_ms.is_multiple_of(1000) {
             return None;
         }
         let Some((edge_us, false)) = self.edge.filter(|&(e, _)| e <= t_us && t_us - e < PPS_MAX_AGE_US) else {

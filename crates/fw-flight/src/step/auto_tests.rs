@@ -200,6 +200,13 @@ fn mission_facts_from_the_pushed_set_reach_start() {
     assert_eq!(r.command(Command::Start), CommandResult::Denied(DenyReason::NoWaypoints));
 }
 
+#[test]
+fn a_nan_waypoint_distance_reaches_the_facts_as_nan() {
+    let home = hands_off::Home { ne_m: [f32::NAN, 0.0], d_m: 0.0 };
+    let facts = mission_facts(&square(), Some(home), Some(ORIGIN), true);
+    assert!(facts.max_waypoint_distance_m.is_some_and(f32::is_nan));
+}
+
 /// Horizontal distance of the vehicle from the waypoint put at (n, e), m: from where it lands after `geo`'s rounding
 /// to 1e-7 degree (up to about 1 cm), as the guidance converts it.
 fn dist_from(r: &Run, n: f32, e: f32) -> f32 {
