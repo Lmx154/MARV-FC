@@ -16,7 +16,8 @@ Every gate that needs no hardware, stopping at the first failing step:
   5. build        cargo clean --release -p marv-v2-firmware, then cargo build --release (no features)
   6. gates        tools/gates.sh on that ELF (the gates tools/run.sh applies before flashing)
 res: only steps 5 and 6, step 6 tools/res.sh (stack fit, SRAM budget); arch: only steps 4 to 6, step 6 tools/arch.sh
-(check-ram-code with its timer-queue check, place --check, the S4 interrupt-save gate).
+(check-ram-code with its timer-queue, interrupt-ownership, logging and critical-section checks, place --check, the S4
+interrupt-save gate).
 --negative also requires each negative control of the selected checks to fail its tool for its reason:
   res, no extra build, on a copy of tools/mem-budget.toml:
   budget-over   [class.code_core1] max 1 B under the measured figure  tools/mem-ledger.py exits 1 naming code_core1
@@ -25,6 +26,11 @@ res: only steps 5 and 6, step 6 tools/res.sh (stack fit, SRAM budget); arch: onl
   deps-firmware      tools/deps.py marv-v2-firmware embassy-time exits 1 with a FAIL line naming a path
   timer-queue-core0  core 1's entry replaced by core 0's boot task (tools/cores.toml)  tools/check-ram-code.py
                      --entry-task exits 1 with a timer-queue FAIL line naming a path
+  log-core0          the same root  tools/check-ram-code.py --entry-task exits 1 with a log FAIL line naming a path
+  critical-section-core0  the same root  tools/check-ram-code.py --entry-task exits 1 with a critical-section FAIL line
+                     naming a path
+  interrupt-undeclared  tools/cores.toml with the first of [core0] interrupts removed  tools/check-ram-code.py --cores
+                     exits 1 with an interrupts FAIL line naming it
   arch, each feature built alone:
   ram-negative, rodata-negative, psram-negative  tools/check-ram-code.py exits 1
   save-irq-negative                              tools/stack-chain.py --gate-arch exits nonzero naming S4 and settings::save
@@ -81,6 +87,18 @@ fi
 
 set_key() {
     awk -v sec="[$1]" -v key="$2" -v val="$3" '/^\[/ {s = ($0 == sec)} s && $1 == key {$0 = key " = " val} {print}' tools/mem-budget.toml >"$4"
+}
+
+negative_arch() {
+    local name="$1" want="$2" what="$3" status named
+    shift 3
+    python3 tools/check-ram-code.py "$elf" "$@" >"$work/check-$name.log" 2>&1
+    status=$?
+    grep -q "$want" "$work/check-$name.log"
+    named=$?
+    grep "$want" "$work/check-$name.log" | head -n 3
+    echo "negative $name: check-ram-code.py $* exit $status (1 required), $what: $([ "$named" -eq 0 ] && echo yes || echo no)"
+    { [ "$status" -eq 1 ] && [ "$named" -eq 0 ]; } || fail "negative control $name passed its tool"
 }
 
 negative_res() {
@@ -154,6 +172,18 @@ if [ "$negative" -eq 1 ] && [ "$selector" != res ]; then
     grep '^FAIL check-ram-code timer-queue: ' "$work/check-timer-queue-core0.log" | head -n 3
     echo "negative timer-queue-core0: check-ram-code.py --entry-task $boot_task exit $status (1 required), timer-queue FAIL line with a path: $([ "$named" -eq 0 ] && echo yes || echo no)"
     { [ "$status" -eq 1 ] && [ "$named" -eq 0 ]; } || fail "negative control timer-queue-core0 passed its tool"
+    echo "== negative control: log-core0"
+    negative_arch log-core0 '^FAIL check-ram-code log: .* | .* -> .* | ' "log FAIL line with a path" --entry-task "$boot_task"
+    echo "== negative control: critical-section-core0"
+    negative_arch critical-section-core0 '^FAIL check-ram-code critical-section: .* | .* -> .* | .*no declared caller' \
+        "critical-section FAIL line with a path" --entry-task "$boot_task"
+    echo "== negative control: interrupt-undeclared"
+    irq="$(python3 -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["core0"]["interrupts"][0])' tools/cores.toml)" \
+        || fail "negative interrupt-undeclared: no [core0] interrupts in tools/cores.toml"
+    sed "/^\[core0\]\$/,/^\[/ s/^interrupts = \[\"$irq\", /interrupts = [/" tools/cores.toml >"$work/cores-undeclared.toml"
+    cmp -s tools/cores.toml "$work/cores-undeclared.toml" && fail "negative interrupt-undeclared: $irq not removed from the copy"
+    negative_arch interrupt-undeclared "^FAIL check-ram-code interrupts: $irq | .* | installed and declared nowhere" \
+        "interrupts FAIL line naming $irq" --cores "$work/cores-undeclared.toml"
     for feature in ram-negative rodata-negative psram-negative save-irq-negative; do
         echo "== negative control: $feature"
         dirty=1

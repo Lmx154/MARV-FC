@@ -3,7 +3,7 @@
 `core1_main` starts, the flight core makes no XIP access. Checked from core 1's entry, embassy-rp's `core1_startup`
 (it runs `spawn_core1`'s closure, which calls `core1_main`), so the code before `core1_main` is held to it too.
 
-Usage: tools/check-ram-code.py <elf> [--by-archive [--map <map>]] [--entry-task REGEX]
+Usage: tools/check-ram-code.py <elf> [--by-archive [--map <map>]] [--entry-task REGEX] [--cores FILE]
 
 A static may-reach closure over the linked Thumb ELF, from the flight core's roots:
   roots      tools/cores.toml [core1]: `entry` (core1_startup), each of `interrupts`, and each of `optional` (the park
@@ -46,6 +46,11 @@ import tomllib
 XIP_LO, XIP_HI = 0x1000_0000, 0x2000_0000
 
 CORES_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cores.toml")
+if __name__ == "__main__" and "--cores" in sys.argv[1:-1]:
+    CORES_PATH = sys.argv[sys.argv.index("--cores") + 1]
+CORES_SHOWN = os.path.relpath(CORES_PATH, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+if CORES_SHOWN.startswith(".."):
+    CORES_SHOWN = os.path.abspath(CORES_PATH)
 try:
     with open(CORES_PATH, "rb") as _f:
         CORES = tomllib.load(_f)
@@ -53,7 +58,12 @@ try:
              + [(p, False) for p in CORES["core1"]["optional"]])
     TIMER_QUEUE = re.compile("|".join(CORES["core1"]["timer_queue"]))
     CORE1_ONLY = [n for n in CORES["core1"]["interrupts"] if n not in CORES["core0"]["shared"]]
-except (OSError, KeyError, TypeError, tomllib.TOMLDecodeError) as _e:
+    LOG_TRANSPORT = [re.compile(p) for p in CORES["core1"]["log_transport"]]
+    LOG_PANIC = [re.compile(p) for p in CORES["core1"]["log_panic"]]
+    CS_ACQUIRE = CORES["core1"]["critical_section"]
+    CS_CALLERS = [re.compile(p) for p in CORES["core1"]["critical_section_callers"]]
+    CORE0_IRQS = list(CORES["core0"]["interrupts"])
+except (OSError, KeyError, TypeError, re.error, tomllib.TOMLDecodeError) as _e:
     print(f"check-ram-code: ERROR: {CORES_PATH}: {_e!r}", file=sys.stderr)
     sys.exit(2)
 
@@ -468,6 +478,140 @@ def timer_verdict(elf, parent):
     return True
 
 
+def through(elf, calls, g):
+    for _ in range(4):
+        if "Thunk_" not in elf.funcs[g][1] or len(calls[g]) != 1:
+            break
+        g = next(iter(calls[g]))
+    return g
+
+
+def path_of(elf, parent, f):
+    chain = []
+    while f is not None:
+        chain.append(elf.funcs[f][2])
+        f = parent[f]
+    return " -> ".join(n[:70] for n in reversed(chain))
+
+
+def vector_irqs(elf, path):
+    sec = elf.secs.get(".vector_table")
+    if sec is None:
+        fail("no .vector_table section")
+    lo, hi = sec["vma"], sec["vma"] + sec["size"]
+    sym = {}
+    for line in tool("arm-none-eabi-nm", path).splitlines():
+        p = line.split()
+        if len(p) == 3 and p[2] in ("__vector_table", "__eexceptions", "__vector_table_end"):
+            sym[p[2]] = int(p[0], 16)
+    if (len(sym) != 3 or sym["__vector_table"] != lo or sym["__vector_table_end"] != hi
+            or not lo < sym["__eexceptions"] <= hi or (hi - sym["__eexceptions"]) % 4):
+        fail(f".vector_table {lo:#x}-{hi:#x} and its symbols {sym} disagree (__vector_table, __eexceptions, __vector_table_end wanted)")
+    default = set(elf.names.get("DefaultHandler", ()))
+    if len(default) != 1:
+        fail(f"DefaultHandler matched {len(default)} functions (exactly one wanted)")
+    out = []
+    for p in range(sym["__eexceptions"], hi, 4):
+        v = elf.word(p)
+        if v and v & ~1 not in default:
+            out.append(((p - sym["__eexceptions"]) // 4, p, v & ~1))
+    return out, sym["__eexceptions"], hi
+
+
+def ownership_verdict(elf, path):
+    irqs, lo, hi = vector_irqs(elf, path)
+    c0, c1, shared = CORE0_IRQS, CORES["core1"]["interrupts"], CORES["core0"]["shared"]
+    lists = f"{CORES_SHOWN} [core0] interrupts, [core0] shared, [core1] interrupts"
+    installed = {}
+    fails = []
+    for slot, p, a in irqs:
+        aliases = sorted(n for n, starts in elf.names.items() if a in starts)
+        hit = [n for n in aliases if n in c0 or n in c1 or n in shared]
+        for n in hit:
+            installed[n] = slot
+        if not hit:
+            fails.append(f"{aliases[0] if aliases else hex(a)} | interrupt {slot}, vector entry {p:#x} in {path} | "
+                         f"installed and declared nowhere ({lists})")
+    for table, names in (("[core0] interrupts", c0), ("[core1] interrupts", c1), ("[core0] shared", shared),
+                         ("[core0.priority]", CORES["core0"]["priority"]),
+                         ("[core0.executor] irq", [e["irq"] for e in CORES["core0"]["executor"].values()])):
+        for n in names:
+            if n not in installed:
+                fails.append(f"{n} | {CORES_SHOWN} {table} | declared, not installed in the vector table of {path}")
+    for n in c0:
+        if n in c1 or n in shared:
+            fails.append(f"{n} | {CORES_SHOWN} [core0] interrupts | also in [core1] interrupts or [core0] shared: one owner per interrupt")
+    for n in shared:
+        if n not in c1:
+            fails.append(f"{n} | {CORES_SHOWN} [core0] shared | not in [core1] interrupts: a shared interrupt is core 1's too")
+    for table, names in (("[core0.priority]", CORES["core0"]["priority"]),
+                         ("[core0.executor] irq", [e["irq"] for e in CORES["core0"]["executor"].values()])):
+        for n in names:
+            if n not in c0 and n not in shared:
+                fails.append(f"{n} | {CORES_SHOWN} {table} | not core 0's ([core0] interrupts or [core0] shared)")
+    if not fails:
+        print(f"  PASS: each of the {len(irqs)} installed interrupt handlers of the vector table ({lo:#x}-{hi:#x}, __eexceptions to "
+              f"__vector_table_end) is declared in {CORES_SHOWN} (core 0 {len(c0)}, core 1 {len(c1)} of them shared {len(shared)}); "
+              f"core 1's table is a copy of the same one, so the core each runs on is as declared, not verified")
+        return False
+    print(f"  FAIL: interrupt ownership: {len(fails)} mismatches between the vector table and {CORES_SHOWN}")
+    for line in fails:
+        print(f"FAIL check-ram-code interrupts: {line}")
+    return True
+
+
+def log_verdict(elf, calls, parent, terminals):
+    where = f"{CORES_SHOWN} [core1] log_transport, log_panic"
+    fails = [f"{p.pattern} | {where} | matches no function of the ELF" for p in LOG_TRANSPORT + LOG_PANIC
+             if not any(p.search(v[2]) for v in elf.funcs.values())]
+    if not LOG_TRANSPORT:
+        fails.append(f"log_transport | {where} | empty: the check would hold for any code")
+    loggers = []
+    bad = []
+    for f in parent:
+        name = elf.funcs[f][2]
+        if f in terminals or "Thunk_" in elf.funcs[f][1] or any(p.search(name) for p in LOG_TRANSPORT):
+            continue
+        callees = {elf.funcs[through(elf, calls, g)][2] for g in calls[f]}
+        if any(p.search(c) for p in LOG_TRANSPORT for c in callees):
+            loggers.append(f)
+            if not any(p.search(c) for p in LOG_PANIC for c in callees):
+                bad.append(f)
+    fails += [f"{elf.funcs[f][2][:120]} | {path_of(elf, parent, f)} | calls the log transport and not the panic terminal: "
+              f"the flight core logs only on the way to a panic ({where})" for f in bad[:10]]
+    if not fails:
+        print(f"  PASS: each of the {len(loggers)} functions of the flight core's closure that call the log transport also calls "
+              f"the panic terminal ({where})")
+        return False
+    print(f"  FAIL: logging: {len(bad)} functions of the flight core's closure log off the panic path")
+    for line in fails:
+        print(f"FAIL check-ram-code log: {line}")
+    return True
+
+
+def cs_verdict(elf, calls, parent, terminals):
+    where = f"{CORES_SHOWN} [core1] critical_section, critical_section_callers"
+    acquire = set(elf.names.get(CS_ACQUIRE, ()))
+    if len(acquire) != 1:
+        print(f"FAIL check-ram-code critical-section: {CS_ACQUIRE} | {where} | matched {len(acquire)} functions (exactly one wanted)")
+        return True
+    callers = [f for f in parent if f not in terminals and "Thunk_" not in elf.funcs[f][1]
+               and any(through(elf, calls, g) in acquire for g in calls[f])]
+    bad = [f for f in callers if not any(p.search(elf.funcs[f][2]) for p in CS_CALLERS)]
+    fails = [f"{elf.funcs[f][2][:120]} | {path_of(elf, parent, f)} | calls {CS_ACQUIRE} and is no declared caller ({where})"
+             for f in bad[:10]]
+    fails += [f"{p.pattern} | {where} | matches no caller of {CS_ACQUIRE} in the flight core's closure"
+              for p in CS_CALLERS if not any(p.search(elf.funcs[f][2]) for f in callers)]
+    if not fails:
+        print(f"  PASS: each of the {len(callers)} functions of the flight core's closure that call {CS_ACQUIRE} is a declared "
+              f"caller ({where})")
+        return False
+    print(f"  FAIL: critical sections: {len(bad)} functions of the flight core's closure enter one undeclared")
+    for line in fails:
+        print(f"FAIL check-ram-code critical-section: {line}")
+    return True
+
+
 def main():
     args = sys.argv[1:]
     archives = "--by-archive" in args
@@ -486,8 +630,13 @@ def main():
             fail("--entry-task needs a regex")
         entry_task = args[i + 1]
         del args[i : i + 2]
+    if "--cores" in args:
+        i = args.index("--cores")
+        if i + 1 >= len(args):
+            fail("--cores needs a file")
+        del args[i : i + 2]
     if len(args) != 1:
-        fail("usage: tools/check-ram-code.py <elf> [--by-archive [--map <map>]] [--entry-task REGEX]")
+        fail("usage: tools/check-ram-code.py <elf> [--by-archive [--map <map>]] [--entry-task REGEX] [--cores FILE]")
     path = args[0]
     elf = Elf(path)
     if entry_task:
@@ -536,6 +685,9 @@ def main():
     bad |= verdict(elf, xconst, dparent2, ddparent, dseen, dterms, "data roots: ",
                    "  PASS: no data root, and nothing it reaches, lies in XIP (0x10000000-0x1FFFFFFF)")
     bad |= timer_verdict(elf, parent)
+    bad |= ownership_verdict(elf, path)
+    bad |= log_verdict(elf, calls, parent, terminals)
+    bad |= cs_verdict(elf, calls, parent, terminals)
 
     if archives:
         by_archive(elf, map_path or path + ".map", [
