@@ -176,7 +176,7 @@ if [ "$negative" -eq 1 ] && [ "$selector" != res ]; then
     echo "negative timer-queue-core0: check-ram-code.py --entry-task $boot_task exit $status (1 required), timer-queue FAIL line with a path: $([ "$named" -eq 0 ] && echo yes || echo no)"
     { [ "$status" -eq 1 ] && [ "$named" -eq 0 ]; } || fail "negative control timer-queue-core0 passed its tool"
     echo "== negative control: log-core0"
-    negative_arch log-core0 '^FAIL check-ram-code log: .* | .* -> .* | ' "log FAIL line with a path" --entry-task "$boot_task"
+    negative_arch log-core0 '^FAIL check-ram-code log: .* | .* -> .* | calls the log transport and not the panic terminal' "log FAIL line with a path and the violation" --entry-task "$boot_task"
     echo "== negative control: critical-section-core0"
     negative_arch critical-section-core0 '^FAIL check-ram-code critical-section: .* | .* -> .* | .*no declared caller' \
         "critical-section FAIL line with a path" --entry-task "$boot_task"

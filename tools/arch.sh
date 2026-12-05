@@ -5,15 +5,23 @@ log="${2:?usage: tools/arch.sh <elf> <log> [features]}"
 features="${3:-}"
 cd "$(dirname "$0")/.." || exit 1
 
-python3 tools/check-ram-code.py "$elf" | tee -a "$log"
+ram_out="$(mktemp)"
+python3 tools/check-ram-code.py "$elf" | tee -a "$log" "$ram_out"
 check=${PIPESTATUS[0]}
 want=0
 [[ " ${features//,/ } " == *" ram-negative "* ]] && want=1
 [[ " ${features//,/ } " == *" rodata-negative "* ]] && want=1
 if [ "$check" -ne "$want" ]; then
     echo "check-ram-code: exit $check, $want required: not flashed" | tee -a "$log"
+    rm -f "$ram_out"
     exit 3
 fi
+if [ "$want" -eq 1 ] && ! grep -q '^FAIL check-ram-code: core 1 closure | ' "$ram_out"; then
+    echo "check-ram-code: exit 1 without the core 1 closure FAIL line: not flashed" | tee -a "$log"
+    rm -f "$ram_out"
+    exit 3
+fi
+rm -f "$ram_out"
 if [ "$want" -eq 0 ]; then
     python3 tools/place.py --check "$elf" --map "$elf.map" | tee -a "$log"
     place=${PIPESTATUS[0]}

@@ -51,9 +51,38 @@ if __name__ == "__main__" and "--cores" in sys.argv[1:-1]:
 CORES_SHOWN = os.path.relpath(CORES_PATH, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if CORES_SHOWN.startswith(".."):
     CORES_SHOWN = os.path.abspath(CORES_PATH)
+
+
+def _typed(table, section, key, kind):
+    v = table[key]
+    ok = (isinstance(v, str) if kind == "str" else isinstance(v, int) and not isinstance(v, bool) if kind == "int"
+          else isinstance(v, list) and all(isinstance(x, str) for x in v))
+    if not ok:
+        raise TypeError(f"[{section}] {key} must be {'a list of strings' if kind == 'strs' else 'a string' if kind == 'str' else 'an integer'}, got {v!r}")
+
+
 try:
     with open(CORES_PATH, "rb") as _f:
         CORES = tomllib.load(_f)
+    for _sec, _keys in (("core1", (("entry", "str"), ("interrupts", "strs"), ("optional", "strs"), ("timer_queue", "strs"),
+                                   ("log_transport", "strs"), ("log_panic", "strs"), ("critical_section", "str"),
+                                   ("critical_section_callers", "strs"))),
+                        ("core0", (("interrupts", "strs"), ("shared", "strs"), ("default_priority", "int"),
+                                   ("boot_task", "str")))):
+        if not isinstance(CORES[_sec], dict):
+            raise TypeError(f"[{_sec}] must be a table")
+        for _k, _kind in _keys:
+            _typed(CORES[_sec], _sec, _k, _kind)
+    if not isinstance(CORES["core0"]["priority"], dict) or not all(
+            isinstance(v, int) and not isinstance(v, bool) for v in CORES["core0"]["priority"].values()):
+        raise TypeError("[core0.priority] must be a table of integers")
+    if not isinstance(CORES["core0"]["executor"], dict):
+        raise TypeError("[core0.executor] must be a table of tables")
+    for _n, _e in CORES["core0"]["executor"].items():
+        if not isinstance(_e, dict):
+            raise TypeError(f"[core0.executor.{_n}] must be a table")
+        _typed(_e, f"core0.executor.{_n}", "irq", "str")
+        _typed(_e, f"core0.executor.{_n}", "task", "str")
     ROOTS = ([(CORES["core1"]["entry"], True)] + [("^" + re.escape(n) + "$", True) for n in CORES["core1"]["interrupts"]]
              + [(p, False) for p in CORES["core1"]["optional"]])
     TIMER_QUEUE = re.compile("|".join(CORES["core1"]["timer_queue"]))
@@ -463,6 +492,13 @@ def verdict(elf, xconst, parent, dparent, seen_d, terminals, fail_head, pass_lin
 
 
 def timer_verdict(elf, parent):
+    entries = CORES["core1"]["timer_queue"]
+    unmatched = [p for p in entries if not any(re.search(p, v[2]) for v in elf.funcs.values())]
+    if not entries or unmatched:
+        what = "empty: the check would hold for any code" if not entries else "matches no function of the ELF"
+        for p in unmatched or ["timer_queue"]:
+            print(f"FAIL check-ram-code timer-queue: {p} | tools/cores.toml [core1] timer_queue | {what}")
+        return True
     hits = sorted(f for f in parent if TIMER_QUEUE.search(elf.funcs[f][2]))
     if not hits:
         print(f"  PASS: the flight core's closure reaches no timer-queue code (/{TIMER_QUEUE.pattern}/, tools/cores.toml [core1] timer_queue)")
@@ -560,12 +596,22 @@ def ownership_verdict(elf, path):
     return True
 
 
+LOG_TRANSPORT_SHARE = 0.05
+
+
 def log_verdict(elf, calls, parent, terminals):
     where = f"{CORES_SHOWN} [core1] log_transport, log_panic"
-    fails = [f"{p.pattern} | {where} | matches no function of the ELF" for p in LOG_TRANSPORT + LOG_PANIC
-             if not any(p.search(v[2]) for v in elf.funcs.values())]
+    total = len(elf.funcs)
+    count = {p.pattern: sum(1 for v in elf.funcs.values() if p.search(v[2])) for p in LOG_TRANSPORT + LOG_PANIC}
+    fails = [f"{p.pattern} | {where} | matches no function of the ELF" for p in LOG_TRANSPORT + LOG_PANIC if not count[p.pattern]]
+    fails += [f"{p.pattern} | {where} | matches {count[p.pattern]} functions of the ELF, exactly one wanted" for p in LOG_PANIC
+              if count[p.pattern] > 1]
+    fails += [f"{p.pattern} | {where} | matches {count[p.pattern]} of the ELF's {total} functions, more than {LOG_TRANSPORT_SHARE:.0%}"
+              for p in LOG_TRANSPORT if count[p.pattern] > LOG_TRANSPORT_SHARE * total]
     if not LOG_TRANSPORT:
         fails.append(f"log_transport | {where} | empty: the check would hold for any code")
+    if not LOG_PANIC:
+        fails.append(f"log_panic | {where} | empty: the check would hold for any code")
     loggers = []
     bad = []
     for f in parent:
@@ -578,12 +624,12 @@ def log_verdict(elf, calls, parent, terminals):
             if not any(p.search(c) for p in LOG_PANIC for c in callees):
                 bad.append(f)
     fails += [f"{elf.funcs[f][2][:120]} | {path_of(elf, parent, f)} | calls the log transport and not the panic terminal: "
-              f"the flight core logs only on the way to a panic ({where})" for f in bad[:10]]
+              f"every function of the flight core's closure that calls the log transport also calls the panic terminal ({where})" for f in bad[:10]]
     if not fails:
         print(f"  PASS: each of the {len(loggers)} functions of the flight core's closure that call the log transport also calls "
               f"the panic terminal ({where})")
         return False
-    print(f"  FAIL: logging: {len(bad)} functions of the flight core's closure log off the panic path")
+    print(f"  FAIL: logging: {len(bad)} functions of the flight core's closure call the log transport and not the panic terminal")
     for line in fails:
         print(f"FAIL check-ram-code log: {line}")
     return True
@@ -600,8 +646,18 @@ def cs_verdict(elf, calls, parent, terminals):
     bad = [f for f in callers if not any(p.search(elf.funcs[f][2]) for p in CS_CALLERS)]
     fails = [f"{elf.funcs[f][2][:120]} | {path_of(elf, parent, f)} | calls {CS_ACQUIRE} and is no declared caller ({where})"
              for f in bad[:10]]
-    fails += [f"{p.pattern} | {where} | matches no caller of {CS_ACQUIRE} in the flight core's closure"
-              for p in CS_CALLERS if not any(p.search(elf.funcs[f][2]) for f in callers)]
+    owners = collections.defaultdict(list)
+    for p in CS_CALLERS:
+        hits = [f for f in callers if p.search(elf.funcs[f][2])]
+        if not hits:
+            fails.append(f"{p.pattern} | {where} | matches no caller of {CS_ACQUIRE} in the flight core's closure")
+        elif len(hits) > 1:
+            fails.append(f"{p.pattern} | {where} | matches {len(hits)} callers of {CS_ACQUIRE} in the flight core's closure, "
+                         f"exactly one wanted")
+        for f in hits:
+            owners[f].append(p.pattern)
+    fails += [f"{elf.funcs[f][2][:120]} | {where} | matched by {len(pats)} entries ({', '.join(pats)}), one wanted"
+              for f, pats in owners.items() if len(pats) > 1]
     if not fails:
         print(f"  PASS: each of the {len(callers)} functions of the flight core's closure that call {CS_ACQUIRE} is a declared "
               f"caller ({where})")
