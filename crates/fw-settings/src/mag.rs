@@ -1,11 +1,3 @@
-//! The magnetometer's parameters and the pure rule that turns them into the driver's `Config`.
-//!
-//! Nothing here touches hardware or a clock. The table has two `Configure` parameters (the output
-//! data rate and the averaging, validated together by the driver's own `Config::validate`) and the
-//! three calibration offsets o; the soft-iron matrix S and the calibration's record are appended at
-//! indices 81 to 91. The device task applies m = S (r - o) to every sample in software ([`apply`];
-//! `Live`: no validator, no apply).
-
 use bmm350::{Averaging, Config, ConfigError, OutputDataRate};
 use fw_core::params::{Apply, Candidate, ParamDef};
 use fw_core::rotation::{self, Rotation};
@@ -15,25 +7,16 @@ use mavlink_device::{ParamName, ParamStore, ParamValue};
 
 const DEVICE: u8 = MarvDevice::MARV_DEVICE_MAG as u8;
 
-/// Output data rate in hertz, an `F32` that is one of [`RATES`] (12.5, 6.25, 3.125 and 1.5625 are
-/// exact in `f32`).
 pub const ODR_HZ: &str = "MAG_ODR_HZ";
-/// Samples averaged per output sample: 1, 2, 4 or 8 (the highest the rate allows is the driver's rule).
 pub const AVG: &str = "MAG_AVG";
-/// Hard-iron offset of the X axis in microtesla, subtracted from every sample.
 pub const OFF_X: &str = "MAG_OFFX";
-/// As [`OFF_X`], Y axis.
 pub const OFF_Y: &str = "MAG_OFFY";
-/// As [`OFF_X`], Z axis.
 pub const OFF_Z: &str = "MAG_OFFZ";
 
-/// The external compass's orientation, chip to vehicle: ArduPilot's `COMPASS_ORIENT` numbering (0 to 15, see `fw_core::rotation::Rotation`), applied before the offsets.
 pub const ORIENT: &str = "MAG_ORIENT";
 
-/// The number of magnetometer parameters.
 pub const COUNT: usize = 5;
 
-/// The magnetometer's parameter table; the two configuration defaults are `Config::new()` as the driver (100 Hz, averaging 2).
 pub static TABLE: [ParamDef; COUNT] = [
     ParamDef::f32(ODR_HZ, DEVICE, 100.0, 1.5625, 400.0, Apply::Configure),
     ParamDef::i32(AVG, DEVICE, 2, 1, 8, Apply::Configure),
@@ -42,53 +25,40 @@ pub static TABLE: [ParamDef; COUNT] = [
     ParamDef::f32(OFF_Z, DEVICE, 0.0, -200.0, 200.0, Apply::Live).with_calibration(),
 ];
 
-/// The number of orientation parameters, appended after the other tables.
 pub const ORIENT_COUNT: usize = 1;
 
-/// `MAG_ORIENT`, appended to the firmware's table at index 77: the rotation from the chip's axes to the vehicle's (body FRD), applied to every sample before `MAG_OFF*` is subtracted; the offsets are in the body frame.
+const DEFAULT_ORIENTATION: Rotation = Rotation::Roll180Yaw90;
+
 pub static ORIENT_TABLE: [ParamDef; ORIENT_COUNT] = [ParamDef::i32(
     ORIENT,
     DEVICE,
-    10,
+    DEFAULT_ORIENTATION as i32,
     rotation::MIN,
     rotation::MAX,
     Apply::Live,
 )];
 
-/// S's diagonal term XX (`F32`, 1.0 = no scaling).
 pub const DIAG_X: &str = "MAG_DIAGX";
-/// As [`DIAG_X`], YY.
 pub const DIAG_Y: &str = "MAG_DIAGY";
-/// As [`DIAG_X`], ZZ.
 pub const DIAG_Z: &str = "MAG_DIAGZ";
-/// S's off-diagonal term XY (= YX).
 pub const ODIAG_XY: &str = "MAG_ODIAGXY";
-/// As [`ODIAG_XY`], XZ (= ZX).
 pub const ODIAG_XZ: &str = "MAG_ODIAGXZ";
-/// As [`ODIAG_XY`], YZ (= ZY).
 pub const ODIAG_YZ: &str = "MAG_ODIAGYZ";
-/// How the calibration in force was made: 0 none or unknown, 1 quick (best effort), 2 guided.
 pub const CAL_TYPE: &str = "MAG_CAL_TYPE";
-/// The expected field strength in microtesla (World Magnetic Model at the calibration site); 0 = not set.
 pub const FLD_UT: &str = "MAG_FLD_UT";
-/// The expected inclination in degrees, positive down; meaningful only when `MAG_FLD_UT` > 0.
 pub const FLD_INC: &str = "MAG_FLD_INC";
-/// The health test's strength tolerance in % of `MAG_FLD_UT` (read for every compass sample, `expected`).
 pub const HLT_STR: &str = "MAG_HLT_STR";
-/// The health test's inclination tolerance in degrees (read for every compass sample, `expected`).
 pub const HLT_INC: &str = "MAG_HLT_INC";
 
-/// `MAG_CAL_TYPE` of the quick (minimum/maximum) calibration.
 pub const CAL_TYPE_QUICK: i32 = 1;
 
-/// The number of soft-iron and calibration-record parameters, appended after `GPS_RATE_MS`.
+const CAL_TYPE_NONE: i32 = 0;
+
 pub const CAL_COUNT: usize = 11;
 
-/// The index of [`CAL_TABLE`]'s first entry (`MAG_DIAGX`) in the firmware's table: the block before `GPS_GNSS`.
 pub const CAL_OFFSET: usize =
     crate::COUNT - CAL_COUNT - crate::gnss::SET_COUNT - crate::flight::COUNT - crate::batt::FS_COUNT - crate::learn::COUNT;
 
-/// Appended to the firmware's table at indices 81 to 91.
 pub static CAL_TABLE: [ParamDef; CAL_COUNT] = [
     ParamDef::f32(DIAG_X, DEVICE, 1.0, 0.2, 5.0, Apply::Live).with_calibration(),
     ParamDef::f32(DIAG_Y, DEVICE, 1.0, 0.2, 5.0, Apply::Live).with_calibration(),
@@ -96,22 +66,19 @@ pub static CAL_TABLE: [ParamDef; CAL_COUNT] = [
     ParamDef::f32(ODIAG_XY, DEVICE, 0.0, -1.0, 1.0, Apply::Live).with_calibration(),
     ParamDef::f32(ODIAG_XZ, DEVICE, 0.0, -1.0, 1.0, Apply::Live).with_calibration(),
     ParamDef::f32(ODIAG_YZ, DEVICE, 0.0, -1.0, 1.0, Apply::Live).with_calibration(),
-    ParamDef::i32(CAL_TYPE, DEVICE, 0, 0, 2, Apply::Live).with_calibration(),
+    ParamDef::i32(CAL_TYPE, DEVICE, CAL_TYPE_NONE, CAL_TYPE_NONE, CAL_TYPE_GUIDED, Apply::Live).with_calibration(),
     ParamDef::f32(FLD_UT, DEVICE, 0.0, 0.0, 95.0, Apply::Live).with_calibration(),
     ParamDef::f32(FLD_INC, DEVICE, 0.0, -90.0, 90.0, Apply::Live).with_calibration(),
     ParamDef::f32(HLT_STR, DEVICE, 10.0, 1.0, 50.0, Apply::Live),
     ParamDef::f32(HLT_INC, DEVICE, 10.0, 1.0, 45.0, Apply::Live),
 ];
 
-/// The stored `MAG_ORIENT` as a rotation (a value outside 0 to 15 cannot be stored; none reads as
-/// the default, 10).
 pub fn orientation(value: Option<i32>) -> Rotation {
     value
         .and_then(Rotation::from_i32)
-        .unwrap_or(Rotation::Roll180Yaw90)
+        .unwrap_or(DEFAULT_ORIENTATION)
 }
 
-/// The rates the chip offers, by the value of `MAG_ODR_HZ`.
 pub const RATES: [(f32, OutputDataRate); 9] = [
     (400.0, OutputDataRate::Hz400),
     (200.0, OutputDataRate::Hz200),
@@ -140,7 +107,6 @@ fn averaging(x: i32) -> Option<Averaging> {
     })
 }
 
-/// The device's whole `Config` from a view of the parameters (`rate` is `MAG_ODR_HZ`, `avg` is `MAG_AVG`), or the reason it is not one the chip offers.
 pub fn settings_to_config(rate: Option<f32>, avg: Option<i32>) -> Result<Config, &'static str> {
     let rate = rate.ok_or(MISSING)?;
     let odr = RATES
@@ -156,29 +122,22 @@ pub fn settings_to_config(rate: Option<f32>, avg: Option<i32>) -> Result<Config,
     }
 }
 
-/// The store's validator for the magnetometer: the whole candidate must make a `Config`.
 pub fn validate(candidate: &Candidate<'_>) -> Result<(), &'static str> {
     settings_to_config(candidate.f32(ODR_HZ), candidate.i32(AVG)).map(|_| ())
 }
 
-/// The nominal sample period P in microseconds for a rate.
 pub fn period_us(odr: OutputDataRate) -> u32 {
     odr.period_us()
 }
 
-/// The calibration in force, as stored: the offsets o (`MAG_OFF*`) and the symmetric matrix S, its diagonal (`MAG_DIAGX/Y/Z`) and its off-diagonal terms (`MAG_ODIAGXY/XZ/YZ`), body frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Calibration {
-    /// o, microtesla (X, Y, Z).
     pub offsets_ut: [f32; 3],
-    /// S's diagonal (XX, YY, ZZ).
     pub diag: [f32; 3],
-    /// S's off-diagonal terms (XY, XZ, YZ).
     pub odiag: [f32; 3],
 }
 
 impl Calibration {
-    /// The parameters' defaults: offsets 0, S the identity.
     pub const NONE: Self = Self {
         offsets_ut: [0.0; 3],
         diag: [1.0; 3],
@@ -186,7 +145,6 @@ impl Calibration {
     };
 }
 
-/// m = S (r - o): the field `raw_ut` (r, microtesla, body frame after `MAG_ORIENT`) with the calibration applied.
 pub fn apply(raw_ut: [f32; 3], cal: &Calibration) -> [f32; 3] {
     let [rx, ry, rz] = raw_ut;
     let [ox, oy, oz] = cal.offsets_ut;
@@ -200,13 +158,10 @@ pub fn apply(raw_ut: [f32; 3], cal: &Calibration) -> [f32; 3] {
     ]
 }
 
-/// `MAG_CAL_TYPE` of the guided calibration, the only one whose expected field is used.
 pub const CAL_TYPE_GUIDED: i32 = 2;
 
-/// The index of `MAG_CAL_TYPE` in [`CAL_TABLE`]; it, `MAG_FLD_UT`, `MAG_FLD_INC`, `MAG_HLT_STR` and `MAG_HLT_INC` follow one another (pinned by a test), so [`expected_from_store`] reads them by index.
 const EXPECTED_AT: usize = 6;
 
-/// The health test's expected field from the five stored values, `MAG_CAL_TYPE`, `MAG_FLD_UT` (microtesla), `MAG_FLD_INC` (degrees, positive down), `MAG_HLT_STR` (percent) and `MAG_HLT_INC` (degrees); `None` unless the type is 2 and the field is above 0 (a value that could not be read is `None` too).
 pub fn expected(
     cal_type: Option<i32>,
     field_ut: Option<f32>,
@@ -226,7 +181,6 @@ pub fn expected(
     })
 }
 
-/// [`expected`] from the store, five lookups by index (no name search: this runs inside the store's critical section, for every compass sample).
 pub fn expected_from_store<P: ParamStore>(params: &P) -> Option<MagExpected> {
     let at = |k: usize| {
         u16::try_from(CAL_OFFSET + EXPECTED_AT + k)
@@ -244,7 +198,6 @@ pub fn expected_from_store<P: ParamStore>(params: &P) -> Option<MagExpected> {
     expected(kind, f(1), f(2), f(3), f(4))
 }
 
-/// The quick calibration's result as one coherent set, written into `params` in one call: `MAG_OFF*` = `offsets_ut`, S = the identity, `MAG_CAL_TYPE` = 1 (best effort), `MAG_FLD_UT` = 0 (no field model).
 pub fn write_quick_result<P: ParamStore>(params: &mut P, offsets_ut: [f32; 3]) -> bool {
     let [ox, oy, oz] = offsets_ut;
     let set = [
@@ -370,9 +323,8 @@ mod tests {
         }
     }
 
-    /// H2: the default `MAG_ORIENT` maps the BMM350's axes (+X right, +Y forward, +Z up) to FRD: chip +Y to body +X, chip +X to body +Y, chip +Z to body -Z.
     #[test]
-    fn the_default_orientation_turns_the_chip_axes_into_frd() {
+    fn h2_the_default_orientation_turns_chip_x_right_y_forward_z_up_into_frd() {
         let ParamValue::I32(default) = ORIENT_TABLE[0].default else {
             panic!("MAG_ORIENT is an i32");
         };
@@ -393,6 +345,57 @@ mod tests {
     }
 
     #[test]
+    fn every_offered_rate_is_exact_in_f32_so_the_comparison_by_equality_is_exact() {
+        for (hz, _) in RATES {
+            assert_eq!(f64::from(hz) * 64.0, (f64::from(hz) * 64.0).trunc(), "{hz}");
+        }
+    }
+
+    #[test]
+    fn no_calibration_is_the_tables_defaults() {
+        let default = |n: &str| match CAL_TABLE.iter().chain(TABLE.iter()).find(|d| d.name == n).unwrap().default {
+            ParamValue::F32(v) => v,
+            ParamValue::I32(_) => panic!("{n}"),
+        };
+        assert_eq!(
+            Calibration::NONE,
+            Calibration {
+                offsets_ut: [default(OFF_X), default(OFF_Y), default(OFF_Z)],
+                diag: [default(DIAG_X), default(DIAG_Y), default(DIAG_Z)],
+                odiag: [default(ODIAG_XY), default(ODIAG_XZ), default(ODIAG_YZ)],
+            }
+        );
+    }
+
+    #[test]
+    fn expected_from_store_reads_by_index_and_never_searches_by_name() {
+        use core::cell::Cell;
+        struct NoNameSearch<'a>(&'a Params<{ crate::COUNT }>, Cell<u32>);
+        impl ParamStore for NoNameSearch<'_> {
+            fn count(&self) -> u16 {
+                self.0.count()
+            }
+            fn name(&self, i: u16) -> Option<ParamName> {
+                self.0.name(i)
+            }
+            fn get(&self, i: u16) -> Option<ParamValue> {
+                self.0.get(i)
+            }
+            fn find(&self, n: &ParamName) -> Option<u16> {
+                self.1.set(self.1.get() + 1);
+                self.0.find(n)
+            }
+            fn set(&mut self, _: u16, _: ParamValue) -> Result<ParamValue, ParamError> {
+                Err(ParamError::Rejected)
+            }
+        }
+        let p = Params::<{ crate::COUNT }>::new(&crate::TABLE).unwrap();
+        let store = NoNameSearch(&p, Cell::new(0));
+        let _ = expected_from_store(&store);
+        assert_eq!(store.1.get(), 0);
+    }
+
+    #[test]
     fn offsets_are_subtracted_per_axis() {
         assert_eq!(
             apply([30.0, -10.0, 40.0], &offsets([10.0, -5.0, 0.0])),
@@ -404,16 +407,14 @@ mod tests {
         );
     }
 
-    /// Reference: `sample - offset` per axis.
-    fn old_apply_offsets(field_ut: [f32; 3], offsets_ut: [f32; 3]) -> [f32; 3] {
+    fn sample_minus_offset_per_axis(field_ut: [f32; 3], offsets_ut: [f32; 3]) -> [f32; 3] {
         let [x, y, z] = field_ut;
         let [ox, oy, oz] = offsets_ut;
         [x - ox, y - oy, z - oz]
     }
 
-    /// With the default S the output equals `r - o`: bit for bit, except that a difference of -0.0 may come out as +0.0 (the S-row sum adds 0 * d of the other axes); those are equal in value and compared by value.
     #[test]
-    fn with_the_default_matrix_the_output_is_the_old_offset_subtraction() {
+    fn with_the_default_matrix_the_output_is_sample_minus_offset_bit_for_bit_except_that_a_negative_zero_difference_may_come_out_as_positive_zero() {
         let mut state = 0x9E37_79B9_7F4A_7C15u64;
         let mut next = move || {
             state ^= state << 13;
@@ -434,7 +435,7 @@ mod tests {
             };
             let r = [pick(400.0), pick(400.0), pick(400.0)];
             let o = [pick(200.0), pick(200.0), pick(200.0)];
-            let old = old_apply_offsets(r, o);
+            let old = sample_minus_offset_per_axis(r, o);
             let new = apply(r, &offsets(o));
             for i in 0..3 {
                 if old[i].to_bits() == (-0.0f32).to_bits() {
@@ -448,12 +449,11 @@ mod tests {
         assert!(neg_zero > 0, "the -0.0 case was exercised");
         let new = apply([-0.0, 1.0, 0.0], &offsets([0.0; 3]));
         assert_eq!(new[0].to_bits(), 0.0f32.to_bits());
-        assert_eq!(old_apply_offsets([-0.0, 1.0, 0.0], [0.0; 3])[0].to_bits(), (-0.0f32).to_bits());
+        assert_eq!(sample_minus_offset_per_axis([-0.0, 1.0, 0.0], [0.0; 3])[0].to_bits(), (-0.0f32).to_bits());
     }
 
-    /// The worked vector (shared with the station), bit for bit.
     #[test]
-    fn the_worked_vector_bit_for_bit() {
+    fn the_worked_vector_shared_with_the_station_bit_for_bit() {
         let cal = Calibration {
             offsets_ut: [-14.2, -4.2, 1.5],
             diag: [1.0625, 0.9375, 0.78125],
@@ -468,7 +468,6 @@ mod tests {
         );
     }
 
-    /// The quick calibration's result writer leaves the coherent set in one call: the offsets, S the identity, type 1, no expected field; `MAG_FLD_INC` and the health tolerances as they were.
     #[test]
     fn the_quick_result_is_written_as_one_coherent_set() {
         use crate::{COUNT as ALL, TABLE as FIRMWARE};
@@ -514,7 +513,6 @@ mod tests {
         assert!(!write_quick_result(&mut p, [250.0, 0.0, 0.0]));
     }
 
-    /// The expected field exists only for the guided calibration (type 2) with a field above 0, in the converted units; a tolerance written to the store shows in the next read.
     #[test]
     fn the_expected_field_is_none_unless_guided_with_a_field() {
         use crate::{COUNT as ALL, TABLE as FIRMWARE};
@@ -554,7 +552,6 @@ mod tests {
         assert_eq!(expected(Some(2), Some(50.0), Some(1.0), None, Some(10.0)), None);
     }
 
-    /// The quick calibration measures the raw field r (what the adapter hands it beside m), so its offsets are the same whatever S and o are in force; undoing only the offsets of a published m would not be, once S is not the identity.
     #[test]
     fn the_quick_calibration_gives_the_same_offsets_whatever_calibration_is_in_force() {
         use fw_core::calib::{MagCal, MagOutcome};
@@ -613,11 +610,10 @@ mod tests {
         });
         assert!(
             undone.iter().zip(reference).any(|(a, b)| (a - b).abs() > 1.0),
-            "{undone:?}"
+            "undoing only the offsets of a published m is not the raw field once S is not the identity: {undone:?}"
         );
     }
 
-    /// The matrix is symmetric and each term lands where S says: one unit difference per axis.
     #[test]
     fn each_matrix_term_lands_in_its_row_and_column() {
         let cal = Calibration {

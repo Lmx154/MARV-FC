@@ -1,9 +1,5 @@
-//! Device-specific pure logic of the MARV V2 firmware: per device, the parameter table and the pure
-//! `settings_to_config` with its validator. No hardware, no clock; tested on the host. Generic
-//! logic (the store, the health machine, admission) is in `fw-core`.
 #![no_std]
 #![forbid(unsafe_code)]
-#![warn(missing_docs)]
 #![cfg_attr(
     not(test),
     deny(
@@ -36,7 +32,6 @@ pub mod sd;
 use fw_core::params::{Apply, ParamDef, Params};
 use mavlink_device::ParamName;
 
-/// The number of parameters of the whole firmware.
 pub const COUNT: usize = baro::COUNT
     + mag::COUNT
     + batt::COUNT
@@ -55,10 +50,10 @@ pub const COUNT: usize = baro::COUNT
     + batt::FS_COUNT
     + learn::COUNT;
 
-/// The firmware's one parameter table: every device's table in the order BARO, MAG, BATT, IMU, SD, RC, then the IMUs' chip settings, `AHRS_ORIENTATION`, `MAG_ORIENT`, `MOT_POLES`, `LED_BRIGHT`, `GPS_RATE_MS` and the compass's soft-iron matrix and calibration record (`mag::CAL_TABLE`), `GPS_GNSS`, `PILOT_SPEED_XY`, `GDN_RADIUS`, the 14 `ATC_*` gains, `GDN_ALT_MIN` and `GDN_ALT_MAX`, then the five low-battery monitor parameters `BATT_CELLS` to `BATT_FS_CRT_ACT` (appended, so the first 81 indices did not change), then the motor learner's saved map `LRN_*` (`learn::TABLE`, appended).
+const _: () = assert!(COUNT <= fw_core::record::MAX_ENTRIES);
+
 pub static TABLE: [ParamDef; COUNT] = concat();
 
-/// A device whose stored settings the boot refused: its `Configure`- and `Reboot`-class parameters (settings) go back to their defaults in RAM; its `Live` parameters (the calibration offsets) are kept.
 pub fn reset_device_settings<const N: usize>(params: &mut Params<N>, device: u8) -> usize {
     let mut n = 0;
     for def in TABLE
@@ -189,10 +184,8 @@ mod tests {
     use fw_core::params::Params;
     use mavlink_device::ParamStore;
 
-    /// Names unique and at most 16 characters, the count the table's length, every default of its range's type and
-    /// within it.
     #[test]
-    fn the_table_is_sane() {
+    fn names_are_unique_and_at_most_16_characters_and_every_default_is_of_its_ranges_type_and_within_it() {
         use mavlink_device::ParamValue::{F32, I32};
         assert_eq!(TABLE.len(), COUNT);
         assert_eq!(Params::<COUNT>::new(&TABLE).unwrap().count() as usize, TABLE.len());
@@ -237,7 +230,6 @@ mod tests {
         assert!(expected.next().is_none());
     }
 
-    /// "calibration to defaults" gives a coherent "not calibrated": 81 to 89 and `MAG_OFF*` at their defaults (S the identity, offsets 0, type 0, no expected field); the two health tolerances and `MAG_ORIENT` are not calibration results and keep their values.
     #[test]
     fn reset_calibration_returns_the_compass_calibration_to_not_calibrated() {
         use mavlink_device::ParamValue::{self, F32, I32};
@@ -270,14 +262,13 @@ mod tests {
             let want: ParamValue = if reset { default(n) } else { v };
             assert_eq!(p.get_named(n), Some(want), "{n}");
         }
-        for def in &TABLE[81..=89] {
+        for def in &TABLE[mag::CAL_OFFSET..mag::CAL_OFFSET + mag::CAL_COUNT - 2] {
             assert_eq!(p.get_named(def.name), Some(def.default), "{}", def.name);
         }
         assert_eq!(p.get_named("MAG_HLT_STR"), Some(F32(15.0)));
         assert_eq!(p.get_named("MAG_ORIENT"), Some(I32(3)));
     }
 
-    /// A refused IMU setup puts `AHRS_ORIENTATION` back to nothing: it is device 0, never reset; a refused magnetometer keeps `MAG_ORIENT` (`Live`).
     #[test]
     fn a_refused_device_keeps_the_orientation_parameters() {
         use mavlink_device::ParamValue;
@@ -300,9 +291,8 @@ mod tests {
         assert_eq!(p.get_named("MAG_ORIENT"), Some(ParamValue::I32(3)));
     }
 
-    /// The start burst of a log (the header, a PARM for every parameter, the boot texts that wait for the log's text cursor: the ring's depth and its sticky slots) is at most 16 KiB, also with the writer's alignment filler (under one 4 KiB piece) in the ring before it.
     #[test]
-    fn the_start_burst_is_at_most_16_kib() {
+    fn the_start_burst_with_the_alignment_filler_is_at_most_16_kib() {
         use fw_core::dflog::{HEADER_SEQUENCE_LEN, encode_msg, encode_parm, write_header};
         use fw_core::text_ring::{DEPTH, STICKY};
         use mavlink_device::ParamValue;
@@ -326,16 +316,15 @@ mod tests {
             assert!(n > 0);
             burst += n;
         }
-        const FILLER_MAX: usize = 4096 - 1;
+        const ALIGNMENT_FILLER_MAX: usize = 4096 - 1;
         assert!(burst <= 16 * 1024, "start burst {burst} B");
         assert!(
-            burst + FILLER_MAX <= 16 * 1024,
+            burst + ALIGNMENT_FILLER_MAX <= 16 * 1024,
             "with the filler {} B",
-            burst + FILLER_MAX
+            burst + ALIGNMENT_FILLER_MAX
         );
     }
 
-    /// The narrowed boot reset: a refused IMU setting resets the IMU's settings, not its calibration offsets; the barometer's and the magnetometer's likewise (`MAG_OFF*` kept).
     #[test]
     fn a_refused_device_resets_its_settings_but_not_its_calibration() {
         use mavlink_device::ParamValue;
@@ -366,7 +355,6 @@ mod tests {
         assert!(!p.dirty());
     }
 
-    /// A record with only `MAG_OFF*` non-default loads by the boot rule with S the identity, `MAG_CAL_TYPE` 0 and no expected field; the output is then the plain offset subtraction.
     #[test]
     fn an_offsets_only_record_loads_with_the_identity_matrix_and_type_0() {
         use fw_core::record::{self, Boot, Entry, SECTOR_LEN};
@@ -411,7 +399,6 @@ mod tests {
         );
     }
 
-    /// The defaults make a setup for both IMUs: after the boot reset the setups cannot fail.
     #[test]
     fn the_default_values_make_both_setups() {
         use mavlink_device::ParamValue;

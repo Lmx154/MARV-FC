@@ -101,8 +101,8 @@ pub fn gnss_rate_and_set() -> Result<(u16, sam_m10q::Constellations), &'static s
 /// The three stored values of IMU `imu` (0 = IMU1, 1 = IMU2): the accelerometer full scale in g, the gyroscope full scale in dps, the rate in Hz.
 pub fn imu_values(imu: usize) -> Option<(i32, i32, i32)> {
     let names = (
-        fw_settings::imu::ACC_FS.get(imu)?,
-        fw_settings::imu::GYR_FS.get(imu)?,
+        fw_settings::imu::ACC_FS_G.get(imu)?,
+        fw_settings::imu::GYR_FS_DPS.get(imu)?,
         fw_settings::imu::ODR_HZ.get(imu)?,
     );
     with(|params| {

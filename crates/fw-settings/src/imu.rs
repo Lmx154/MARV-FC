@@ -1,19 +1,3 @@
-//! The two IMUs' parameters: the calibration offsets and the chip settings.
-//!
-//! The calibration offsets are gyro in rad/s and accelerometer in m/s^2 per axis, which the
-//! adapter on the flight core subtracts from every sample in software (the chips' offset registers
-//! stay zero). `Live`: no validator, no apply; written by the gyro and one-position accelerometer
-//! calibrations (`fw_core::calib`). The gyro range is the gyros' full scale (2000 dps); the
-//! accelerometer range is ArduPilot's largest accepted offset (one gravity).
-//!
-//! The chip settings (`IMUn_ACC_FS`, `IMUn_GYR_FS`, `IMUn_ODR_HZ`, in [`SETTINGS`]) are
-//! `Reboot`-class: [`imu1_setup`] and [`imu2_setup`] turn them into the chip's whole configuration,
-//! its scale factors and the nominal sample period, and are the one place that knows which values
-//! the chips offer. The store checks only the parameters' ranges when they are written (they are
-//! `Reboot`-class, so the store runs no device validator for them); the boot runs the setups on the
-//! stored values and puts an IMU whose values the chip does not offer back to its defaults. Pure;
-//! the flight core only reads the plain data of the result, once, at boot.
-
 use fw_core::calib::{ACCEL_OFFSET_MAX_MSS, GYRO_FULL_SCALE_RADS, IMUS};
 use fw_core::params::{Apply, ParamDef};
 use fw_core::rotation::{self, Rotation};
@@ -22,38 +6,26 @@ use mavlink_device::marv::MarvDevice;
 const IMU1: u8 = MarvDevice::MARV_DEVICE_IMU1 as u8;
 const IMU2: u8 = MarvDevice::MARV_DEVICE_IMU2 as u8;
 
-/// Per IMU (IMU1, IMU2): the gyro offsets X, Y, Z in rad/s.
-pub const GYR_OFF: [[&str; 3]; IMUS] = [
+pub const GYR_OFF_RADS: [[&str; 3]; IMUS] = [
     ["IMU1_GYR_OFFX", "IMU1_GYR_OFFY", "IMU1_GYR_OFFZ"],
     ["IMU2_GYR_OFFX", "IMU2_GYR_OFFY", "IMU2_GYR_OFFZ"],
 ];
-/// Per IMU (IMU1, IMU2): the accelerometer offsets X, Y, Z in m/s^2.
-pub const ACC_OFF: [[&str; 3]; IMUS] = [
+pub const ACC_OFF_MSS: [[&str; 3]; IMUS] = [
     ["IMU1_ACC_OFFX", "IMU1_ACC_OFFY", "IMU1_ACC_OFFZ"],
     ["IMU2_ACC_OFFX", "IMU2_ACC_OFFY", "IMU2_ACC_OFFZ"],
 ];
-/// The device id of each IMU, in the order of [`GYR_OFF`] and [`ACC_OFF`].
 pub const DEVICES: [u8; IMUS] = [IMU1, IMU2];
 
-/// Per IMU (IMU1, IMU2): the accelerometer full scale in g.
-pub const ACC_FS: [&str; IMUS] = ["IMU1_ACC_FS", "IMU2_ACC_FS"];
-/// Per IMU (IMU1, IMU2): the gyroscope full scale in dps.
-pub const GYR_FS: [&str; IMUS] = ["IMU1_GYR_FS", "IMU2_GYR_FS"];
-/// Per IMU (IMU1, IMU2): the output data rate in Hz of both sensors.
+pub const ACC_FS_G: [&str; IMUS] = ["IMU1_ACC_FS", "IMU2_ACC_FS"];
+pub const GYR_FS_DPS: [&str; IMUS] = ["IMU1_GYR_FS", "IMU2_GYR_FS"];
 pub const ODR_HZ: [&str; IMUS] = ["IMU1_ODR_HZ", "IMU2_ODR_HZ"];
 
-/// The board's orientation, board to vehicle: ArduPilot's name and numbering (0 to 15, see
-/// [`Rotation`]).
 pub const AHRS_ORIENTATION: &str = "AHRS_ORIENTATION";
 
-/// IMU1's (ICM-45686) fixed chip-to-board rotation, an hwdef line in ArduPilot's terms: the owner's axes are +X forward, +Y left, +Z up, the board's FRD (x forward, y right, z down) is `ROLL_180` of them (`x, -y, -z`).
 pub const IMU1_MOUNT: Rotation = Rotation::Roll180;
-/// IMU2's (LSM6DSK320X) fixed chip-to-board rotation: the same axes as IMU1, so `ROLL_180`.
 pub const IMU2_MOUNT: Rotation = Rotation::Roll180;
 
-/// The number of IMU calibration parameters.
 pub const COUNT: usize = 12;
-/// The number of IMU chip settings.
 pub const SETTINGS_COUNT: usize = 6;
 
 const fn gyr(name: &'static str, device: u8) -> ParamDef {
@@ -80,36 +52,34 @@ const fn acc(name: &'static str, device: u8) -> ParamDef {
     .with_calibration()
 }
 
-/// The IMUs' parameter table: IMU1 gyro, IMU1 accelerometer, IMU2 gyro, IMU2 accelerometer.
 pub static TABLE: [ParamDef; COUNT] = [
-    gyr(GYR_OFF[0][0], IMU1),
-    gyr(GYR_OFF[0][1], IMU1),
-    gyr(GYR_OFF[0][2], IMU1),
-    acc(ACC_OFF[0][0], IMU1),
-    acc(ACC_OFF[0][1], IMU1),
-    acc(ACC_OFF[0][2], IMU1),
-    gyr(GYR_OFF[1][0], IMU2),
-    gyr(GYR_OFF[1][1], IMU2),
-    gyr(GYR_OFF[1][2], IMU2),
-    acc(ACC_OFF[1][0], IMU2),
-    acc(ACC_OFF[1][1], IMU2),
-    acc(ACC_OFF[1][2], IMU2),
+    gyr(GYR_OFF_RADS[0][0], IMU1),
+    gyr(GYR_OFF_RADS[0][1], IMU1),
+    gyr(GYR_OFF_RADS[0][2], IMU1),
+    acc(ACC_OFF_MSS[0][0], IMU1),
+    acc(ACC_OFF_MSS[0][1], IMU1),
+    acc(ACC_OFF_MSS[0][2], IMU1),
+    gyr(GYR_OFF_RADS[1][0], IMU2),
+    gyr(GYR_OFF_RADS[1][1], IMU2),
+    gyr(GYR_OFF_RADS[1][2], IMU2),
+    acc(ACC_OFF_MSS[1][0], IMU2),
+    acc(ACC_OFF_MSS[1][1], IMU2),
+    acc(ACC_OFF_MSS[1][2], IMU2),
 ];
 
-/// The IMUs' chip settings, appended to the firmware's table after the radio's (indices 70 to 75): IMU1's accelerometer full scale, gyroscope full scale and rate, then IMU2's.
+const SINGLE_SAMPLE_PATH_MAX_ODR_HZ: i32 = 800;
+
 pub static SETTINGS: [ParamDef; SETTINGS_COUNT] = [
     ParamDef::i32("IMU1_ACC_FS", IMU1, 16, 2, 32, Apply::Reboot),
     ParamDef::i32("IMU1_GYR_FS", IMU1, 2000, 125, 4000, Apply::Reboot),
-    ParamDef::i32("IMU1_ODR_HZ", IMU1, 800, 25, 800, Apply::Reboot),
+    ParamDef::i32("IMU1_ODR_HZ", IMU1, SINGLE_SAMPLE_PATH_MAX_ODR_HZ, 25, SINGLE_SAMPLE_PATH_MAX_ODR_HZ, Apply::Reboot),
     ParamDef::i32("IMU2_ACC_FS", IMU2, 16, 2, 16, Apply::Reboot),
     ParamDef::i32("IMU2_GYR_FS", IMU2, 2000, 250, 4000, Apply::Reboot),
-    ParamDef::i32("IMU2_ODR_HZ", IMU2, 800, 25, 800, Apply::Reboot),
+    ParamDef::i32("IMU2_ODR_HZ", IMU2, SINGLE_SAMPLE_PATH_MAX_ODR_HZ, 25, SINGLE_SAMPLE_PATH_MAX_ODR_HZ, Apply::Reboot),
 ];
 
-/// The number of orientation parameters the IMUs read.
 pub const BOARD_COUNT: usize = 1;
 
-/// `AHRS_ORIENTATION`, appended to the firmware's table after the IMUs' chip settings (index 76): the rotation from the board's frame to the vehicle's (body FRD), applied by both IMU adapters after the offsets (ArduPilot: board orientation, next boot).
 pub static BOARD: [ParamDef; BOARD_COUNT] = [ParamDef::i32(
     AHRS_ORIENTATION,
     0,
@@ -119,37 +89,26 @@ pub static BOARD: [ParamDef; BOARD_COUNT] = [ParamDef::i32(
     Apply::Reboot,
 )];
 
-/// The stored `AHRS_ORIENTATION` as a rotation (a value outside 0 to 15 cannot be stored; none
-/// reads as no rotation).
 pub fn board_rotation(value: Option<i32>) -> Rotation {
     value.and_then(Rotation::from_i32).unwrap_or_default()
 }
 
-/// One IMU's configuration for the boot: the chip's whole `Config`, the full scales the adapter scales the samples with (the same values as in `config`), the nominal sample period and the board's orientation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ImuSetup<C, A, G> {
-    /// The driver's configuration: the three values in place.
     pub config: C,
-    /// The accelerometer full scale of `config`.
     pub accel_fs: A,
-    /// The gyroscope full scale of `config`.
     pub gyro_fs: G,
-    /// The nominal sample period in microseconds, 1e6 / the rate.
     pub period_us: u32,
-    /// `AHRS_ORIENTATION`: applied after the offsets, read once at boot.
     pub board: Rotation,
 }
 
 impl<C, A, G> ImuSetup<C, A, G> {
-    /// The same setup with the board's orientation `board`.
     pub fn with_board(self, board: Rotation) -> Self {
         Self { board, ..self }
     }
 }
 
-/// IMU1's setup (ICM-45686).
 pub type Imu1Setup = ImuSetup<icm45686::Config, icm45686::AccelFullScale, icm45686::GyroFullScale>;
-/// IMU2's setup (LSM6DSK320X).
 pub type Imu2Setup =
     ImuSetup<lsm6dsk320x::Config, lsm6dsk320x::AccelFullScale, lsm6dsk320x::GyroFullScale>;
 
@@ -160,14 +119,23 @@ const BAD_GYR_2: &str = "not 250, 500, 1000, 2000 or 4000";
 const BAD_RATE: &str = "rate not offered by the chip";
 const NOT_ALLOWED: &str = "combination not allowed by the chip";
 
-/// The sample period of a rate in whole hertz, 1e6 / `odr_hz` (exact for 25, 50, 100, 200, 400, 800).
+const OFFERED_ODR_HZ: [u32; 6] = [25, 50, 100, 200, 400, 800];
+
+const _: () = {
+    let mut rest: &[u32] = &OFFERED_ODR_HZ;
+    while let [hz, tail @ ..] = rest {
+        assert!(1_000_000 % *hz == 0);
+        rest = tail;
+    }
+    assert!(matches!(OFFERED_ODR_HZ.last(), Some(&max) if max == SINGLE_SAMPLE_PATH_MAX_ODR_HZ as u32));
+};
+
 fn period_us(odr_hz: i32) -> Option<u32> {
     u32::try_from(odr_hz)
         .ok()
         .and_then(|hz| 1_000_000u32.checked_div(hz))
 }
 
-/// IMU1's setup from `IMU1_ACC_FS` (g), `IMU1_GYR_FS` (dps) and `IMU1_ODR_HZ` (Hz): the accelerometer in 2, 4, 8, 16 or 32 g, the gyroscope in 125, 250, 500, 1000, 2000 or 4000 dps, both sensors at 25, 50, 100, 200, 400 or 800 Hz (the single-sample path stops at 800 Hz); everything else as the adapter has it: internal clock, the driver's default filters, no FIFO, INT1 data-ready LATCHED.
 pub fn imu1_setup(acc_fs: i32, gyr_fs: i32, odr_hz: i32) -> Result<Imu1Setup, &'static str> {
     use icm45686::{AccelFullScale, ClockSource, Config, GyroFullScale, Int1Config, Int1Mode, Odr};
     let accel_fs = match acc_fs {
@@ -217,7 +185,6 @@ pub fn imu1_setup(acc_fs: i32, gyr_fs: i32, odr_hz: i32) -> Result<Imu1Setup, &'
     })
 }
 
-/// IMU2's setup from `IMU2_ACC_FS` (g), `IMU2_GYR_FS` (dps) and `IMU2_ODR_HZ` (Hz): the low-g accelerometer in 2, 4, 8 or 16 g, the gyroscope in 250, 500, 1000, 2000 or 4000 dps, both at 25, 50, 100, 200, 400 or 800 Hz through the high-accuracy ODR set "800" (the ODR codes 30, 60, 120, 240, 480 and 960 are those rates there); everything else as the adapter has it: the driver's default filters, high-g off, no FIFO, the low-g data-ready on INT1 LATCHED.
 pub fn imu2_setup(acc_fs: i32, gyr_fs: i32, odr_hz: i32) -> Result<Imu2Setup, &'static str> {
     use lsm6dsk320x::{
         AccelFullScale, Config, DataReady, DataReadyMode, GyroFullScale, HaodrSet, IntRouting, Odr,
@@ -272,8 +239,8 @@ mod tests {
     use fw_core::params::Params;
     use mavlink_device::{ParamError, ParamName, ParamStore, ParamValue};
 
-    /// The MAVLink STATUSTEXT text field: a refusal text is sent after `<NAME>: `, within it.
-    const STATUSTEXT_BYTES: usize = 50;
+    const STATUSTEXT_TEXT_FIELD_BYTES: usize = 50;
+    const LONGEST_NAME_PREFIX: &str = "IMU1_ACC_FS: ";
 
     fn name(n: &str) -> ParamName {
         ParamName::new(n).unwrap()
@@ -292,7 +259,7 @@ mod tests {
             assert_eq!(def.default, ParamValue::F32(0.0));
         }
         for imu in 0..IMUS {
-            for n in GYR_OFF[imu].iter().chain(ACC_OFF[imu].iter()) {
+            for n in GYR_OFF_RADS[imu].iter().chain(ACC_OFF_MSS[imu].iter()) {
                 assert!(p.find(&name(n)).is_some(), "{n}");
             }
         }
@@ -314,6 +281,7 @@ mod tests {
             );
         let s1 = imu1_setup(4, 250, 800).unwrap();
         assert_eq!(s1.config, today1);
+        assert_eq!((s1.accel_fs, s1.gyro_fs), (today1.accel_fs, today1.gyro_fs));
         assert_eq!(s1.period_us, 1250);
         use lsm6dsk320x as l;
         let today2 = l::Config::new()
@@ -327,12 +295,13 @@ mod tests {
             .with_data_ready_mode(l::DataReadyMode::Latched);
         let s2 = imu2_setup(4, 500, 800).unwrap();
         assert_eq!(s2.config, today2);
+        assert_eq!((s2.accel_fs, s2.gyro_fs), (today2.accel_fs, today2.gyro_fs));
         assert_eq!(s2.period_us, 1250);
     }
 
     #[test]
     fn every_offered_value_makes_a_setup_and_no_other_does() {
-        const RATES: [i32; 6] = [25, 50, 100, 200, 400, 800];
+        let rates = OFFERED_ODR_HZ.map(|hz| hz as i32);
         for fs in 0..=40 {
             let ok1 = [2, 4, 8, 16, 32].contains(&fs);
             let ok2 = [2, 4, 8, 16].contains(&fs);
@@ -346,7 +315,7 @@ mod tests {
             assert_eq!(imu2_setup(16, dps, 800).is_ok(), ok2, "{dps}");
         }
         for hz in 0..=1700 {
-            let ok = RATES.contains(&hz);
+            let ok = rates.contains(&hz);
             assert_eq!(imu1_setup(16, 2000, hz).is_ok(), ok, "{hz}");
             assert_eq!(imu2_setup(16, 2000, hz).is_ok(), ok, "{hz}");
             if ok {
@@ -360,6 +329,41 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn imu2_rates_are_the_codes_of_the_high_accuracy_odr_800_set() {
+        for (hz, code) in [
+            (25, lsm6dsk320x::Odr::Hz30),
+            (50, lsm6dsk320x::Odr::Hz60),
+            (100, lsm6dsk320x::Odr::Hz120),
+            (200, lsm6dsk320x::Odr::Hz240),
+            (400, lsm6dsk320x::Odr::Hz480),
+            (800, lsm6dsk320x::Odr::Hz960),
+        ] {
+            let config = imu2_setup(16, 2000, hz).unwrap().config;
+            assert_eq!((config.accel_odr, config.gyro_odr), (code, code), "{hz}");
+        }
+    }
+
+    #[test]
+    fn an_in_range_value_the_chip_does_not_offer_is_stored_and_the_setup_refuses_it() {
+        let mut p = the_firmware_store();
+        let i = p.find(&name("IMU1_GYR_FS")).unwrap();
+        assert_eq!(p.set(i, ParamValue::I32(126)), Ok(ParamValue::I32(126)));
+        assert_eq!(imu1_setup(16, 126, 800), Err(BAD_GYR_1));
+    }
+
+    #[test]
+    fn the_orientation_follows_the_imu_settings_is_reboot_class_and_nothing_or_out_of_range_is_no_rotation() {
+        let def = &crate::TABLE[crate::rc::RC_OFFSET + crate::rc::COUNT + SETTINGS_COUNT];
+        assert_eq!((def.name, def.apply), (AHRS_ORIENTATION, Apply::Reboot));
+        assert_eq!(board_rotation(None), Rotation::None);
+        assert_eq!(board_rotation(Some(rotation::MAX + 1)), Rotation::None);
+        assert_eq!(board_rotation(Some(rotation::MIN - 1)), Rotation::None);
+        let mut p = the_firmware_store();
+        let i = p.find(&name(AHRS_ORIENTATION)).unwrap();
+        assert_eq!(p.set(i, ParamValue::I32(rotation::MAX + 1)), Err(ParamError::OutOfRange));
     }
 
     #[test]
@@ -378,16 +382,15 @@ mod tests {
             BAD_RATE,
             NOT_ALLOWED,
         ] {
-            assert!(text.len() <= STATUSTEXT_BYTES, "{text}");
+            assert!(LONGEST_NAME_PREFIX.len() + text.len() <= STATUSTEXT_TEXT_FIELD_BYTES, "{text}");
         }
         assert_eq!(BAD_ACC_1, "not 2, 4, 8, 16 or 32");
         assert_eq!(BAD_GYR_1, "not 125, 250, 500, 1000, 2000 or 4000");
         assert_eq!(NOT_ALLOWED, "combination not allowed by the chip");
     }
 
-    /// H2: both IMUs' mounting turns chip gravity (0, 0, +g) at rest, level, into (0, 0, -g) (FRD, specific force up), and +X forward, +Y left stay forward and right.
     #[test]
-    fn the_imu_mounts_turn_chip_axes_into_frd() {
+    fn h2_the_imu_mounts_turn_chip_gravity_at_rest_into_minus_z_frd_and_x_forward_and_y_left_into_forward_and_right() {
         for mount in [IMU1_MOUNT, IMU2_MOUNT] {
             assert_eq!(mount.rotate([0.0, 0.0, 9.81]), [0.0, 0.0, -9.81]);
             assert_eq!(mount.rotate([1.0, 0.0, 0.0]), [1.0, 0.0, 0.0]);
@@ -395,8 +398,7 @@ mod tests {
         }
     }
 
-    /// The whole firmware table, as the firmware builds the store.
-    fn store() -> Params<{ crate::COUNT }> {
+    fn the_firmware_store() -> Params<{ crate::COUNT }> {
         Params::<{ crate::COUNT }>::new(&crate::TABLE).unwrap()
     }
 
@@ -411,7 +413,7 @@ mod tests {
             ("IMU2_ODR_HZ", IMU2, 800, 25, 800),
         ];
         for (k, (n, device, default, min, max)) in expected.iter().enumerate() {
-            let d = &crate::TABLE[70 + k];
+            let d = &crate::TABLE[crate::rc::RC_OFFSET + crate::rc::COUNT + k];
             assert_eq!(d.name, *n);
             assert_eq!(d.device, *device);
             assert_eq!(d.default, ParamValue::I32(*default));
@@ -422,10 +424,9 @@ mod tests {
         }
     }
 
-    /// A rate above 800 Hz and IMU1's 32 g for IMU2 are outside the range: refused at the write.
     #[test]
-    fn a_rate_of_1600_hz_and_32_g_on_imu2_are_refused() {
-        let mut p = store();
+    fn a_rate_above_800_hz_and_32_g_on_imu2_are_outside_the_range_and_refused_at_the_write() {
+        let mut p = the_firmware_store();
         for n in ["IMU1_ODR_HZ", "IMU2_ODR_HZ"] {
             let i = p.find(&name(n)).unwrap();
             assert_eq!(p.set(i, ParamValue::I32(1600)), Err(ParamError::OutOfRange));
@@ -441,7 +442,7 @@ mod tests {
 
     #[test]
     fn a_setting_write_applies_after_reboot_and_changes_no_live_or_configure_mask() {
-        let mut p = store();
+        let mut p = the_firmware_store();
         let i = p.find(&name("IMU1_ODR_HZ")).unwrap();
         assert_eq!(p.set(i, ParamValue::I32(400)), Ok(ParamValue::I32(400)));
         assert_eq!(p.take_configure_mask(), 0);

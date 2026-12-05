@@ -1,30 +1,17 @@
-//! The barometer's parameters and the pure rule that turns them into the driver's `Config`.
-//!
-//! Nothing here touches hardware or a clock: the table, [`settings_to_config`] (the one place that
-//! knows which values mean what, used for the check before a write is stored and for the `Config`
-//! the device task applies) and [`validate`] (the store's validator).
-
 use bmp581::{Config, ConfigError, IirFilter, OutputDataRate, Oversampling};
 use fw_core::params::{Apply, Candidate, ParamDef};
 use mavlink_device::marv::MarvDevice;
 
 const DEVICE: u8 = MarvDevice::MARV_DEVICE_BARO as u8;
 
-/// Output data rate in whole hertz, one of [`RATES`].
 pub const ODR_HZ: &str = "BARO_ODR_HZ";
-/// Pressure oversampling, 1, 2, 4, ..., 128.
 pub const OSR_P: &str = "BARO_OSR_P";
-/// Temperature oversampling, 1, 2, 4, ..., 128.
 pub const OSR_T: &str = "BARO_OSR_T";
-/// Pressure IIR filter coefficient: 0 (off), 1, 3, 7, 15, 31, 63 or 127.
 pub const IIR_P: &str = "BARO_IIR_P";
-/// Temperature IIR filter coefficient, as `BARO_IIR_P`.
 pub const IIR_T: &str = "BARO_IIR_T";
 
-/// The number of barometer parameters.
 pub const COUNT: usize = 5;
 
-/// The barometer's parameter table; defaults are `Config::new()`: 50 Hz, pressure x16, temperature x2, no filter.
 pub static TABLE: [ParamDef; COUNT] = [
     ParamDef::i32(ODR_HZ, DEVICE, 50, 1, 240, Apply::Configure),
     ParamDef::i32(OSR_P, DEVICE, 16, 1, 128, Apply::Configure),
@@ -33,7 +20,6 @@ pub static TABLE: [ParamDef; COUNT] = [
     ParamDef::i32(IIR_T, DEVICE, 0, 0, 127, Apply::Configure),
 ];
 
-/// The rates the chip offers that have a whole-hertz name: the printed rate and the chip's code (50 Hz is 50.056 Hz, 100 Hz is 100.299 Hz, and so on; the driver's rate list).
 pub const RATES: [(i32, OutputDataRate); 26] = [
     (1, OutputDataRate::Hz1),
     (2, OutputDataRate::Hz2),
@@ -98,7 +84,6 @@ fn iir(x: i32) -> Option<IirFilter> {
     })
 }
 
-/// The device's whole `Config` from a view of the parameters (`get` returns the `I32` value of a name), or the reason it is not one the chip offers.
 pub fn settings_to_config(get: impl Fn(&str) -> Option<i32>) -> Result<Config, &'static str> {
     let odr = get(ODR_HZ).ok_or(MISSING)?;
     let odr = RATES
@@ -122,12 +107,10 @@ pub fn settings_to_config(get: impl Fn(&str) -> Option<i32>) -> Result<Config, &
     }
 }
 
-/// The store's validator for the barometer: the whole candidate must make a `Config`.
 pub fn validate(candidate: &Candidate<'_>) -> Result<(), &'static str> {
     settings_to_config(|name| candidate.i32(name)).map(|_| ())
 }
 
-/// The nominal sample period P in microseconds for a rate.
 pub fn period_us(odr: OutputDataRate) -> u32 {
     (1_000_000.0 / odr.hz() + 0.5) as u32
 }
@@ -145,8 +128,7 @@ mod tests {
     const EXPECTED_OSR_P_REFUSED: [i32; 3] = [32, 64, 128];
     const EXPECTED_OSR_T_REFUSED: [i32; 2] = [64, 128];
 
-    /// The configuration of the parameters at their defaults, one of them replaced.
-    fn with_one(name: &str, value: i32) -> Result<Config, &'static str> {
+    fn defaults_but(name: &str, value: i32) -> Result<Config, &'static str> {
         settings_to_config(|n| {
             if n == name {
                 Some(value)
@@ -246,7 +228,7 @@ mod tests {
             values
                 .iter()
                 .copied()
-                .filter(|v| match with_one(name, *v) {
+                .filter(|v| match defaults_but(name, *v) {
                     Ok(_) => false,
                     Err(reason) => {
                         assert_eq!(reason, TOO_FAST, "{name} = {v}");
@@ -262,7 +244,7 @@ mod tests {
         assert!(refused(IIR_P, &IIR).is_empty());
         assert!(refused(IIR_T, &IIR).is_empty());
         for v in IIR {
-            assert!(with_one(IIR_P, v).is_ok() && with_one(IIR_T, v).is_ok());
+            assert!(defaults_but(IIR_P, v).is_ok() && defaults_but(IIR_T, v).is_ok());
         }
     }
 

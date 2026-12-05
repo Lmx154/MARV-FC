@@ -25,5 +25,9 @@ lsm6dsk320x = { git = "https://github.com/Lmx154/lsm6dsk320x-rs.git", rev = "447
 # The GNSS driver's `Config` and `Pvt` types (the same checkout as the binary's, without `defmt`).
 sam-m10q = { git = "https://github.com/Lmx154/sam-m10q.git", rev = "d9f6c8858118dc677dfa62b475700c45be46f350" }
 
+[package.metadata.marv]
+comment-free = true
+forbidden-deps = ["embassy-time", "embassy-sync", "embassy-rp", "defmt"]
+
 [lints]
 workspace = true

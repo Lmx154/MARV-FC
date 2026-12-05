@@ -1,12 +1,23 @@
-//! The status LED's parameter: its brightness level.
-
 use fw_core::params::{Apply, ParamDef};
 
-/// The level of the status LED: 0 off, 1 dim, 2 medium, 3 bright (`fw_core::led::level_brightness`).
 pub const BRIGHT: &str = "LED_BRIGHT";
 
-/// The number of LED parameters.
 pub const COUNT: usize = 1;
 
-/// `LED_BRIGHT`, appended to the firmware's table at index 79: `I32`, default 1 (dim), range 0 to 3, `Live` (the LED task on core 0 reads it every 260 ms; it never reaches the flight core).
 pub static TABLE: [ParamDef; COUNT] = [ParamDef::i32(BRIGHT, 0, 1, 0, 3, Apply::Live)];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fw_core::led::level_brightness;
+    use mavlink_device::ParamValue::I32;
+
+    #[test]
+    fn the_default_is_dim_and_the_range_runs_from_off_to_bright() {
+        let def = &TABLE[0];
+        assert_eq!((def.default, def.min, def.max), (I32(1), I32(0), I32(3)));
+        assert_eq!(level_brightness(0), 0);
+        assert_eq!(level_brightness(1), 20);
+        assert_eq!(level_brightness(3), 255);
+    }
+}

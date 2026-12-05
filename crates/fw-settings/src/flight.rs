@@ -1,27 +1,19 @@
-//! The flight code's parameters: the pilot's horizontal speed in position hold, the guidance's arrival radius and height limits and the 14 gains of the cascaded
-//! controller.
-
+use fw_core::mission::{ALT_MAX_DEFAULT, ALT_MIN_DEFAULT};
 use fw_core::params::{Apply, ParamDef};
-use fw_flight::tuning::{GAIN_COUNT, GAIN_NAMES, Gains, Tuning};
+use fw_flight::tuning::{GAIN_COUNT, GAIN_NAMES, Gains, PILOT_SPEED_XY_MAX_MS, PILOT_SPEED_XY_MIN_MS, Tuning};
 
-/// The horizontal speed at full roll or pitch stick in position hold, and the largest horizontal velocity setpoint, m/s.
 pub const SPEED_XY: &str = "PILOT_SPEED_XY";
 
-/// The arrival radius of a target, m.
 pub const GDN_RADIUS: &str = "GDN_RADIUS";
 
-/// The lowest `z` above home, m, of a waypoint or the return item of an uploaded mission (checked at upload only).
 pub const GDN_ALT_MIN: &str = "GDN_ALT_MIN";
 
-/// The highest `z` above home, m, of a waypoint or the return item of an uploaded mission (checked at upload only).
 pub const GDN_ALT_MAX: &str = "GDN_ALT_MAX";
 
-/// The number of flight parameters.
 pub const COUNT: usize = 4 + GAIN_COUNT;
 
-/// `PILOT_SPEED_XY`: `F32`, default 5.0 m/s (ArduPilot POSCONTROL_SPEED_MS), range 3 to 20 m/s (PX4 MPC_VEL_MANUAL's range), `Live`: core 0 pushes the stored value to the flight core, which takes the value in force at the arming step and keeps it until the next disarm (`fw_flight::step::Flight`).
 pub static TABLE: [ParamDef; COUNT] = [
-    ParamDef::f32(SPEED_XY, 0, 5.0, 3.0, 20.0, Apply::Live),
+    ParamDef::f32(SPEED_XY, 0, Tuning::DEFAULT.pilot_speed_xy_ms, PILOT_SPEED_XY_MIN_MS, PILOT_SPEED_XY_MAX_MS, Apply::Live),
     ParamDef::f32(GDN_RADIUS, 0, 2.0, 0.05, 10.0, Apply::Live),
     gain(0),
     gain(1),
@@ -37,11 +29,10 @@ pub static TABLE: [ParamDef; COUNT] = [
     gain(11),
     gain(12),
     gain(13),
-    ParamDef::f32(GDN_ALT_MIN, 0, 5.0, 3.0, 120.0, Apply::Live),
-    ParamDef::f32(GDN_ALT_MAX, 0, 50.0, 3.0, 120.0, Apply::Live),
+    ParamDef::f32(GDN_ALT_MIN, 0, ALT_MIN_DEFAULT, 3.0, 120.0, Apply::Live),
+    ParamDef::f32(GDN_ALT_MAX, 0, ALT_MAX_DEFAULT, 3.0, 120.0, Apply::Live),
 ];
 
-/// The definition of gain `i` of `GAIN_NAMES`: `F32`, device 0, `Live`; the default is the field of `Tuning::DEFAULT` and the range is `Gains::MIN` to `Gains::MAX`, so the table has no number of its own.
 #[allow(clippy::indexing_slicing, reason = "`i` is a literal below `GAIN_COUNT`; the table's length is checked by its type")]
 const fn gain(i: usize) -> ParamDef {
     const DEFAULT: Gains = Gains::of(&Tuning::DEFAULT);
@@ -56,12 +47,10 @@ mod tests {
     use fw_core::params::Params;
     use mavlink_device::{ParamError, ParamStore, ParamValue};
 
-    /// The index of `name` in the firmware's table.
-    fn at(name: &str) -> u16 {
+    fn index_in_the_firmware_table(name: &str) -> u16 {
         u16::try_from(crate::TABLE.iter().position(|d| d.name == name).unwrap()).unwrap()
     }
 
-    /// The defaults are the fields of `Tuning::DEFAULT`, read here by name and not through `Gains`, bit for bit.
     #[test]
     fn the_gain_defaults_are_the_tuning_fields_bit_for_bit() {
         let t = Tuning::DEFAULT;
@@ -82,7 +71,7 @@ mod tests {
             ("ATC_RAT_FLTD", t.atc_rat_fltd_hz),
         ];
         for (k, (name, field)) in fields.into_iter().enumerate() {
-            let def = &crate::TABLE[usize::from(at(name))];
+            let def = &crate::TABLE[usize::from(index_in_the_firmware_table(name))];
             let ParamValue::F32(d) = def.default else { panic!("{name}") };
             assert_eq!(d.to_bits(), field.to_bits(), "{name}");
             let (ParamValue::F32(lo), ParamValue::F32(hi)) = (def.min, def.max) else { panic!("{name}") };
@@ -91,13 +80,12 @@ mod tests {
         }
     }
 
-    /// The range is the whole check: both ends are accepted, one f32 step outside either is refused, and so are NaN and the infinities; a refused value leaves the stored one.
     #[test]
-    fn the_gain_ranges_are_enforced_at_both_ends() {
+    fn the_gain_range_is_the_whole_check_and_a_refused_value_leaves_the_stored_one() {
         for k in 0..GAIN_COUNT {
             let name = GAIN_NAMES[k];
             let mut p = Params::<{ crate::COUNT }>::new(&crate::TABLE).unwrap();
-            let i = at(name);
+            let i = index_in_the_firmware_table(name);
             let (lo, hi) = (Gains::MIN.0[k], Gains::MAX.0[k]);
             assert_eq!(p.set(i, ParamValue::F32(lo)), Ok(ParamValue::F32(lo)), "{name}");
             assert_eq!(p.set(i, ParamValue::F32(hi)), Ok(ParamValue::F32(hi)), "{name}");
@@ -111,7 +99,6 @@ mod tests {
         }
     }
 
-    /// Every parameter stored as a non-default value (the worst case of a record) fits one record in one sector.
     #[test]
     fn every_parameter_as_a_non_default_value_fits_one_record_and_one_sector() {
         use fw_core::record::{self, Boot, ENTRY_LEN, Entry, HEADER_LEN, MAX_ENTRIES, SECTOR_LEN};
@@ -135,11 +122,10 @@ mod tests {
         assert_eq!(record.entries().count(), crate::COUNT);
     }
 
-    /// The range is the whole check: the ends are accepted, a hair outside, NaN and infinity are refused.
     #[test]
     fn pilot_speed_xy_range_is_enforced() {
         let mut p = Params::<{ crate::COUNT }>::new(&crate::TABLE).unwrap();
-        let i = at(SPEED_XY);
+        let i = index_in_the_firmware_table(SPEED_XY);
         for ok in [3.0_f32, 5.0, 7.5, 20.0] {
             assert_eq!(p.set(i, ParamValue::F32(ok)), Ok(ParamValue::F32(ok)));
         }

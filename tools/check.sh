@@ -9,13 +9,14 @@ Usage: tools/check.sh [res|arch] [--negative]
        tools/check.sh query <name> [--refs] [-n N]   tools/query.py on the release ELF already built (no build)
 Every gate that needs no hardware, stopping at the first failing step:
   0. docs         README.md is the only tracked Markdown, at most 60 lines, and links only to tracked files
-  1. host-clippy  cargo host-clippy -p fw-core -p fw-flight -p fw-settings -- -D warnings
-  2. firmware-clippy  cargo clippy --release --bin marv-v2-firmware -- -D warnings
-  3. host-test    cargo host-test -p fw-core -p fw-flight -p fw-settings
-  4. deps         tools/deps.py: each crate's [package.metadata.marv] forbidden-deps, against cargo tree (no ELF needed)
-  5. build        cargo clean --release -p marv-v2-firmware, then cargo build --release (no features)
-  6. gates        tools/gates.sh on that ELF (the gates tools/run.sh applies before flashing)
-res: only steps 5 and 6, step 6 tools/res.sh (stack fit, SRAM budget); arch: only steps 4 to 6, step 6 tools/arch.sh
+  1. comments     tools/comments.py: no comment token in a crate that declares [package.metadata.marv] comment-free
+  2. host-clippy  cargo host-clippy -p fw-core -p fw-flight -p fw-settings -- -D warnings
+  3. firmware-clippy  cargo clippy --release --bin marv-v2-firmware -- -D warnings
+  4. host-test    cargo host-test -p fw-core -p fw-flight -p fw-settings
+  5. deps         tools/deps.py: each crate's [package.metadata.marv] forbidden-deps, against cargo tree (no ELF needed)
+  6. build        cargo clean --release -p marv-v2-firmware, then cargo build --release (no features)
+  7. gates        tools/gates.sh on that ELF (the gates tools/run.sh applies before flashing)
+res: only steps 6 and 7, step 7 tools/res.sh (stack fit, SRAM budget); arch: only steps 5 to 7, step 7 tools/arch.sh
 (check-ram-code with its timer-queue, interrupt-ownership, logging and critical-section checks, place --check, the S4
 interrupt-save gate).
 --negative also requires each negative control of the selected checks to fail its tool for its reason:
@@ -35,6 +36,9 @@ interrupt-save gate).
   ram-negative, rodata-negative, psram-negative  tools/check-ram-code.py exits 1
   save-irq-negative                              tools/stack-chain.py --gate-arch exits nonzero naming S4 and settings::save
   full run only, no build:
+  comments           tools/comments.py --file on a temporary file of a line, a block, an outer and an inner doc comment and two strings
+                     holding `//`: exits 1 with a FAIL line for each of the four comments and none for the strings; a file holding
+                     only `// SAFETY: MARV-S-001` exits 0
   lint-contracts     cargo clippy --release --example lint_negative exits 101 naming allow_attributes_without_reason and
                      disallowed_methods (a suppression without a reason, a flash erase and program outside the guard)
   then (also on failure) the default ELF is built again, so the release ELF is never left a negative-control build
@@ -125,20 +129,22 @@ if [ -z "$selector" ]; then
     for target in $(grep -oE '(\]\(|(src|href)=")[^)"#]+' README.md | sed -E 's/^(\]\(|(src|href)=")//' | grep -vE '^https?://'); do
         [ -n "$(git ls-files "$target")" ] || fail "docs: README.md links to $target, which is not tracked"
     done
-    echo "== step 1: host-clippy"
+    echo "== step 1: comments"
+    python3 tools/comments.py || fail "comments"
+    echo "== step 2: host-clippy"
     cargo host-clippy -p fw-core -p fw-flight -p fw-settings -- -D warnings || fail "host-clippy"
-    echo "== step 2: firmware-clippy"
+    echo "== step 3: firmware-clippy"
     cargo clippy --release --bin "$bin" -- -D warnings || fail "firmware-clippy"
-    echo "== step 3: host-test"
+    echo "== step 4: host-test"
     cargo host-test -p fw-core -p fw-flight -p fw-settings || fail "host-test"
 fi
 if [ "$selector" != res ]; then
-    echo "== step 4: deps"
+    echo "== step 5: deps"
     python3 tools/deps.py || fail "deps"
 fi
-echo "== step 5: build (no features)"
+echo "== step 6: build (no features)"
 build "" || fail "build"
-echo "== step 6: ${selector:+$selector }gates"
+echo "== step 7: ${selector:+$selector }gates"
 work="$(mktemp -d)"
 gates="tools/${selector:-gates}.sh"
 log="$work/check-${selector:-gates}.log"
@@ -211,6 +217,18 @@ if [ "$negative" -eq 1 ] && [ "$selector" != res ]; then
     done
 fi
 if [ "$negative" -eq 1 ] && [ -z "$selector" ]; then
+    echo "== negative control: comments"
+    printf '// line\n/* block */\n/// outer\nfn f() {\n    //! inner\n}\nconst A: &str = "// in a string";\nconst B: &str = r#"/* in a raw string */"#;\n' >"$work/comments-negative.rs"
+    python3 tools/comments.py --file "$work/comments-negative.rs" >"$work/check-comments.log" 2>&1
+    status=$?
+    grep '^FAIL comments: ' "$work/check-comments.log"
+    failing="$(grep -c '^FAIL comments: ' "$work/check-comments.log")"
+    strings="$(grep -c '^FAIL comments: .*in a \(raw \)\?string' "$work/check-comments.log")"
+    printf '// SAFETY: MARV-S-001\n' >"$work/comments-safety.rs"
+    python3 tools/comments.py --file "$work/comments-safety.rs" >"$work/check-comments-safety.log" 2>&1
+    safety=$?
+    echo "negative comments: comments.py --file exit $status (1 required), FAIL lines $failing (4 required), naming a string $strings (0 required); only a safety identifier: exit $safety (0 required)"
+    { [ "$status" -eq 1 ] && [ "$failing" -eq 4 ] && [ "$strings" -eq 0 ] && [ "$safety" -eq 0 ]; } || fail "negative control comments"
     echo "== negative control: lint-contracts"
     cargo clippy --release --example lint_negative -- -D warnings >"$work/check-lint-contracts.log" 2>&1
     status=$?

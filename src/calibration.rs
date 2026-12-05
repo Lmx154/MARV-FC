@@ -21,7 +21,7 @@ use fw_core::calib::{
 use fw_core::health::State;
 use fw_core::rotation::Rotation;
 use fw_core::xcore::{TripleBuffer, TripleReader, TripleWriter};
-use fw_settings::imu::{ACC_OFF, DEVICES, GYR_OFF};
+use fw_settings::imu::{ACC_OFF_MSS, DEVICES, GYR_OFF_RADS};
 use mavlink_device::dialect::MavSeverity;
 use mavlink_device::marv::{MarvDevice, MavResult};
 use mavlink_device::{ParamName, ParamStore, ParamValue};
@@ -137,8 +137,8 @@ fn stored(imu: usize) -> ImuOffsets {
         .unwrap_or([0.0; 3])
     };
     ImuOffsets {
-        gyro_rads: read(GYR_OFF.get(imu)),
-        accel_ms2: read(ACC_OFF.get(imu)),
+        gyro_rads: read(GYR_OFF_RADS.get(imu)),
+        accel_ms2: read(ACC_OFF_MSS.get(imu)),
     }
 }
 
@@ -338,8 +338,8 @@ pub fn idle() {
 /// (checked before the first write) or the store refuses one.
 fn write(kind: Kind, offsets: [Option<[f32; 3]>; IMUS]) -> Option<u32> {
     let (table, limit) = match kind {
-        Kind::Gyro => (&GYR_OFF, GYRO_FULL_SCALE_RADS),
-        Kind::Accel => (&ACC_OFF, ACCEL_OFFSET_MAX_MSS),
+        Kind::Gyro => (&GYR_OFF_RADS, GYRO_FULL_SCALE_RADS),
+        Kind::Accel => (&ACC_OFF_MSS, ACCEL_OFFSET_MAX_MSS),
     };
     if !offsets.iter().flatten().flatten().all(|v| v.abs() <= limit) {
         return None;

@@ -1,23 +1,18 @@
-//! The SD card's one parameter: the log backend, read once at boot.
-
 use fw_core::params::{Apply, ParamDef};
 use mavlink_device::marv::MarvDevice;
 
 const DEVICE: u8 = MarvDevice::MARV_DEVICE_SD as u8;
 
-/// The log backend (ArduPilot's name): 0 none (the card is not touched), 1 file on the SD card.
-/// Takes effect at the next boot.
 pub const BACKEND_TYPE: &str = "LOG_BACKEND_TYPE";
 
-/// The number of SD parameters.
 pub const COUNT: usize = 1;
 
-/// The SD card's parameter table.
-pub static TABLE: [ParamDef; COUNT] = [ParamDef::i32(BACKEND_TYPE, DEVICE, 1, 0, 1, Apply::Reboot)];
+const DEFAULT_BACKEND_TYPE: i32 = 1;
 
-/// Whether the SD card is to be used, from the stored `LOG_BACKEND_TYPE` (`None`: the default, 1).
+pub static TABLE: [ParamDef; COUNT] = [ParamDef::i32(BACKEND_TYPE, DEVICE, DEFAULT_BACKEND_TYPE, 0, 1, Apply::Reboot)];
+
 pub fn file_backend(backend_type: Option<i32>) -> bool {
-    backend_type.unwrap_or(1) != 0
+    backend_type.unwrap_or(DEFAULT_BACKEND_TYPE) != 0
 }
 
 #[cfg(test)]

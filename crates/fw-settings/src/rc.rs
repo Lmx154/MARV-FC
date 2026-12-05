@@ -1,45 +1,26 @@
-//! The RC stick mapping: the 44 parameters (ArduPilot's `RCn_MIN`, `RCn_TRIM`, `RCn_MAX`,
-//! `RCn_REVERSED`, `RCn_DZ` for channels 1 to 8, and `RCMAP_ROLL`, `RCMAP_PITCH`, `RCMAP_THROTTLE`,
-//! `RCMAP_YAW`) and the pure rule that turns the microseconds of a stick report into the four
-//! normalised functions and the MANUAL_CONTROL axes.
-//!
-//! All are `Live`: nothing is configured, the next computation reads them. The functions are total:
-//! no cross-parameter check exists (MIN below TRIM below MAX, a unique map), so every value in the
-//! ranges gives a result.
-
 use fw_core::params::{Apply, ParamDef};
 use mavlink_device::ParamValue;
 use mavlink_device::marv::MarvDevice;
 
 const DEVICE: u8 = MarvDevice::MARV_DEVICE_RC as u8;
 
-/// The number of calibrated channels.
 pub const CHANNELS: usize = 8;
-/// The parameters of one channel: MIN, TRIM, MAX, REVERSED, DZ.
 const PER_CHANNEL: usize = 5;
-/// The number of function-map parameters: roll, pitch, throttle, yaw.
 const FUNCTIONS: usize = 4;
 
-/// The number of RC parameters.
 pub const COUNT: usize = CHANNELS * PER_CHANNEL + FUNCTIONS;
 
-/// Where the RC table starts in `fw_settings::TABLE` (it is appended last).
 pub const RC_OFFSET: usize = crate::baro::COUNT
     + crate::mag::COUNT
     + crate::batt::COUNT
     + crate::imu::COUNT
     + crate::sd::COUNT;
 
-/// Roll's channel (ArduPilot's name).
 pub const MAP_ROLL: &str = "RCMAP_ROLL";
-/// Pitch's channel.
 pub const MAP_PITCH: &str = "RCMAP_PITCH";
-/// Throttle's channel.
 pub const MAP_THROTTLE: &str = "RCMAP_THROTTLE";
-/// Yaw's channel.
 pub const MAP_YAW: &str = "RCMAP_YAW";
 
-/// Lowest and highest value of MIN, TRIM and MAX, in microseconds.
 const US_MIN: i32 = 800;
 const US_MAX: i32 = 2200;
 
@@ -70,7 +51,6 @@ const CH: [[ParamDef; PER_CHANNEL]; CHANNELS] = [
     channel("RC8_MIN", "RC8_TRIM", "RC8_MAX", "RC8_REVERSED", "RC8_DZ"),
 ];
 
-/// The RC parameter table: for channels 1 to 8 MIN, TRIM, MAX, REVERSED, DZ, then the four function maps.
 pub static TABLE: [ParamDef; COUNT] = build();
 
 #[allow(clippy::indexing_slicing, reason = "the loops run exactly over the sources' lengths")]
@@ -94,18 +74,12 @@ const fn build() -> [ParamDef; COUNT] {
     out
 }
 
-/// One channel's calibration, in microseconds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Channel {
-    /// `RCn_MIN`.
     pub min: i32,
-    /// `RCn_TRIM`.
     pub trim: i32,
-    /// `RCn_MAX`.
     pub max: i32,
-    /// `RCn_REVERSED` is not 0.
     pub reversed: bool,
-    /// `RCn_DZ`.
     pub dz: i32,
 }
 
@@ -117,38 +91,24 @@ const DEFAULT_CHANNEL: Channel = Channel {
     dz: 0,
 };
 
-/// The mapping: eight channels' calibration and the channel (1 to 8) of each function.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RcMap {
-    /// Channels 1 to 8.
     pub channels: [Channel; CHANNELS],
-    /// `RCMAP_ROLL`.
     pub roll: i32,
-    /// `RCMAP_PITCH`.
     pub pitch: i32,
-    /// `RCMAP_THROTTLE`.
     pub throttle: i32,
-    /// `RCMAP_YAW`.
     pub yaw: i32,
 }
 
-/// The four functions as MANUAL_CONTROL axes: `x` pitch and `y` roll and `r` yaw in -1000 to 1000,
-/// `z` throttle in 0 to 1000.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Axes {
-    /// Pitch, positive for stick forward.
     pub x: i16,
-    /// Roll, positive for stick right.
     pub y: i16,
-    /// Throttle, 0 at the bottom.
     pub z: i16,
-    /// Yaw, positive clockwise.
     pub r: i16,
 }
 
-/// The four functions normalised: roll, pitch, yaw in -1 to 1, throttle in 0 to 1 (moved to `fw_core::rc`).
 pub use fw_core::rc::Sticks;
-/// The mode switch's three positions (moved to `fw_core::rc`).
 pub use fw_core::rc::Switch3;
 
 fn int(v: Option<ParamValue>, def: &ParamDef) -> i32 {
@@ -162,7 +122,6 @@ fn int(v: Option<ParamValue>, def: &ParamDef) -> i32 {
 }
 
 impl RcMap {
-    /// The mapping from the 44 values in table order (a value that is missing or not an integer reads as its default); a channel number outside 1 to 8 reads as the function's default.
     pub fn from_values(values: &[Option<ParamValue>; COUNT]) -> Self {
         let mut channels = [DEFAULT_CHANNEL; CHANNELS];
         let mut get = values.iter().zip(TABLE.iter());
@@ -195,7 +154,6 @@ impl RcMap {
         }
     }
 
-    /// The mapping with every parameter at its default.
     pub fn defaults() -> Self {
         Self::from_values(&[None; COUNT])
     }
@@ -207,7 +165,6 @@ impl RcMap {
             .unwrap_or(DEFAULT_CHANNEL)
     }
 
-    /// The four functions from the 16 microsecond values of a stick report (channel 1 is index 0).
     pub fn sticks(&self, pwm: &[u16; 16]) -> Sticks {
         let at = |number: i32| {
             usize::try_from(number - 1)
@@ -223,7 +180,6 @@ impl RcMap {
         }
     }
 
-    /// The MANUAL_CONTROL axes from the 16 microsecond values of a stick report.
     pub fn axes(&self, pwm: &[u16; 16]) -> Axes {
         let s = self.sticks(pwm);
         Axes {
@@ -235,19 +191,18 @@ impl RcMap {
     }
 }
 
-/// `x` times 1000 rounded to the nearest integer, halves away from zero (`core` has no
-/// `f32::round`, as in `batt`).
+const AXIS_MAX: i32 = 1000;
+
 fn scale(x: f32) -> i16 {
-    let y = x * 1000.0;
+    let y = x * AXIS_MAX as f32;
     let r = if y >= 0.0 {
         (y + 0.5) as i32
     } else {
         -((-y + 0.5) as i32)
     };
-    r.clamp(-1000, 1000) as i16
+    r.clamp(-AXIS_MAX, AXIS_MAX) as i16
 }
 
-/// Roll, pitch, yaw: ArduPilot's `pwm_to_angle_dz_trim` divided by its `high_in`, -1 to 1.
 pub fn angle(pwm: u16, ch: &Channel) -> f32 {
     if ch.max <= ch.min {
         return 0.0;
@@ -267,7 +222,6 @@ pub fn angle(pwm: u16, ch: &Channel) -> f32 {
     v.clamp(-1.0, 1.0)
 }
 
-/// Throttle: ArduPilot's `pwm_to_range_dz` divided by its `high_in` (TRIM is ignored), 0 to 1.
 pub fn range(pwm: u16, ch: &Channel) -> f32 {
     if ch.max <= ch.min {
         return 0.0;
@@ -286,22 +240,16 @@ pub fn range(pwm: u16, ch: &Channel) -> f32 {
     v.clamp(0.0, 1.0)
 }
 
-/// The arm switch's on threshold, us: ArduPilot's `AUX_SWITCH_PWM_TRIGGER_HIGH`.
 pub const ARM_SWITCH_HIGH_US: u16 = 1800;
 
-/// Channel 5 (raw us) in the arm position: strictly above [`ARM_SWITCH_HIGH_US`]. 0 (a missing
-/// channel) is off.
 pub fn arm_switch(ch5_us: u16) -> bool {
     ch5_us > ARM_SWITCH_HIGH_US
 }
 
-/// Reports further apart than this start the waypoint-mark tracking over, us.
 pub const MARK_GAP_US: u64 = 1_000_000;
 
-/// The longest hacc a mark reports, cm.
 pub const MARK_HACC_MAX_CM: u32 = 9999;
 
-/// Channel 9 (index 8) rising edges on MAVLink-receiver reports, counted from 1 (the waypoint mark switch, on above [`ARM_SWITCH_HIGH_US`] like the arm switch).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MarkTracker {
     prev: Option<(bool, u64)>,
@@ -309,12 +257,10 @@ pub struct MarkTracker {
 }
 
 impl MarkTracker {
-    /// A tracker that has seen no report.
     pub const fn new() -> Self {
         Self { prev: None, count: 0 }
     }
 
-    /// One stick report: `Some(n)` (the mark's number) on a rising edge of channel 9.
     pub fn update(&mut self, receiver: bool, ch9_us: u16, at_us: u64) -> Option<u32> {
         if !receiver {
             return None;
@@ -334,12 +280,9 @@ impl MarkTracker {
     }
 }
 
-/// The text of mark `n`: `MARK <n> <lat_e7> <lon_e7> <hacc_cm>` with a position, `MARK <n> NOFIX` without (at most 50 bytes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MarkText {
-    /// The mark's number, from 1.
     pub n: u32,
-    /// Latitude and longitude in 1e-7 degree, and hacc in cm.
     pub pos: Option<(i32, i32, u32)>,
 }
 
@@ -354,17 +297,13 @@ impl core::fmt::Display for MarkText {
     }
 }
 
-/// The MAVLink GPS_FIX_TYPE 3D fix or better.
 pub const fn mark_fix(fix_type: u8) -> bool {
     fix_type >= 3
 }
 
-/// The lower band edge of the mode switch, as a share of the normalised channel: thirds (owner, 2026-11-21).
 pub const MODE_BAND_LOW: f32 = 1.0 / 3.0;
-/// The upper band edge of the mode switch: two thirds.
 pub const MODE_BAND_HIGH: f32 = 2.0 / 3.0;
 
-/// Channel 6 (raw us, with its calibration `ch`) as the three-position mode switch (`mode_switch`): n = [`range`] of the channel; n below one third is `Low`, above two thirds `High`, otherwise `Middle`.
 pub fn mode_switch(ch6_us: u16, ch: &Channel) -> Switch3 {
     let n = if ch6_us == 0 { 0.0 } else { range(ch6_us, ch) };
     if n < MODE_BAND_LOW {
@@ -396,7 +335,7 @@ mod tests {
     }
 
     #[test]
-    fn the_table_is_the_44_of_the_decision() {
+    fn the_table_is_44_parameters_all_live_five_per_channel_then_the_four_function_maps() {
         assert_eq!(COUNT, 44);
         assert_eq!(TABLE.len(), 44);
         let mut it = TABLE.iter();
@@ -469,7 +408,7 @@ mod tests {
     }
 
     #[test]
-    fn angle_worked_examples() {
+    fn angle_worked_examples_of_ardupilot_pwm_to_angle_dz_trim_divided_by_high_in() {
         let rows: &[(Channel, &[(u16, i32)])] = &[
             (
                 ch(1100, 1500, 1900, 0, 0),
@@ -534,7 +473,7 @@ mod tests {
     }
 
     #[test]
-    fn range_worked_examples() {
+    fn range_worked_examples_of_ardupilot_pwm_to_range_dz_divided_by_high_in_trim_ignored() {
         let rows: &[(Channel, &[(u16, i32)])] = &[
             (
                 ch(1100, 1500, 1900, 0, 0),
@@ -653,6 +592,16 @@ mod tests {
     }
 
     #[test]
+    fn a_function_map_outside_1_to_8_reads_as_the_functions_default() {
+        let mut values = [None; COUNT];
+        let first_function = CHANNELS * PER_CHANNEL;
+        values[first_function] = Some(ParamValue::I32(9));
+        values[first_function + 1] = Some(ParamValue::I32(0));
+        let m = RcMap::from_values(&values);
+        assert_eq!((m.roll, m.pitch, m.throttle, m.yaw), (1, 2, 3, 4));
+    }
+
+    #[test]
     fn the_dead_zone_gives_zero() {
         for (min, trim, max, dz) in [(1100, 1500, 1900, 50), (988, 1500, 2012, 200)] {
             let c = ch(min, trim, max, 0, dz);
@@ -675,14 +624,13 @@ mod tests {
     }
 
     #[test]
-    fn the_arm_switch_is_on_strictly_above_1800() {
+    fn the_arm_switch_is_on_strictly_above_1800_ardupilots_aux_switch_pwm_trigger_high_and_a_missing_channel_is_off() {
         assert!(!arm_switch(1800));
         assert!(arm_switch(1801));
         assert!(!arm_switch(0));
         assert!(arm_switch(2000));
     }
 
-    /// Channel 6 with the calibration `min`..`max` (trim and dead zone do not matter to a range).
     fn mode_at(pwm: u16, min: i32, max: i32, reversed: bool) -> Switch3 {
         mode_switch(pwm, &ch(min, (min + max) / 2, max, i32::from(reversed), 0))
     }

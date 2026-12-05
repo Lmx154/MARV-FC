@@ -1,9 +1,3 @@
-//! The GNSS receiver's parameter, its configuration and the mapping of its NAV-PVT to a `GnssReading`.
-//!
-//! The receiver is the u-blox SAM-M10Q, UBX only. The `sam-m10q` driver sends it one RAM-only configuration
-//! (nothing is saved): this module only picks the measurement period from `GPS_RATE_MS`. Nothing here
-//! touches hardware.
-
 use fw_core::params::{Apply, Candidate, ParamDef};
 use fw_core::sample::{GnssReading, UtcDate, UtcTime};
 use mavlink_device::marv::MarvDevice;
@@ -11,19 +5,14 @@ use sam_m10q::{Config, Constellations, Pvt};
 
 const DEVICE: u8 = MarvDevice::MARV_DEVICE_GNSS as u8;
 
-/// The position fix interval in milliseconds: one of 100, 200, 500 or 1000 (`sam_m10q::config::MEAS_RATES_MS`), and not faster than the chosen constellation set allows ([`SET`], `Constellations::min_meas_rate_ms`).
 pub const RATE_MS: &str = "GPS_RATE_MS";
 
-/// The constellation set: 0 = GPS + Galileo + BeiDou B1C + QZSS, 1 = GPS + Galileo, 2 = GPS + Galileo + GLONASS.
 pub const SET: &str = "GPS_GNSS";
 
-/// The number of GNSS parameters in the GNSS block of the table (`GPS_RATE_MS`).
 pub const COUNT: usize = 1;
 
-/// The number of GNSS parameters appended at the end of the table (`GPS_GNSS`).
 pub const SET_COUNT: usize = 1;
 
-/// `GPS_RATE_MS`, appended to the firmware's table at index 80: `I32`, default 200, range 100 to 1000, `Configure`.
 pub static TABLE: [ParamDef; COUNT] = [ParamDef::i32(
     RATE_MS,
     DEVICE,
@@ -33,13 +22,18 @@ pub static TABLE: [ParamDef; COUNT] = [ParamDef::i32(
     Apply::Configure,
 )];
 
-/// `GPS_GNSS`, the last parameter of the table: `I32`, default 0, range 0 to 2, `Configure`. Device GNSS (5).
 pub static SET_TABLE: [ParamDef; SET_COUNT] = [ParamDef::i32(SET, DEVICE, 0, 0, 2, Apply::Configure)];
+
+const MAVLINK_FIX_TYPE_NO_FIX: u8 = 1;
+const MAVLINK_FIX_TYPE_3D: u8 = 3;
+const NANOS_PER_MILLI: i32 = 1_000_000;
+const HEAD_MOT_UNITS_PER_CDEG: i32 = 1000;
+const CDEG_PER_TURN: i32 = 36_000;
+const WHOLE_SECOND_MS: u32 = 1000;
 
 const BAD_RATE: &str = "not 100, 200, 500 or 1000";
 const BAD_SET: &str = "not 0, 1 or 2";
 
-/// The constellation set of a `GPS_GNSS` value; an unknown or missing value is the default, 0.
 pub fn constellations(value: Option<i32>) -> Constellations {
     match value {
         Some(1) => Constellations::GpsGal,
@@ -48,7 +42,6 @@ pub fn constellations(value: Option<i32>) -> Constellations {
     }
 }
 
-/// Refuses a fix interval faster than `set` allows, the text naming the period and the `GPS_GNSS` value.
 fn fits(ms: u16, set: Constellations) -> Result<(), &'static str> {
     if ms >= set.min_meas_rate_ms() {
         return Ok(());
@@ -60,7 +53,6 @@ fn fits(ms: u16, set: Constellations) -> Result<(), &'static str> {
     })
 }
 
-/// The store's validator for the GNSS receiver: the whole candidate.
 pub fn validate(candidate: &Candidate<'_>) -> Result<(), &'static str> {
     let ms = match candidate.i32(RATE_MS) {
         Some(v @ (100 | 200 | 500 | 1000)) => u16::try_from(v).map_err(|_| BAD_RATE)?,
@@ -75,7 +67,6 @@ pub fn validate(candidate: &Candidate<'_>) -> Result<(), &'static str> {
     fits(ms, set)
 }
 
-/// The stored `GPS_RATE_MS` as the fix interval to configure: the value when [`validate`] accepts it for a rate, otherwise its refusal.
 pub fn rate_ms(value: Option<i32>) -> Result<u16, &'static str> {
     match value {
         Some(v @ (100 | 200 | 500 | 1000)) => u16::try_from(v).map_err(|_| BAD_RATE),
@@ -83,7 +74,6 @@ pub fn rate_ms(value: Option<i32>) -> Result<u16, &'static str> {
     }
 }
 
-/// The stored pair as the fix interval and set to configure: [`rate_ms`] and [`constellations`], and the period must fit the set (a boot load runs no validator).
 pub fn rate_and_set(rate: Option<i32>, set: Option<i32>) -> Result<(u16, Constellations), &'static str> {
     let ms = rate_ms(rate)?;
     let set = constellations(set);
@@ -91,7 +81,6 @@ pub fn rate_and_set(rate: Option<i32>, set: Option<i32>) -> Result<(u16, Constel
     Ok((ms, set))
 }
 
-/// The driver's configuration for a fix interval and constellation set: its defaults (UBX only, NMEA off, one NAV-PVT per epoch, dynamic model 8, static hold off) with the measurement period `ms`, the set `set` and the baud scan starting at 115200, the target: after an FC reset with the receiver powered it already runs there, and a scan that starts at 9600 or 38400 would read its 115200 stream at the wrong rate (a framing-error `warn!` per byte in embassy-rp's UART interrupt).
 pub fn config(ms: u16, set: Constellations) -> Config {
     Config {
         meas_rate_ms: ms,
@@ -101,45 +90,25 @@ pub fn config(ms: u16, set: Constellations) -> Config {
     }
 }
 
-/// UTC time of day of a NAV-PVT: hour, minute and second as sent, `millis` the fraction of the second (`nano`) in whole milliseconds, a negative fraction (a few ns to us at the receiver's epoch alignment) taken as 0.
 fn utc_time(pvt: &Pvt) -> UtcTime {
     UtcTime {
         hour: pvt.hour,
         minute: pvt.min,
         second: pvt.sec,
-        millis: u16::try_from((pvt.nano.max(0) / 1_000_000).min(999)).unwrap_or(0),
+        millis: u16::try_from((pvt.nano.max(0) / NANOS_PER_MILLI).min(999)).unwrap_or(0),
     }
 }
 
-/// The `GnssReading` of one NAV-PVT, every field and its unit:
-///
-/// | field | value |
-/// |---|---|
-/// | `fix_type` (MAVLink numbering) | 3 if [`Pvt::is_3d_fix_ok`] (`fixType` 3, `gnssFixOK`, not `invalidLlh`), else 1 |
-/// | `lat_e7`, `lon_e7` (1e-7 deg) | `lat`, `lon`; `None` unless fix_type 3 |
-/// | `alt_mm` (mm, above mean sea level) | `hMSL` (not `height`, the ellipsoid height); `None` unless fix_type 3 |
-/// | `speed_mm_s` (mm/s) | `gSpeed` clamped to 0 or more; `None` unless fix_type 3 |
-/// | `course_cdeg` (0.01 deg) | `headMot` (1e-5 deg) / 1000, normalised to 0..35999; `None` unless fix_type 3 |
-/// | `sats_used` | `numSV`, whatever the fix (0 to 255) |
-/// | `hdop_x100`, `vdop_x100` | `None`: NAV-PVT carries `pDOP` only, which is not either of them |
-/// | `time` | UTC time of day when `valid` has validTime, `millis` from `nano` (`nano` below 0 is 0); else `None` |
-/// | `date` | UTC date when `valid` has validDate; else `None` |
-/// | `lat_std_mm`, `lon_std_mm` (mm, 1 sigma) | both `hAcc`, factor 1 (not hAcc / sqrt 2: as PX4 and ArduPilot); `None` unless fix_type 3 |
-/// | `alt_std_mm` (mm, 1 sigma) | `vAcc`; `None` unless fix_type 3 |
-/// | `vel_ned_mm_s` (mm/s) | `[velN, velE, velD]` (down positive); `None` unless fix_type 3 |
-///
-/// Without a 3D fix every position, velocity and accuracy field is `None`, whatever the receiver put in the message
-/// (fixType 2, 4, gnssFixOK 0 and invalidLlh 1 all give fix_type 1).
 pub fn reading(pvt: &Pvt) -> GnssReading {
     let fix = pvt.is_3d_fix_ok();
     GnssReading {
-        fix_type: if fix { 3 } else { 1 },
+        fix_type: if fix { MAVLINK_FIX_TYPE_3D } else { MAVLINK_FIX_TYPE_NO_FIX },
         lat_e7: fix.then_some(pvt.lat),
         lon_e7: fix.then_some(pvt.lon),
         alt_mm: fix.then_some(pvt.h_msl),
         speed_mm_s: fix.then(|| u32::try_from(pvt.g_speed.max(0)).unwrap_or(0)),
         course_cdeg: fix.then(|| {
-            u16::try_from((pvt.head_mot / 1000).rem_euclid(36_000)).unwrap_or(0)
+            u16::try_from((pvt.head_mot / HEAD_MOT_UNITS_PER_CDEG).rem_euclid(CDEG_PER_TURN)).unwrap_or(0)
         }),
         sats_used: Some(pvt.num_sv),
         hdop_x100: None,
@@ -157,24 +126,17 @@ pub fn reading(pvt: &Pvt) -> GnssReading {
     }
 }
 
-/// The wait from a failed configuration to the next try, ms.
 pub const CONFIGURE_RETRY_MS: u64 = 5000;
 
-/// What a finished configuration reports to the link.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RetryReport {
-    /// Nothing: a first try that succeeded, or a retry that failed again.
     Quiet,
-    /// The failure of a first try (start, restart or a parameter write): the WARNING.
     Warn,
-    /// A retry succeeded.
     Applied {
-        /// The number of the try that succeeded (2 or more).
         tries: u32,
     },
 }
 
-/// The retry schedule of the configuration: a failed configure is run again [`CONFIGURE_RETRY_MS`] after the failure, until a try succeeds.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Retry {
     tries: u32,
@@ -182,7 +144,6 @@ pub struct Retry {
 }
 
 impl Retry {
-    /// A configuration begins: a retry this schedule called for (`retry`), or a first try (start, restart, parameter write), which starts a new count.
     pub fn begin(&mut self, retry: bool) -> u32 {
         if !retry {
             self.tries = 0;
@@ -192,7 +153,6 @@ impl Retry {
         self.tries
     }
 
-    /// The configuration that [`Retry::begin`] began ended at `now_ms`; `ok` when the driver's configure succeeded.
     pub fn end(&mut self, ok: bool, now_ms: u64) -> RetryReport {
         if ok {
             self.due_ms = None;
@@ -209,49 +169,39 @@ impl Retry {
         }
     }
 
-    /// Whether a retry is due at `now_ms`.
     pub fn due(&self, now_ms: u64) -> bool {
         self.due_ms.is_some_and(|t| now_ms >= t)
     }
 }
 
-/// An edge older than this is not the one of a fix's second: 1 s, us.
 pub const PPS_MAX_AGE_US: u64 = 1_000_000;
 
-/// One fix paired with its PPS edge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PpsPair {
-    /// Board time of the PPS edge, us.
     pub edge_us: u64,
-    /// Board time of the fix (the sample's `t_us`) minus `edge_us`, us.
     pub latency_us: i32,
-    /// PPS edges seen so far.
     pub pulses: u32,
-    /// Edges that met no whole-second fix plus whole-second fixes that met no fresh edge, so far.
     pub unpaired: u32,
 }
 
-/// Pairs the PPS edge of each second with the whole-second NAV-PVT fix (iTOW a multiple of 1000 ms, whose time of validity is the edge) and keeps the latency figures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LatestEdge {
+    board_us: u64,
+    used_by_a_fix: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Pps {
-    /// The latest edge and whether a fix has used it.
-    edge: Option<(u64, bool)>,
-    /// Edges counted.
+    edge: Option<LatestEdge>,
     pub pulses: u32,
-    /// Fixes paired.
     pub paired: u32,
-    /// Unpaired edges plus whole-second fixes without a fresh edge.
     pub unpaired: u32,
-    /// The latest latency, us (0 before the first pairing).
     pub last_us: i32,
-    /// The smallest latency, us.
     pub min_us: i32,
-    /// The largest latency, us.
     pub max_us: i32,
 }
 
 impl Pps {
-    /// No edge, nothing counted.
     pub const ZERO: Self = Self {
         edge: None,
         pulses: 0,
@@ -262,25 +212,25 @@ impl Pps {
         max_us: 0,
     };
 
-    /// A PPS edge at board time `t_us`; the previous edge, if no fix used it, is unpaired.
     pub fn edge(&mut self, t_us: u64) {
-        if matches!(self.edge, Some((_, false))) {
+        if matches!(self.edge, Some(LatestEdge { used_by_a_fix: false, .. })) {
             self.unpaired = self.unpaired.saturating_add(1);
         }
-        self.edge = Some((t_us, false));
+        self.edge = Some(LatestEdge { board_us: t_us, used_by_a_fix: false });
         self.pulses = self.pulses.saturating_add(1);
     }
 
-    /// A fix with GPS time of week `tow_ms`, published at board time `t_us`.
     pub fn fix(&mut self, tow_ms: u32, t_us: u64) -> Option<PpsPair> {
-        if !tow_ms.is_multiple_of(1000) {
+        if !tow_ms.is_multiple_of(WHOLE_SECOND_MS) {
             return None;
         }
-        let Some((edge_us, false)) = self.edge.filter(|&(e, _)| e <= t_us && t_us - e < PPS_MAX_AGE_US) else {
+        let Some(LatestEdge { board_us: edge_us, used_by_a_fix: false }) =
+            self.edge.filter(|e| e.board_us <= t_us && t_us - e.board_us < PPS_MAX_AGE_US)
+        else {
             self.unpaired = self.unpaired.saturating_add(1);
             return None;
         };
-        self.edge = Some((edge_us, true));
+        self.edge = Some(LatestEdge { board_us: edge_us, used_by_a_fix: true });
         let latency_us = i32::try_from(t_us - edge_us).unwrap_or(i32::MAX);
         self.last_us = latency_us;
         self.min_us = if self.paired == 0 { latency_us } else { self.min_us.min(latency_us) };
@@ -301,13 +251,12 @@ mod tests {
     use fw_core::params::Params;
     use mavlink_device::{ParamError, ParamStore, ParamValue};
 
-    const ALLOWED: [u16; 4] = [100, 200, 500, 1000];
+    const ALLOWED: [u16; 4] = sam_m10q::config::MEAS_RATES_MS;
     const SETS: [Constellations; 3] = [
         Constellations::GpsGalBdsQzss,
         Constellations::GpsGal,
         Constellations::GpsGalGlo,
     ];
-    /// Index of `GPS_RATE_MS` and `GPS_GNSS` in the firmware's table.
     const RATE_AT: usize = 80;
     const SET_AT: usize = crate::COUNT - 1 - crate::flight::COUNT - crate::batt::FS_COUNT - crate::learn::COUNT;
 
@@ -318,7 +267,7 @@ mod tests {
     }
 
     #[test]
-    fn config_is_the_driver_default_with_the_stored_period_set_and_the_scan_from_115200() {
+    fn config_is_the_driver_default_with_the_stored_period_set_and_the_baud_scan_starting_at_the_115200_a_powered_receiver_already_runs_at() {
         for set in SETS {
             for ms in ALLOWED {
                 let c = config(ms, set);
@@ -357,9 +306,8 @@ mod tests {
         assert_eq!(config(200, Constellations::GpsGalBdsQzss).constellations, Config::default().constellations);
     }
 
-    /// Every set against every period: only 100 ms with GPS_GNSS 1 is allowed among the periods the limits cut.
     #[test]
-    fn the_validator_matrix_set_by_rate() {
+    fn the_validator_matrix_only_100_ms_with_gps_gnss_1_is_allowed_among_the_periods_the_limits_cut() {
         const NAMES: [&str; 3] = ["GPS_GNSS 0", "GPS_GNSS 1", "GPS_GNSS 2"];
         for (k, set) in SETS.iter().enumerate() {
             for ms in ALLOWED {
@@ -392,7 +340,6 @@ mod tests {
         assert_eq!(p.set(SET_AT as u16, ParamValue::I32(-1)), Err(ParamError::OutOfRange));
     }
 
-    /// `rate_ms` accepts exactly the periods the validator accepts with some set, over the whole range and beyond it.
     #[test]
     fn rate_ms_agrees_with_the_validator() {
         for v in 100..=1000 {
@@ -410,9 +357,8 @@ mod tests {
         }
     }
 
-    /// The boot sanitiser: an unknown or missing `GPS_GNSS` is the default; a stored pair that breaks a limit is refused.
     #[test]
-    fn the_boot_sanitiser() {
+    fn the_boot_sanitiser_defaults_an_unknown_gps_gnss_and_refuses_a_pair_that_breaks_a_limit() {
         assert_eq!(constellations(Some(0)), Constellations::GpsGalBdsQzss);
         assert_eq!(constellations(Some(1)), Constellations::GpsGal);
         assert_eq!(constellations(Some(2)), Constellations::GpsGalGlo);
@@ -428,7 +374,6 @@ mod tests {
         assert_eq!(rate_and_set(None, Some(1)), Err(BAD_RATE));
     }
 
-    /// A record saved before `GPS_GNSS` existed (every parameter but the last) loads with `GPS_GNSS` at its default.
     #[test]
     fn an_old_record_without_gps_gnss_loads_with_the_default() {
         use fw_core::record::{self, Boot, Entry, SECTOR_LEN};
@@ -462,8 +407,7 @@ mod tests {
         );
     }
 
-    /// A NAV-PVT of a good 3D fix with distinct values in every field the mapping reads.
-    fn pvt() -> Pvt {
+    fn good_3d_fix_with_distinct_field_values() -> Pvt {
         Pvt {
             itow: 123_456_789,
             year: 2026,
@@ -500,7 +444,7 @@ mod tests {
     #[test]
     fn a_valid_3d_fix_maps_every_field() {
         assert_eq!(
-            reading(&pvt()),
+            reading(&good_3d_fix_with_distinct_field_values()),
             GnssReading {
                 fix_type: 3,
                 lat_e7: Some(301_234_567),
@@ -521,7 +465,28 @@ mod tests {
         );
     }
 
-    /// Every way a NAV-PVT can fail to be a usable 3D fix gives fix_type 1 and nothing of position, velocity or accuracy.
+    #[test]
+    fn the_altitude_is_the_height_above_mean_sea_level_not_the_ellipsoid_height() {
+        let p = good_3d_fix_with_distinct_field_values();
+        assert_ne!(p.h_msl, p.height);
+        assert_eq!(reading(&p).alt_mm, Some(p.h_msl));
+    }
+
+    #[test]
+    fn latitude_and_longitude_sigma_are_both_h_acc_and_not_h_acc_over_root_2() {
+        let p = good_3d_fix_with_distinct_field_values();
+        let r = reading(&p);
+        assert_eq!((r.lat_std_mm, r.lon_std_mm), (Some(p.h_acc), Some(p.h_acc)));
+    }
+
+    #[test]
+    fn hdop_and_vdop_are_none_because_nav_pvt_carries_p_dop_only() {
+        let p = good_3d_fix_with_distinct_field_values();
+        assert_ne!(p.p_dop, 0);
+        let r = reading(&p);
+        assert_eq!((r.hdop_x100, r.vdop_x100), (None, None));
+    }
+
     #[test]
     fn a_pvt_that_is_not_a_usable_3d_fix_has_no_position_velocity_or_accuracy() {
         type Edit = fn(&mut Pvt);
@@ -534,7 +499,7 @@ mod tests {
             ("fixType 5 (time only)", |p| p.fix_type = 5),
         ];
         for (name, edit) in controls {
-            let mut p = pvt();
+            let mut p = good_3d_fix_with_distinct_field_values();
             edit(&mut p);
             let r = reading(&p);
             assert_eq!(r.fix_type, 1, "{name}");
@@ -555,8 +520,8 @@ mod tests {
     }
 
     #[test]
-    fn time_and_date_follow_their_own_valid_bits() {
-        let mut p = pvt();
+    fn time_and_date_follow_their_own_valid_bits_and_a_negative_nano_from_epoch_alignment_is_0_ms() {
+        let mut p = good_3d_fix_with_distinct_field_values();
         p.valid = Pvt::VALID_DATE;
         let r = reading(&p);
         assert_eq!((r.time, r.date.is_some()), (None, true));
@@ -575,7 +540,7 @@ mod tests {
 
     #[test]
     fn speed_is_clamped_and_the_course_is_normalised() {
-        let mut p = pvt();
+        let mut p = good_3d_fix_with_distinct_field_values();
         p.g_speed = -5;
         assert_eq!(reading(&p).speed_mm_s, Some(0));
         p.g_speed = i32::MAX;

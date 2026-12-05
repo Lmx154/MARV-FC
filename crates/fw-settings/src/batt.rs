@@ -1,49 +1,33 @@
-//! The battery monitor's parameters and the pure rule that turns them into the `adc-battery`
-//! crate's configuration.
-//!
-//! All three are applied in software to the next sample (`Live`): the device task reads them for
-//! every sample, there is no chip to configure.
-
 use adc_battery::{AdcConfig, BatteryConfig, CurrentInput, VoltageInput};
 use fw_core::params::{Apply, ParamDef};
 use mavlink_device::marv::MarvDevice;
 
 const DEVICE: u8 = MarvDevice::MARV_DEVICE_BATT as u8;
 
-/// Gain on the battery voltage, 1.0 = the divider's nominal ratio (100k / 10k) and a 3.3 V reference; the crate's `gain_ppm` is `(scale - 1) * 1e6`.
 pub const V_SCALE: &str = "BATT_V_SCALE";
-/// Volts at the ADC pin per ampere of the ESC's current output (the crate's `microvolts_per_amp` / 1e6).
 pub const A_SCALE: &str = "BATT_A_SCALE";
-/// Volts at the ADC pin with no current (the crate's `zero_uv` / 1e6), subtracted before the scale.
 pub const A_OFFSET: &str = "BATT_A_OFFSET";
 
-/// The number of battery parameters.
 pub const COUNT: usize = 3;
 
-/// Cells in series of the pack; 0 turns the low-battery monitor off.
 pub const CELLS: &str = "BATT_CELLS";
-/// LOW threshold per cell, V.
 pub const LOW_CELL: &str = "BATT_LOW_CELL";
-/// CRITICAL threshold per cell, V.
 pub const CRT_CELL: &str = "BATT_CRT_CELL";
-/// Seconds the voltage must stay below a level before it is reached; 0 turns the monitor off.
 pub const LOW_TIMER: &str = "BATT_LOW_TIMER";
-/// What CRITICAL does: 0 warns, 1 descends (the flight core's descent, off by default).
 pub const FS_CRT_ACT: &str = "BATT_FS_CRT_ACT";
 
-/// The number of low-battery monitor parameters.
 pub const FS_COUNT: usize = 5;
 
-/// Where [`FS_TABLE`] starts in `fw_settings::TABLE`: appended, before the learner's `crate::learn::TABLE`.
 pub const FS_AT: usize = crate::COUNT - crate::learn::COUNT - FS_COUNT;
-/// The battery monitor's parameter table; the defaults are the `adc-battery` crate's configuration (no gain correction, 20 000 uV/A placeholder, zero at 0 V).
+
+const A_SCALE_PLACEHOLDER_V_PER_A: f32 = 0.02;
+
 pub static TABLE: [ParamDef; COUNT] = [
     ParamDef::f32(V_SCALE, DEVICE, 1.0, 0.1, 10.0, Apply::Live),
-    ParamDef::f32(A_SCALE, DEVICE, 0.02, 0.0, 10.0, Apply::Live),
+    ParamDef::f32(A_SCALE, DEVICE, A_SCALE_PLACEHOLDER_V_PER_A, 0.0, 10.0, Apply::Live),
     ParamDef::f32(A_OFFSET, DEVICE, 0.0, -3.3, 3.3, Apply::Live),
 ];
 
-/// The low-battery monitor's parameters, appended last, all device BATT and `Live` (core 0 reads them at 10 Hz).
 pub static FS_TABLE: [ParamDef; FS_COUNT] = [
     ParamDef::i32(CELLS, DEVICE, 4, 0, 12, Apply::Live),
     ParamDef::f32(LOW_CELL, DEVICE, 3.6, 3.0, 4.2, Apply::Live),
@@ -52,7 +36,6 @@ pub static FS_TABLE: [ParamDef; FS_COUNT] = [
     ParamDef::i32(FS_CRT_ACT, DEVICE, 0, 0, 1, Apply::Live),
 ];
 
-/// The monitor's settings from a view of the parameters (`get_i32` and `get_f32` return the value of a name); a value that cannot be read is the table's default.
 pub fn monitor_config(
     get_i32: impl Fn(&str) -> Option<i32>,
     get_f32: impl Fn(&str) -> Option<f32>,
@@ -67,11 +50,9 @@ pub fn monitor_config(
     }
 }
 
-/// The battery divider on this board: 100k on top, 10k at the bottom.
 const R_TOP_OHM: u32 = 100_000;
 const R_BOTTOM_OHM: u32 = 10_000;
 
-/// `x` rounded to the nearest integer, halves away from zero (`core` has no `f32::round`); values outside the range of `i32` saturate.
 fn round(x: f32) -> i32 {
     if x >= 0.0 {
         (x + 0.5) as i32
@@ -80,7 +61,6 @@ fn round(x: f32) -> i32 {
     }
 }
 
-/// The crate's whole configuration from a view of the parameters (`get` returns the `F32` value of a name), or the reason a value is missing.
 pub fn settings_to_config(
     get: impl Fn(&str) -> Option<f32>,
 ) -> Result<BatteryConfig, &'static str> {
@@ -148,6 +128,18 @@ mod tests {
     }
 
     #[test]
+    fn round_takes_halves_away_from_zero_and_saturates_at_plus_and_minus_i32_max() {
+        assert_eq!(round(0.5), 1);
+        assert_eq!(round(-0.5), -1);
+        assert_eq!(round(2.5), 3);
+        assert_eq!(round(-2.5), -3);
+        assert_eq!(round(0.49), 0);
+        assert_eq!(round(-0.49), 0);
+        assert_eq!(round(1.0e20), i32::MAX);
+        assert_eq!(round(-1.0e20), -i32::MAX);
+    }
+
+    #[test]
     fn current_scale_and_offset_are_volts() {
         let c = with(A_SCALE, 0.04).current;
         assert_eq!(c.microvolts_per_amp, 40_000);
@@ -160,9 +152,8 @@ mod tests {
         assert_eq!(with(A_OFFSET, -0.5).current.zero_uv, -500_000);
     }
 
-    /// The monitor's five parameters are at `FS_AT` with their defaults and ranges; the range is the whole validator; the table's defaults are the monitor's `Config::DEFAULT`.
     #[test]
-    fn the_monitor_parameters_are_appended_last_with_the_amendments_numbers() {
+    fn the_monitor_parameters_sit_at_fs_at_with_the_monitors_defaults_and_the_range_is_the_whole_validator() {
         use mavlink_device::{ParamError, ParamValue::{F32, I32}};
         let expected = [
             ("BATT_CELLS", I32(4), I32(0), I32(12)),
