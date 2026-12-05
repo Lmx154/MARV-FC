@@ -37,7 +37,7 @@ const NOTICE_DEPTH: usize = 4;
 #[derive(Clone, Copy, PartialEq, Eq, defmt::Format)]
 pub enum Source {
     Hardware,
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "the hardware-in-the-loop source is not constructed by the firmware yet")]
     Hil,
 }
 
