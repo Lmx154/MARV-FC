@@ -14,3 +14,6 @@ atomic-waker = "1.1.2"
 # Pinned to a commit of mavlink-device `main`; to take a newer one change `rev` and run
 # `cargo update -p mavlink-device`.
 mavlink-device = { git = "https://github.com/Lmx154/mavlink-device.git", rev = "d1ac8e615c40e172be5dcb2087eb6edffea0a777" }
+
+[lints]
+workspace = true

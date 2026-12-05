@@ -696,7 +696,7 @@ async fn mounted(
     );
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "the log writer's state is passed as separate borrows")]
 async fn logging(
     fs: &Fs<'_, '_>,
     part: Partition,
@@ -1435,7 +1435,7 @@ async fn clean_up(
     row: &mut Row,
     w: &mut LogState,
 ) -> Result<bool, ErrorKind> {
-    #[allow(unused_mut)]
+    #[allow(unused_mut, reason = "mutated only when an inject-log-* feature is on")]
     let mut volume_bytes = u64::from(part.blocks) * 512;
     #[cfg(any(feature = "inject-log-small-volume", feature = "inject-log-delete-big"))]
     if !core::mem::replace(&mut w.pretend_told, true) {

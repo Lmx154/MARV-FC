@@ -7,7 +7,7 @@
 //! The caller supplies time, the gate's command levels, the eRPM already converted to rad/s with its time stamp, the pack
 //! voltage and the flight-state flags. Units: rad/s, V, us, N.
 
-#![allow(missing_docs, clippy::indexing_slicing)] // fixed-size arrays; every index is bounded by KNOTS, 4 or HIST
+#![allow(missing_docs, clippy::indexing_slicing, reason = "fixed-size arrays; every index is bounded by KNOTS, 4 or HIST")]
 
 /// Knots over command levels 0..=2000.
 pub const KNOTS: usize = 17;
@@ -332,7 +332,7 @@ impl Learner {
         self.hist_head = (self.hist_head + 1) % HIST;
         self.hist_n = (self.hist_n + 1).min(HIST);
         let fresh = |m: usize| now.saturating_sub(inp.omega_t_us[m]) < ERPM_FRESH_US && inp.omega[m] > 0.0;
-        #[expect(clippy::needless_range_loop)]
+        #[expect(clippy::needless_range_loop, reason = "the index also selects the sibling arrays `omega_t_us`, `omega` and `cmd`")]
         for m in 0..4 {
             let c = inp.cmd[m];
             if c == 0 || !inp.volts_valid || !fresh(m) {

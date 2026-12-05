@@ -936,7 +936,7 @@ pub fn encode_rcl(out: &mut [u8], time_us: u64, d: &Rcl) -> usize {
 
 /// LRN: by line the predicted and measured speed of the latest learned sample (rad/s), the highest covered level (-1:
 /// none), the plateau bits, the shadow K_F and the pack voltage used (0: paused). 60 bytes.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "one argument per field of the record")]
 pub fn encode_lrn(
     out: &mut [u8],
     time_us: u64,

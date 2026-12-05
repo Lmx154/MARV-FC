@@ -7,7 +7,7 @@
 //! macro that declares `ring`, a ready ring of `N` bytes whose `take_producer` and
 //! `take_consumer` return the handles (the external ring is bound there). The tests use only the
 //! API the two rings share.
-#![allow(unsafe_code)]
+#![allow(unsafe_code, reason = "test-only: binds the external ring to a host buffer")]
 
 use std::collections::VecDeque;
 use std::vec::Vec;

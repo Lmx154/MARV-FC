@@ -1,1 +1,5 @@
 too-many-arguments-threshold = 8
+disallowed-methods = [
+    { path = "embassy_rp::flash::Flash::blocking_erase", reason = "flash erase has one door: settings::guarded" },
+    { path = "embassy_rp::flash::Flash::blocking_write", reason = "flash program has one door: settings::guarded" },
+]

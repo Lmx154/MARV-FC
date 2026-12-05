@@ -186,8 +186,7 @@ impl Notch {
                     continue;
                 };
                 let fc = h as f32 * f;
-                // `f32::clamp` with bounds that are not constants keeps its panic (tools/check-ram-code.py).
-                #[expect(clippy::manual_clamp)]
+                #[expect(clippy::manual_clamp, reason = "`f32::clamp` with bounds that are not constants keeps its panic (tools/check-ram-code.py)")]
                 let w = ((fc - self.min_hz) / self.fade_hz).max(0.0).min(1.0);
                 let (s, co) = if fc >= self.max_hz {
                     self.hi_trig

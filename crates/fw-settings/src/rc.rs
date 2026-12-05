@@ -73,7 +73,7 @@ const CH: [[ParamDef; PER_CHANNEL]; CHANNELS] = [
 /// The RC parameter table: for channels 1 to 8 MIN, TRIM, MAX, REVERSED, DZ, then the four function maps.
 pub static TABLE: [ParamDef; COUNT] = build();
 
-#[allow(clippy::indexing_slicing)] // the loops run exactly over the sources' lengths
+#[allow(clippy::indexing_slicing, reason = "the loops run exactly over the sources' lengths")]
 const fn build() -> [ParamDef; COUNT] {
     let mut out = [CH[0][0]; COUNT];
     let mut n = 0;
@@ -252,7 +252,7 @@ pub fn angle(pwm: u16, ch: &Channel) -> f32 {
     if ch.max <= ch.min {
         return 0.0;
     }
-    #[allow(clippy::manual_clamp)]
+    #[allow(clippy::manual_clamp, reason = "not `clamp`: it panics when MIN is above MAX")]
     let r = i32::from(pwm).max(ch.min).min(ch.max);
     let hi = ch.trim + ch.dz;
     let lo = ch.trim - ch.dz;
@@ -272,7 +272,7 @@ pub fn range(pwm: u16, ch: &Channel) -> f32 {
     if ch.max <= ch.min {
         return 0.0;
     }
-    #[allow(clippy::manual_clamp)] // not `clamp`: it panics when MIN is above MAX
+    #[allow(clippy::manual_clamp, reason = "not `clamp`: it panics when MIN is above MAX")]
     let mut r = i32::from(pwm).max(ch.min).min(ch.max);
     if ch.reversed {
         r = ch.max - (r - ch.min);

@@ -71,7 +71,7 @@
 //! [`Seqlock`] writer uses no read-modify-write at all. The handle takes (`take_writer`,
 //! `take_reader`) use `swap(true, Relaxed)`: only the uniqueness of the winner matters, no data
 //! is published through those flags.
-#![allow(unsafe_code)]
+#![allow(unsafe_code, reason = "the lock-free cells: `UnsafeCell` access, each use with its SAFETY comment")]
 
 use core::cell::UnsafeCell;
 use core::future::poll_fn;

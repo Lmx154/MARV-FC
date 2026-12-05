@@ -42,7 +42,7 @@ pub static TABLE: [ParamDef; COUNT] = [
 ];
 
 /// The definition of gain `i` of `GAIN_NAMES`: `F32`, device 0, `Live`; the default is the field of `Tuning::DEFAULT` and the range is `Gains::MIN` to `Gains::MAX`, so the table has no number of its own.
-#[allow(clippy::indexing_slicing)] // `i` is a literal below `GAIN_COUNT`; the table's length is checked by its type
+#[allow(clippy::indexing_slicing, reason = "`i` is a literal below `GAIN_COUNT`; the table's length is checked by its type")]
 const fn gain(i: usize) -> ParamDef {
     const DEFAULT: Gains = Gains::of(&Tuning::DEFAULT);
     ParamDef::f32(GAIN_NAMES[i], 0, DEFAULT.0[i], Gains::MIN.0[i], Gains::MAX.0[i], Apply::Live)

@@ -74,7 +74,7 @@ pub fn reset_device_settings<const N: usize>(params: &mut Params<N>, device: u8)
     n
 }
 
-#[allow(clippy::indexing_slicing)] // the loops run exactly over each source table's length
+#[allow(clippy::indexing_slicing, reason = "the loops run exactly over each source table's length")]
 const fn concat() -> [ParamDef; COUNT] {
     let mut out = [baro::TABLE[0]; COUNT];
     let mut n = 0;

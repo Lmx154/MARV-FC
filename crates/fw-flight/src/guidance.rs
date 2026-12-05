@@ -260,7 +260,7 @@ impl LegGuidance {
 
     /// One step of `dt_s` seconds. `position_m` is the vehicle's NED position, `valid` its NE flag; `lead_ok` lets the
     /// vertical carrot move (the lead cap, from the wiring).
-    #[allow(clippy::manual_clamp)] // not `clamp`: flight-core code, no panic path
+    #[allow(clippy::manual_clamp, reason = "not `clamp`: flight-core code, no panic path")]
     pub fn step(&mut self, dt_s: f32, position_m: [f32; 3], valid: bool, lead_ok: bool) -> LegOut {
         let dt = if dt_s.is_finite() && dt_s > 0.0 { dt_s } else { 0.0 };
         let [pn, pe, pd] = position_m;
@@ -408,7 +408,7 @@ impl LegGuidance {
         if radius_m.is_finite() { radius_m.min(cap).max(0.0) } else { 0.0 }
     }
 
-    #[allow(clippy::manual_clamp)] // not `clamp`: flight-core code, no panic path
+    #[allow(clippy::manual_clamp, reason = "not `clamp`: flight-core code, no panic path")]
     fn cruise(speed_ms: f32) -> f32 {
         if speed_ms.is_finite() { speed_ms.max(0.0).min(LEG_SPEED_MAX_MS) } else { 0.0 }
     }

@@ -47,7 +47,7 @@
 //! once at boot), as `LogRing`'s storage is zeroed. The contents of a grant are still not defined
 //! until written (stale bytes of an earlier lap): callers treat them as write-only, as
 //! `LogRing`'s documentation says; the encoders in `dflog` do.
-#![allow(unsafe_code)]
+#![allow(unsafe_code, reason = "the external-memory ring: raw buffer access, each use with its SAFETY comment")]
 
 use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;

@@ -62,7 +62,7 @@ pub struct LogFields {
 }
 
 /// The ESC record's fields from `status`; `since_us` is the time of the previous ESC record. Pure.
-#[expect(clippy::indexing_slicing)]
+#[expect(clippy::indexing_slicing, reason = "the arrays have 4 entries and every index is below 4")]
 pub fn log_fields(status: &EscStatus, since_us: u64) -> LogFields {
     let mut f = LogFields {
         erpm: [0; LINES],

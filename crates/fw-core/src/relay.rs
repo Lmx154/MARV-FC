@@ -221,7 +221,7 @@ mod tests {
 
     /// The board's collector relays into an `ExtLogRing` (PSRAM): same records, same order, the destination counts what does not fit, and the source is consumed all the same.
     #[test]
-    #[allow(unsafe_code)] // `PsramReady::new`: a host test has no PSRAM to wait for.
+    #[allow(unsafe_code, reason = "`PsramReady::new`: a host test has no PSRAM to wait for")]
     fn relay_with_an_external_ring_destination_copies_whole_records_and_counts_drops() {
         use crate::extring::{ExtLogRing, PsramBuf, PsramReady};
         let src_ring: LogRing<256> = LogRing::new();

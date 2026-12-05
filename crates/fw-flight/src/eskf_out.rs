@@ -23,7 +23,7 @@
 //!   later) takes out what the copy left. At rest, where alignment happens, that is nothing.
 
 // Fixed-size arrays only; every index is a loop bound or a constant below the array length.
-#![allow(clippy::indexing_slicing, clippy::needless_range_loop)]
+#![allow(clippy::indexing_slicing, clippy::needless_range_loop, reason = "fixed-size filter arrays indexed by constants and bounded loops")]
 
 use crate::eskf::{Eskf, EskfN, Reset};
 #[cfg(test)]
@@ -284,7 +284,7 @@ impl Predictor {
         if dq[0] < 0.0 {
             dq = dq.map(|x| -x);
         }
-        #[allow(unused_mut)]
+        #[allow(unused_mut, reason = "mutated only under cfg(test)")]
         let mut e_th = [2.0 * dq[1], 2.0 * dq[2], 2.0 * dq[3]];
         #[cfg(test)]
         if FLIP_ATT.get() {

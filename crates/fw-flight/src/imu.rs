@@ -107,7 +107,7 @@ pub enum VerifyError {
 }
 
 /// `DeviceAdapter`: every method except [`data_ready`](Self::data_ready) may use the bus and is always awaited to completion; `Ok` from `start`, `recover` or `restart` only says the bus and device answer, success needs one fresh sample.
-#[allow(async_fn_in_trait)]
+#[allow(async_fn_in_trait, reason = "the adapter is implemented and awaited on one core; no `Send` bound is wanted")]
 pub trait ImuAdapter {
     /// Waits for the data-ready edge. No bus traffic: it may be dropped at any await.
     async fn data_ready(&mut self);

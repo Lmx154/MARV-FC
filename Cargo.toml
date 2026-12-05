@@ -228,3 +228,10 @@ opt-level = 3
 # block-device-adapters uses, also for pio-sdmmc (its trait text is that of crates.io 0.2.0).
 [patch.crates-io]
 block-device-driver = { git = "https://github.com/MabezDev/embedded-fatfs", rev = "7961cd4eb64de51818d8cdda991713784fa98366" }
+
+[workspace.lints.clippy]
+allow_attributes_without_reason = "deny"
+disallowed_methods = "deny"
+
+[lints]
+workspace = true

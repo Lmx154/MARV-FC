@@ -34,6 +34,9 @@ interrupt-save gate).
   arch, each feature built alone:
   ram-negative, rodata-negative, psram-negative  tools/check-ram-code.py exits 1
   save-irq-negative                              tools/stack-chain.py --gate-arch exits nonzero naming S4 and settings::save
+  full run only, no build:
+  lint-contracts     cargo clippy --release --example lint_negative exits 101 naming allow_attributes_without_reason and
+                     disallowed_methods (a suppression without a reason, a flash erase and program outside the guard)
   then (also on failure) the default ELF is built again, so the release ELF is never left a negative-control build
 Nothing is flashed. Exit 0 only if every step gave the required result.
 USAGE
@@ -206,6 +209,18 @@ if [ "$negative" -eq 1 ] && [ "$selector" != res ]; then
             { [ "$status" -eq 1 ] && [ "$named" -eq 0 ]; } || fail "negative control $feature did not fail its tool"
         fi
     done
+fi
+if [ "$negative" -eq 1 ] && [ -z "$selector" ]; then
+    echo "== negative control: lint-contracts"
+    cargo clippy --release --example lint_negative -- -D warnings >"$work/check-lint-contracts.log" 2>&1
+    status=$?
+    named=0
+    for lint in allow-attributes-without-reason disallowed-methods; do
+        grep -q "requested on the command line with \`-D clippy::$lint\`" "$work/check-lint-contracts.log" || named=1
+    done
+    grep -E '^error: (`allow` attribute without|use of a disallowed)' "$work/check-lint-contracts.log"
+    echo "negative lint-contracts: clippy on examples/lint_negative.rs exit $status (101 required), names allow_attributes_without_reason and disallowed_methods: $([ "$named" -eq 0 ] && echo yes || echo no)"
+    { [ "$status" -eq 101 ] && [ "$named" -eq 0 ]; } || fail "negative control lint-contracts passed clippy"
 fi
 restore_default || fail "restore build"
 echo "check: all steps passed"

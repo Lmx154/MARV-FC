@@ -7,7 +7,7 @@
 //! Jobs: [`nominal_step`] on every IMU sample; [`covariance_predict`] (the
 //! structured P <- F P F^T + Q; [`covariance_predict_dense`] is the naive dense form, for comparison);
 //! one scalar fusion, [`fuse`] (dense H row) or [`fuse_position`] (H has a single 1).
-#![allow(clippy::indexing_slicing, clippy::needless_range_loop)]
+#![allow(clippy::indexing_slicing, clippy::needless_range_loop, reason = "fixed-size filter arrays indexed by constants and bounded loops")]
 
 use fw_core::calib::GRAVITY_MSS;
 use libm::{cosf, sinf, sqrtf};

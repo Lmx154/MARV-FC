@@ -23,7 +23,7 @@ use crate::device::{
 const AFTER: Duration = Duration::from_secs(5);
 const TRANSIENT_FAILURES: u8 = 4;
 const PERSISTENT: bool = cfg!(feature = "inject-baro-persistent");
-#[allow(dead_code)] // unused when only the magnetometer's injection is on
+#[allow(dead_code, reason = "unused when only the magnetometer's injection is on")]
 const UNTIL_RESTART: bool = cfg!(feature = "inject-baro-fail-until-restart");
 const TRANSIENT: bool = cfg!(feature = "inject-baro-transient");
 const MISSED_EDGE: bool = cfg!(feature = "inject-baro-missed-edge");
@@ -61,12 +61,12 @@ pub struct Inject<A> {
 }
 
 impl<A: DeviceAdapter> Inject<A> {
-    #[allow(dead_code)] // unused when only the magnetometer's injection is on
+    #[allow(dead_code, reason = "unused when only the magnetometer's injection is on")]
     pub fn new(inner: A) -> Self {
         Self::build(inner, &BARO, UNTIL_RESTART)
     }
 
-    #[allow(dead_code)] // unused when only the barometer's injection is on
+    #[allow(dead_code, reason = "unused when only the barometer's injection is on")]
     pub fn new_mag(inner: A) -> Self {
         Self::build(inner, &MAG, true)
     }

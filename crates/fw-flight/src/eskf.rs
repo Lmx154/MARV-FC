@@ -56,7 +56,7 @@
 //!   nav_gps_delay_us) is older than the IMU ring's span, now - nav_buffer_us, is dropped and counted
 //!   ([`EskfStats::stale`]).
 // Fixed-size arrays only; every index is a loop bound or a constant below the array length.
-#![allow(clippy::indexing_slicing, clippy::needless_range_loop)]
+#![allow(clippy::indexing_slicing, clippy::needless_range_loop, reason = "fixed-size filter arrays indexed by constants and bounded loops")]
 
 use crate::eskf_n0::{
     self as n0, ACCEL_BIAS, ATT, Cov, GYRO_BIAS, N, Noise, Nominal, POS, VEL, rotation,
@@ -442,7 +442,7 @@ pub struct EskfN<const R: usize> {
     /// The time of the sample whose nominal state [`EskfN::snapshot`] is to keep.
     snap_req: Option<u64>,
     /// That sample's time and nominal q, v, p right after its integration, in the step it was integrated.
-    #[expect(clippy::type_complexity)]
+    #[expect(clippy::type_complexity, reason = "the snapshot is the time and three nominal vectors")]
     snap: Option<(u64, [f32; 4], [f32; 3], [f32; 3])>,
     /// The reset of this step's job, if it was one.
     reset: Option<Reset>,
@@ -716,7 +716,7 @@ impl<const R: usize> EskfN<R> {
 
     /// The requested sample's time and nominal q, v, p right after its nominal step, in the `update` that integrated it;
     /// none in every other step (with a repeated timestamp, the last integrated in the step).
-    #[expect(clippy::type_complexity)]
+    #[expect(clippy::type_complexity, reason = "the snapshot is the time and three nominal vectors")]
     pub fn snapshot(&self) -> Option<(u64, [f32; 4], [f32; 3], [f32; 3])> {
         self.snap
     }
@@ -4077,7 +4077,7 @@ pub(crate) mod tests {
     }
 
     /// What `update` does to the nominal state before its job, rebuilt with N0's nominal step only: the state just before the job, the state right after the sample at `req`, and the number of samples integrated.
-    #[allow(clippy::type_complexity)]
+    #[allow(clippy::type_complexity, reason = "a test helper returning the three nominal-state tuples")]
     fn g1_after_integration<const R: usize>(pre: &EskfN<R>, s: &Sensors, req: Option<u64>) -> (([f32; 4], [f32; 3], [f32; 3]), Option<(u64, [f32; 4], [f32; 3], [f32; 3])>, usize) {
         let now = s.imu1.t_us;
         let r = &s.imu1.reading;

@@ -38,3 +38,6 @@ restart-bench = []
 
 [package.metadata.marv]
 forbidden-deps = ["embassy-time", "embassy-sync", "defmt"]
+
+[lints]
+workspace = true

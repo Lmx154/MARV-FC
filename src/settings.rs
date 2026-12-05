@@ -113,6 +113,7 @@ enum Op<'a> {
 
 /// THE one path to a flash erase or program: refuses (a `[FAIL]` line and an error, no flash
 /// access) any range that is empty or not inside `REGION_START..REGION_END`.
+#[expect(clippy::disallowed_methods, reason = "the one door to a flash erase or program: every range is checked against the settings region first")]
 fn guarded(flash: &mut Chip, op: Op<'_>) -> Result<(), &'static str> {
     let (what, from, to) = match op {
         Op::Erase { from, to } => ("erase", from, to),
