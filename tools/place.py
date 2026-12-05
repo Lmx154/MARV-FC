@@ -360,13 +360,14 @@ def main():
         print(f"    {size:6d} {sec[:120]}")
     bad = []
     if uncovered:
-        bad.append(f"{len(uncovered)} closure input sections ({sum(s for s, _ in uncovered)} B) match no line: they are in flash")
+        bad.append((f"{len(uncovered)} closure input sections ({sum(s for s, _ in uncovered)} B) match no line: they are in flash",
+                    f"{uncovered[0][1][:120]} vs {os.path.basename(manifest)}, {os.path.basename(opts['--keep'])}"))
     if stale:
-        bad.append(f"{len(stale)} sram-keep.x lines match no input section (stale)")
+        bad.append((f"{len(stale)} sram-keep.x lines match no input section (stale)", f"{stale[0][:120]} in {os.path.basename(opts['--keep'])}"))
     if over_b > OVER_MAX:
-        bad.append(f"over-capture {over_b} B > {OVER_MAX} B")
+        bad.append((f"over-capture {over_b} B > {OVER_MAX} B", f"{max(over)[1][:120]} in {os.path.basename(manifest)}"))
     if have != sorted(set(have)):
-        bad.append("the manifest is not sorted and unique")
+        bad.append(("the manifest is not sorted and unique", os.path.basename(manifest)))
 
     # The constants, by archive.
     rlines = read_rodata(opts["--rodata"])
@@ -386,18 +387,21 @@ def main():
           f"in flash {merged[False]} B; reached merged constants {len(refs)}; on the wrong side {len(wrong)}")
     main_r = [p for p in rlines if p not in KEPT]
     if missing:
-        bad.append(f"{len(missing)} archives of the closures have no line in {os.path.basename(opts['--rodata'])}: their constants are in flash")
+        bad.append((f"{len(missing)} archives of the closures have no line in {os.path.basename(opts['--rodata'])}: their constants are in flash",
+                    f"{missing[0]} in {os.path.basename(opts['--rodata'])}"))
     if extra_b > OVER_MAX:
-        bad.append(f"the rodata lines name archives outside the set with {extra_b} B > {OVER_MAX} B of constants")
+        bad.append((f"the rodata lines name archives outside the set with {extra_b} B > {OVER_MAX} B of constants",
+                    f"{extra[0]} in {os.path.basename(opts['--rodata'])}"))
     if wrong:
-        bad.append(f"{len(wrong)} .rodata input sections on the wrong side of .ram_text (the lines and the link disagree)")
+        bad.append((f"{len(wrong)} .rodata input sections on the wrong side of .ram_text (the lines and the link disagree)",
+                    f"{wrong[0][1].rsplit('/', 1)[-1]} in {map_path}"))
     if main_r != sorted(set(main_r)) or len(rlines) != len(set(rlines)):
-        bad.append(f"{os.path.basename(opts['--rodata'])} is not sorted and unique")
+        bad.append((f"{os.path.basename(opts['--rodata'])} is not sorted and unique", os.path.basename(opts["--rodata"])))
     if not bad:
         print(f"  PASS: every closure function is in a line of {os.path.basename(manifest)} or {os.path.basename(opts['--keep'])}; "
               f"{os.path.basename(opts['--rodata'])} is the archive set of this build's closures")
         return 0
-    print("  FAIL: " + "; ".join(bad) + "; run tools/place.py --write (docs/resources.md)")
+    print("  FAIL: " + "; ".join(m for m, _ in bad) + "; run tools/place.py --write (docs/resources.md)")
     for size, sec in uncovered[:40]:
         print(f"    no line {size:6d} {sec[:120]}")
     for k in stale:
@@ -408,6 +412,9 @@ def main():
         print(f"    extra   {p}")
     for sz, archive, inside in wrong[:20]:
         print(f"    wrong side {sz:6d} {archive.rsplit('/', 1)[-1]} {'in .ram_text' if inside else 'in flash'}")
+    for m, where in bad:
+        what, _, why = m.partition(": ")
+        print(f"FAIL place: {what} | {where} | {why or 'the generated placement no longer matches this build'}; run tools/place.py --write")
     return 1
 
 

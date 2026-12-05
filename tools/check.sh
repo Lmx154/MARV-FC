@@ -5,17 +5,30 @@ cd "$(dirname "$0")/.." || exit 1
 
 usage() {
     cat <<'USAGE'
-Usage: tools/check.sh [--negative]
+Usage: tools/check.sh [res|arch] [--negative]
+       tools/check.sh query <name> [--refs] [-n N]   tools/query.py on the release ELF already built (no build)
 Every gate that needs no hardware, stopping at the first failing step:
   0. docs         README.md is the only tracked Markdown, at most 60 lines, and links only to tracked files
   1. host-clippy  cargo host-clippy -p fw-core -p fw-flight -p fw-settings -- -D warnings
   2. firmware-clippy  cargo clippy --release --bin marv-v2-firmware -- -D warnings
   3. host-test    cargo host-test -p fw-core -p fw-flight -p fw-settings
-  4. build        cargo clean --release -p marv-v2-firmware, then cargo build --release (no features)
-  5. gates        tools/gates.sh on that ELF (the gates tools/run.sh applies before flashing)
---negative also builds each static negative control alone and requires its tool to fail:
+  4. deps         tools/deps.py: each crate's [package.metadata.marv] forbidden-deps, against cargo tree (no ELF needed)
+  5. build        cargo clean --release -p marv-v2-firmware, then cargo build --release (no features)
+  6. gates        tools/gates.sh on that ELF (the gates tools/run.sh applies before flashing)
+res: only steps 5 and 6, step 6 tools/res.sh (stack fit, SRAM budget); arch: only steps 4 to 6, step 6 tools/arch.sh
+(check-ram-code with its timer-queue check, place --check, the S4 interrupt-save gate).
+--negative also requires each negative control of the selected checks to fail its tool for its reason:
+  res, no extra build, on a copy of tools/mem-budget.toml:
+  budget-over   [class.code_core1] max 1 B under the measured figure  tools/mem-ledger.py exits 1 naming code_core1
+  stack-over    [stack] rc_irq_max 1 B under the computed chain       tools/stack-chain.py --gate-res exits 1 naming SWI_IRQ_0
+  arch, no extra build:
+  deps-firmware      tools/deps.py marv-v2-firmware embassy-time exits 1 with a FAIL line naming a path
+  timer-queue-core0  core 1's entry replaced by core 0's boot task (tools/cores.toml)  tools/check-ram-code.py
+                     --entry-task exits 1 with a timer-queue FAIL line naming a path
+  arch, each feature built alone:
   ram-negative, rodata-negative, psram-negative  tools/check-ram-code.py exits 1
-  save-irq-negative                              tools/stack-chain.py --gate exits nonzero
+  save-irq-negative                              tools/stack-chain.py --gate-arch exits nonzero naming S4 and settings::save
+  then (also on failure) the default ELF is built again, so the release ELF is never left a negative-control build
 Nothing is flashed. Exit 0 only if every step gave the required result.
 USAGE
 }
@@ -26,59 +39,143 @@ fail() {
 }
 
 negative=0
+selector=""
 readme_max_lines=60
-case "${1:-}" in
-    "") ;;
-    --negative) negative=1 ;;
-    -h|--help) usage; exit 0 ;;
-    *) usage >&2; exit 2 ;;
-esac
+query=()
+if [ "${1:-}" = query ]; then
+    shift
+    [ "$#" -ge 1 ] || { usage >&2; exit 2; }
+    query=("$@")
+    set --
+fi
+for arg in "$@"; do
+    case "$arg" in
+        res|arch) [ -z "$selector" ] || { usage >&2; exit 2; }; selector="$arg" ;;
+        --negative) negative=1 ;;
+        -h|--help) usage; exit 0 ;;
+        *) usage >&2; exit 2 ;;
+    esac
+done
 
 build() {
     cargo clean --release -p "$bin" -q || return $?
     cargo build --release --bin "$bin" ${1:+--features "$1"}
 }
 
+dirty=0
+restore_default() {
+    [ "$dirty" -eq 1 ] || return 0
+    dirty=0
+    echo "== restore: build (no features)"
+    build "" || { echo "check: the default build failed: the release ELF is a negative-control build" >&2; return 1; }
+}
+trap restore_default EXIT
+
 target_dir="$(cargo metadata --format-version 1 --no-deps | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')"
 elf="${target_dir:?cargo metadata gave no target directory}/thumbv8m.main-none-eabihf/release/${bin}"
 
-echo "== step 0: docs"
-tracked_markdown="$(git ls-files '*.md')"
-[ "$tracked_markdown" = "README.md" ] || fail "docs: tracked Markdown other than README.md: $(echo $tracked_markdown)"
-readme_lines="$(wc -l < README.md)"
-[ "$readme_lines" -le "$readme_max_lines" ] || fail "docs: README.md has $readme_lines lines, at most $readme_max_lines"
-for target in $(grep -oE '(\]\(|(src|href)=")[^)"#]+' README.md | sed -E 's/^(\]\(|(src|href)=")//' | grep -vE '^https?://'); do
-    [ -n "$(git ls-files "$target")" ] || fail "docs: README.md links to $target, which is not tracked"
-done
-echo "== step 1: host-clippy"
-cargo host-clippy -p fw-core -p fw-flight -p fw-settings -- -D warnings || fail "host-clippy"
-echo "== step 2: firmware-clippy"
-cargo clippy --release --bin "$bin" -- -D warnings || fail "firmware-clippy"
-echo "== step 3: host-test"
-cargo host-test -p fw-core -p fw-flight -p fw-settings || fail "host-test"
-echo "== step 4: build (no features)"
-build "" || fail "build"
-echo "== step 5: gates"
-work="$(mktemp -d)"
-tools/gates.sh "$elf" "$work/check-gates.log" "" || fail "gates"
+if [ "${#query[@]}" -gt 0 ]; then
+    [ -f "$elf" ] || { echo "check: no release ELF at $elf: build it first (tools/check.sh res, or cargo build --release)" >&2; exit 2; }
+    exec python3 tools/query.py "$elf" "${query[@]}"
+fi
 
-if [ "$negative" -eq 1 ]; then
+set_key() {
+    awk -v sec="[$1]" -v key="$2" -v val="$3" '/^\[/ {s = ($0 == sec)} s && $1 == key {$0 = key " = " val} {print}' tools/mem-budget.toml >"$4"
+}
+
+negative_res() {
+    local name="$1" tool="$2" want="$3" measured="$4" status named
+    shift 4
+    python3 "$tool" "$elf" "$@" >"$work/check-$name.log" 2>&1
+    status=$?
+    grep -q "$want" "$work/check-$name.log"
+    named=$?
+    grep '^FAIL ' "$work/check-$name.log"
+    echo "negative $name: $tool limit 1 B under $measured B, exit $status (1 required), FAIL line /$want/: $([ "$named" -eq 0 ] && echo yes || echo no)"
+    { [ "$status" -eq 1 ] && [ "$named" -eq 0 ]; } || fail "negative control $name passed its tool"
+}
+
+if [ -z "$selector" ]; then
+    echo "== step 0: docs"
+    tracked_markdown="$(git ls-files '*.md')"
+    [ "$tracked_markdown" = "README.md" ] || fail "docs: tracked Markdown other than README.md: $(echo $tracked_markdown)"
+    readme_lines="$(wc -l < README.md)"
+    [ "$readme_lines" -le "$readme_max_lines" ] || fail "docs: README.md has $readme_lines lines, at most $readme_max_lines"
+    for target in $(grep -oE '(\]\(|(src|href)=")[^)"#]+' README.md | sed -E 's/^(\]\(|(src|href)=")//' | grep -vE '^https?://'); do
+        [ -n "$(git ls-files "$target")" ] || fail "docs: README.md links to $target, which is not tracked"
+    done
+    echo "== step 1: host-clippy"
+    cargo host-clippy -p fw-core -p fw-flight -p fw-settings -- -D warnings || fail "host-clippy"
+    echo "== step 2: firmware-clippy"
+    cargo clippy --release --bin "$bin" -- -D warnings || fail "firmware-clippy"
+    echo "== step 3: host-test"
+    cargo host-test -p fw-core -p fw-flight -p fw-settings || fail "host-test"
+fi
+if [ "$selector" != res ]; then
+    echo "== step 4: deps"
+    python3 tools/deps.py || fail "deps"
+fi
+echo "== step 5: build (no features)"
+build "" || fail "build"
+echo "== step 6: ${selector:+$selector }gates"
+work="$(mktemp -d)"
+gates="tools/${selector:-gates}.sh"
+log="$work/check-${selector:-gates}.log"
+"$gates" "$elf" "$log" "" || fail "${selector:+$selector }gates"
+
+if [ "$negative" -eq 1 ] && [ "$selector" != arch ]; then
+    echo "== negative control: budget-over"
+    measured="$(sed -n 's/^    code, core 1 closure *\([0-9][0-9]*\) <=.*/\1/p' "$log")"
+    [ -n "$measured" ] || fail "negative budget-over: no code_core1 figure in $log"
+    set_key class.code_core1 max "$((measured - 1))" "$work/budget-over.toml"
+    negative_res budget-over tools/mem-ledger.py '^FAIL mem-ledger budget: class code_core1 |' "$measured" --budget "$work/budget-over.toml"
+    echo "== negative control: stack-over"
+    measured="$(sed -n 's/^  rc: SWI_IRQ_0 \([0-9][0-9]*\) B .*/\1/p' "$log")"
+    [ -n "$measured" ] || fail "negative stack-over: no SWI_IRQ_0 figure in $log"
+    set_key stack rc_irq_max "$((measured - 1))" "$work/stack-over.toml"
+    negative_res stack-over tools/stack-chain.py '^FAIL stack-chain rc: chain SWI_IRQ_0 |' "$measured" --gate-res --budget "$work/stack-over.toml"
+fi
+if [ "$negative" -eq 1 ] && [ "$selector" != res ]; then
+    echo "== negative control: deps-firmware"
+    python3 tools/deps.py marv-v2-firmware embassy-time >"$work/check-deps-firmware.log" 2>&1
+    status=$?
+    grep -q '^FAIL deps: marv-v2-firmware -> .*embassy-time | ' "$work/check-deps-firmware.log"
+    named=$?
+    grep '^FAIL deps: ' "$work/check-deps-firmware.log"
+    echo "negative deps-firmware: deps.py marv-v2-firmware embassy-time exit $status (1 required), FAIL line with a path: $([ "$named" -eq 0 ] && echo yes || echo no)"
+    { [ "$status" -eq 1 ] && [ "$named" -eq 0 ]; } || fail "negative control deps-firmware passed its tool"
+    echo "== negative control: timer-queue-core0"
+    boot_task="$(python3 -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["core0"]["boot_task"])' tools/cores.toml)" \
+        || fail "negative timer-queue-core0: no [core0] boot_task in tools/cores.toml"
+    python3 tools/check-ram-code.py "$elf" --entry-task "$boot_task" >"$work/check-timer-queue-core0.log" 2>&1
+    status=$?
+    grep -q '^FAIL check-ram-code timer-queue: .* | .* -> .* | ' "$work/check-timer-queue-core0.log"
+    named=$?
+    grep '^FAIL check-ram-code timer-queue: ' "$work/check-timer-queue-core0.log" | head -n 3
+    echo "negative timer-queue-core0: check-ram-code.py --entry-task $boot_task exit $status (1 required), timer-queue FAIL line with a path: $([ "$named" -eq 0 ] && echo yes || echo no)"
+    { [ "$status" -eq 1 ] && [ "$named" -eq 0 ]; } || fail "negative control timer-queue-core0 passed its tool"
     for feature in ram-negative rodata-negative psram-negative save-irq-negative; do
         echo "== negative control: $feature"
+        dirty=1
         build "$feature" || fail "negative build $feature"
         if [ "$feature" = save-irq-negative ]; then
-            python3 tools/stack-chain.py "$elf" --gate >"$work/check-$feature.log" 2>&1
+            python3 tools/stack-chain.py "$elf" --gate-arch >"$work/check-$feature.log" 2>&1
             status=$?
-            [ "$status" -ne 0 ] && grep -q 'settings::save' "$work/check-$feature.log"
+            [ "$status" -ne 0 ] && grep -q '^FAIL stack-chain S4:' "$work/check-$feature.log" && grep -q 'settings::save' "$work/check-$feature.log"
             named=$?
-            echo "negative $feature: stack-chain.py --gate exit $status (nonzero required), names settings::save: $([ "$named" -eq 0 ] && echo yes || echo no)"
+            grep '^FAIL ' "$work/check-$feature.log"
+            echo "negative $feature: stack-chain.py --gate-arch exit $status (nonzero required), names S4 and settings::save: $([ "$named" -eq 0 ] && echo yes || echo no)"
             { [ "$status" -ne 0 ] && [ "$named" -eq 0 ]; } || fail "negative control $feature passed its tool"
         else
             python3 tools/check-ram-code.py "$elf" >"$work/check-$feature.log" 2>&1
             status=$?
-            echo "negative $feature: check-ram-code.py exit $status (1 required)"
-            [ "$status" -eq 1 ] || fail "negative control $feature did not fail its tool"
+            grep -q '^FAIL check-ram-code: core 1 closure | ' "$work/check-$feature.log"
+            named=$?
+            grep '^FAIL ' "$work/check-$feature.log"
+            echo "negative $feature: check-ram-code.py exit $status (1 required), core 1 closure FAIL line: $([ "$named" -eq 0 ] && echo yes || echo no)"
+            { [ "$status" -eq 1 ] && [ "$named" -eq 0 ]; } || fail "negative control $feature did not fail its tool"
         fi
     done
 fi
+restore_default || fail "restore build"
 echo "check: all steps passed"

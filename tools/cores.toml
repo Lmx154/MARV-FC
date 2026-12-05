@@ -1,0 +1,24 @@
+[core1]
+entry = "10embassy_rp9multicore11spawn_core113core1_startup"
+interrupts = ["DMA_IRQ_0", "IO_IRQ_BANK0", "SIO_IRQ_FIFO", "PIO2_IRQ_0"]
+optional = ["16marv_v2_firmware8xip_park10park_core0"]
+timer_queue = ["schedule_wake", "embassy_time_queue", "timer_queue"]
+
+[core0]
+shared = ["IO_IRQ_BANK0", "SIO_IRQ_FIFO"]
+default_priority = 0
+boot_task = "____embassy_main_task"
+
+[core0.priority]
+SWI_IRQ_0 = 3
+SWI_IRQ_1 = 1
+DMA_IRQ_1 = 3
+IO_IRQ_BANK0 = 3
+
+[core0.executor.rc]
+irq = "SWI_IRQ_0"
+task = "rc::__task_task"
+
+[core0.executor.monitor]
+irq = "SWI_IRQ_1"
+task = "watchdog::__monitor_task"

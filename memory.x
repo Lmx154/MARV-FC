@@ -124,4 +124,8 @@ ASSERT(_stack_end >= ORIGIN(RAM) && _stack_end < ORIGIN(RAM) + LENGTH(RAM), "sta
  * at boot, main's own code and the main task 23 016 B + one P0 interrupt (252 B) = 23 268 B. The feature builds differ by tens of bytes (quiet-stat 25 772 B).
  * 26 204 B is a floor kept at or above the computed chain, not the chain itself: tools/stack-chain.py --gate fails (and tools/run.sh flashes nothing) when the larger computed figure exceeds it.
  * The budget is that floor plus the 2 KiB margin for what the analysis cannot bound (calls through vtables and wakers, the boot ROM's flash routines); the `[STAT] watchdog:` line prints both cores' high-water marks. */
-ASSERT(_stack_start - _stack_end >= 26204 + 2048, "stack: core 0's stack under its budget (26 204 B after start-up + 2 KiB)");
+__sram_base = ORIGIN(RAM);
+__sram_top = ORIGIN(SRAM9) + LENGTH(SRAM9);
+__stack_margin = 2048;
+__stack_floor_core0 = 26204;
+ASSERT(_stack_start - _stack_end >= __stack_floor_core0 + __stack_margin, "stack: core 0's stack under its budget (__stack_floor_core0 after start-up + __stack_margin)");

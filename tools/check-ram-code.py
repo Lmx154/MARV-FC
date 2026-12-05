@@ -3,11 +3,11 @@
 `core1_main` starts, the flight core makes no XIP access. Checked from core 1's entry, embassy-rp's `core1_startup`
 (it runs `spawn_core1`'s closure, which calls `core1_main`), so the code before `core1_main` is held to it too.
 
-Usage: tools/check-ram-code.py <elf> [--by-archive [--map <map>]]
+Usage: tools/check-ram-code.py <elf> [--by-archive [--map <map>]] [--entry-task REGEX]
 
 A static may-reach closure over the linked Thumb ELF, from the flight core's roots:
-  roots      `core1_startup`, `DMA_IRQ_0`, `IO_IRQ_BANK0`, `SIO_IRQ_FIFO`, `PIO2_IRQ_0`, and the park function of the
-             feature `xip-park` when present; each must match exactly once.
+  roots      tools/cores.toml [core1]: `entry` (core1_startup), each of `interrupts`, and each of `optional` (the park
+             function of the feature `xip-park`) when present; each must match exactly once.
   edges      direct branches that leave the function (long-branch thunks included); constants formed
              by movw/movt pairs; pc-relative literal loads; adr; and the code and data pointers in every
              aligned word wholly inside each constant or data object reached that way.
@@ -36,21 +36,26 @@ cannot tell them apart.
 
 import bisect
 import collections
+import os
 import re
 import struct
 import subprocess
 import sys
+import tomllib
 
 XIP_LO, XIP_HI = 0x1000_0000, 0x2000_0000
 
-ROOTS = [
-    (r"10embassy_rp9multicore11spawn_core113core1_startup", True),  # core 1's entry (spawn_core1 starts it there)
-    (r"^DMA_IRQ_0$", True),
-    (r"^IO_IRQ_BANK0$", True),
-    (r"^SIO_IRQ_FIFO$", True),
-    (r"^PIO2_IRQ_0$", True),
-    (r"16marv_v2_firmware8xip_park10park_core0$", False),  # feature xip-park only
-]
+CORES_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cores.toml")
+try:
+    with open(CORES_PATH, "rb") as _f:
+        CORES = tomllib.load(_f)
+    ROOTS = ([(CORES["core1"]["entry"], True)] + [("^" + re.escape(n) + "$", True) for n in CORES["core1"]["interrupts"]]
+             + [(p, False) for p in CORES["core1"]["optional"]])
+    TIMER_QUEUE = re.compile("|".join(CORES["core1"]["timer_queue"]))
+    CORE1_ONLY = [n for n in CORES["core1"]["interrupts"] if n not in CORES["core0"]["shared"]]
+except (OSError, KeyError, TypeError, tomllib.TOMLDecodeError) as _e:
+    print(f"check-ram-code: ERROR: {CORES_PATH}: {_e!r}", file=sys.stderr)
+    sys.exit(2)
 
 # The data roots: the statics core 0 builds and hands to core 1 by pointer at run time (src/flight.rs), which
 # no static edge reaches; demangled `flight::<name>`, each must match exactly once. tools/mem-ledger.py uses this list.
@@ -440,6 +445,26 @@ def verdict(elf, xconst, parent, dparent, seen_d, terminals, fail_head, pass_lin
     shown = min(len(bad_f), 40) + min(len(bad_d), 20) + min(len(bad_c), 20)
     if shown < len(bad_f) + len(bad_d) + len(bad_c):
         print(f"  ... {len(bad_f) + len(bad_d) + len(bad_c) - shown} more")
+    first = (short(elf.funcs[bad_f[0]][2]) if bad_f else f"{names.get(bad_d[0], '(no symbol)')} ({bad_d[0]:#010x})" if bad_d
+             else f"constant {bad_c[0][0]:#010x} formed in {short(elf.funcs[bad_c[0][1]][2])}")
+    print(f"FAIL check-ram-code: {fail_head.rstrip(': ') or 'core 1 closure'} | {first} | "
+          f"{len(bad_f)} functions, {len(bad_d)} data objects, {len(bad_c)} constant addresses reached in XIP 0x10000000-0x1FFFFFFF, 0 allowed (R1, R3')")
+    return True
+
+
+def timer_verdict(elf, parent):
+    hits = sorted(f for f in parent if TIMER_QUEUE.search(elf.funcs[f][2]))
+    if not hits:
+        print(f"  PASS: the flight core's closure reaches no timer-queue code (/{TIMER_QUEUE.pattern}/, tools/cores.toml [core1] timer_queue)")
+        return False
+    print(f"  FAIL: timer queue: the flight core's closure reaches {len(hits)} timer-queue functions")
+    for f in hits[:10]:
+        chain = []
+        while f is not None:
+            chain.append(elf.funcs[f][2])
+            f = parent[f]
+        print(f"FAIL check-ram-code timer-queue: {chain[0][:120]} | {' -> '.join(n[:70] for n in reversed(chain))} | "
+              f"core 1 may not use the timer queue (/{TIMER_QUEUE.pattern}/, tools/cores.toml [core1] timer_queue)")
     return True
 
 
@@ -454,10 +479,23 @@ def main():
             fail("--map needs a file")
         map_path = args[i + 1]
         del args[i : i + 2]
+    entry_task = None
+    if "--entry-task" in args:
+        i = args.index("--entry-task")
+        if i + 1 >= len(args):
+            fail("--entry-task needs a regex")
+        entry_task = args[i + 1]
+        del args[i : i + 2]
     if len(args) != 1:
-        fail("usage: tools/check-ram-code.py <elf> [--by-archive [--map <map>]]")
+        fail("usage: tools/check-ram-code.py <elf> [--by-archive [--map <map>]] [--entry-task REGEX]")
     path = args[0]
     elf = Elf(path)
+    if entry_task:
+        hits = sorted(a for a in elf.funcs
+                      if re.search(r"^<embassy_executor::raw::TaskStorage<.*(?:" + entry_task + r").*>>::poll$", elf.funcs[a][2]))
+        if len(hits) != 1:
+            fail(f"--entry-task /{entry_task}/ matched {len(hits)} task polls (exactly one wanted)")
+        ROOTS[0] = ("^" + re.escape(elf.funcs[hits[0]][1]) + "$", True)
     calls, drefs, xconst = scan_code(elf, path)
 
     roots, parent, dparent, seen_d, terminals = reach(elf, calls, drefs)
@@ -497,6 +535,7 @@ def main():
     )
     bad |= verdict(elf, xconst, dparent2, ddparent, dseen, dterms, "data roots: ",
                    "  PASS: no data root, and nothing it reaches, lies in XIP (0x10000000-0x1FFFFFFF)")
+    bad |= timer_verdict(elf, parent)
 
     if archives:
         by_archive(elf, map_path or path + ".map", [

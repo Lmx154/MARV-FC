@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """Static worst-case stack depth of the release ELF, per root, for both cores.
 
-Usage: tools/stack-chain.py <elf> [--all] [--root REGEX] [--strict] [--gate]
+Usage: tools/stack-chain.py <elf> [--all] [--root REGEX] [--strict] [--gate | --gate-res | --gate-arch] [--budget FILE]
   --all, --root   also print the worst chain of every root (or of those whose id matches REGEX), with frame sizes
   --strict        exit 1 when any root has an UNBOUNDED site (default: exit 0; tool errors exit 2)
-  --gate          exit 1 when a stack gate fails (tools/run.sh flashes nothing then):
-                    G3, core 1: its computed chain + 2 048 B > its stack (the SIZE of `spawn_core1::<_, SIZE>`);
-                    core-0 floor: core 0's larger computed figure (after start-up, or the boot sequence) > the
-                    constant of memory.x's stack ASSERT (`_stack_start - _stack_end >= <floor> + 2048`), so the
-                    floor cannot go stale below the chain;
-                    rc: SWI_IRQ_0 (the radio's executor, with its 108 B frame) > 9 400 B (placement I4);
+  --gate          exit 1 when a stack gate fails (tools/run.sh flashes nothing then); --gate-res only G3, core-0 floor
+                  and rc, --gate-arch only S4; --budget the file of rc's limit (default tools/mem-budget.toml):
+                    G3, core 1: its computed chain + __stack_margin > its stack (the SIZE of `spawn_core1::<_, SIZE>`);
+                    core-0 floor: core 0's larger computed figure (after start-up, or the boot sequence) >
+                    __stack_floor_core0, the floor memory.x's stack ASSERT uses, so the floor cannot go stale below the chain;
+                    rc: the radio's executor interrupt (tools/cores.toml [core0.executor.rc], with its 108 B frame) >
+                    the budget's [stack] rc_irq_max;
                     S4: a function of the settings flash work (settings::save, reload, guarded, load_from_flash,
                     their closures) reachable from any interrupt root of either core, over the edges below with the
                     dispatch resolved to that interrupt's task (none of those functions in the ELF is a tool error);
@@ -26,12 +27,13 @@ How a depth is computed
   Only DIRECT calls are edges. A function whose address is merely formed (a spawn, a vtable) is not a callee.
   The panic machinery (as check-ram-code.py's TERMINAL, but not defmt) is not followed: the core resets there.
 
-Roots (priorities as set: CORE0_PRIO and CORE1_IRQS below; a lower P preempts a higher one):
+Roots (assignments and priorities as set, from tools/cores.toml; a lower P preempts a higher one):
   the thread executor's base, i.e. the stack at the executor's task dispatch (Reset, main, Executor::run, poll),
-  plus each task's own poll chain; SWI_IRQ_0 (rc_link, P3) and SWI_IRQ_1 (the watchdog monitor, P1) with their one
-  task each; every other core-0 interrupt handler of the vector table (P0, or P3 for IO_IRQ_BANK0 and DMA_IRQ_1);
-  the boot sequence (main's own code, then the main task); core 1: its entry core1_startup (with the 8 B of its
-  arguments spawn_core1 pushes), spawn_core1's closure, core1_main with its executor and tasks, and its four interrupts (core 1's NVIC priorities are never set: all P0).
+  plus each task's own poll chain; each interrupt executor of [core0.executor] with its one task; every other core-0
+  interrupt handler of the vector table (its [core0.priority], else default_priority; [core1] interrupts that are not
+  [core0] shared are not enabled on core 0); the boot sequence (main's own code, then [core0] boot_task); core 1: its
+  entry [core1] entry, core1_startup (with the 8 B of its arguments spawn_core1 pushes), spawn_core1's closure,
+  core1_main with its executor and tasks, and [core1] interrupts (core 1's NVIC priorities are never set: all P0).
   Each interrupt carries a 108 B exception frame (8 words + 18 FP words = 104 B, counted 108 as memory.x does).
   The deepest nesting of core 0 is the thread chain + the worst interrupt of each priority level (equal
   priorities do not nest).
@@ -296,28 +298,24 @@ DISPATCH_FN = re.compile(
 
 TASK_POLL = re.compile(r"<embassy_executor::raw::TaskStorage<(.*)>>::poll$")
 
-# Interrupt priorities as set (a lower number preempts a higher one). Source: memory.x "Core 0's stack budget"
-# (SWI_IRQ_0 P3, SWI_IRQ_1 P1, the other interrupts P0 = the NVIC reset value), embassy-rp 0.10.0 gpio.rs:224
-# (IO_IRQ_BANK0 P3) and dma.rs:40 (DMA_IRQ_0 P3), pio-sdmmc (DMA_IRQ_1 P3, docs/resources.md); src/rc.rs:655 and
-# src/watchdog.rs:222. Core 1's NVIC is banked and nothing sets its priorities (grep set_priority src/): all P0.
-CORE0_PRIO = {"SWI_IRQ_0": 3, "SWI_IRQ_1": 1, "DMA_IRQ_1": 3, "IO_IRQ_BANK0": 3}
-CORE0_DEFAULT_PRIO = 0
-CORE0_NOT_ENABLED = {"DMA_IRQ_0", "PIO2_IRQ_0"}  # core 1 only (docs/resources.md)
-CORE1_IRQS = ["DMA_IRQ_0", "IO_IRQ_BANK0", "SIO_IRQ_FIFO", "PIO2_IRQ_0"]
-# The interrupt executors: the one task each runs.
-IRQ_EXEC = {"SWI_IRQ_0": r"rc::__task_task", "SWI_IRQ_1": r"watchdog::__monitor_task"}
-BOOT_TASK = r"____embassy_main_task"
+try:
+    CORE0_PRIO = crc.CORES["core0"]["priority"]
+    CORE0_DEFAULT_PRIO = crc.CORES["core0"]["default_priority"]
+    CORE0_NOT_ENABLED = set(crc.CORE1_ONLY)
+    CORE1_IRQS = crc.CORES["core1"]["interrupts"]
+    IRQ_EXEC = {e["irq"]: e["task"] for e in crc.CORES["core0"]["executor"].values()}
+    RC_IRQ = crc.CORES["core0"]["executor"]["rc"]["irq"]
+    BOOT_TASK = crc.CORES["core0"]["boot_task"]
+    CORE1_ENTRY = crc.CORES["core1"]["entry"]
+except (KeyError, TypeError, AttributeError) as e:
+    print(f"stack-chain: ERROR: {crc.CORES_PATH}: {e!r}", file=sys.stderr)
+    sys.exit(2)
 # Core 1's entry: spawn_core1 starts core 1 in core1_startup with sp 8 B below the stack's top (its two stack
 # arguments); the stack's size is spawn_core1's const generic SIZE (embassy-rp 0.10.0 multicore.rs:190, 246-264).
-CORE1_ENTRY = r"10embassy_rp9multicore11spawn_core113core1_startup"
 CORE1_ENTRY_ARGS = 8
 SPAWN_CORE1 = re.compile(r"^embassy_rp::multicore::spawn_core1::<.*, (\d+)>$")
-MARGIN = 2048  # B, memory.x's margin, for both cores
-RC_MAX = 9400  # B, SWI_IRQ_0 with its exception frame, since the saves left it (placement I4)
 # S4: the settings flash work, which runs only in thread mode (the flash saver task, main at boot, save-loop's task).
 SAVE_FNS = re.compile(r"(?<!\w)marv_v2_firmware::settings::(save|reload|guarded|load_from_flash)(::|$)")
-MEMORY_X = os.path.join(os.path.dirname(HERE), "memory.x")
-FLOOR_ASSERT = re.compile(r"ASSERT\(_stack_start - _stack_end >= (\d+) \+ 2048\b")
 
 SITE_KIND = [
     (r"core::fmt|core::panic::panic_info|core::char|debug_(struct|tuple)", "dyn core::fmt::Write / Debug (formatting)"),
@@ -464,7 +462,17 @@ def fmt_unb(unb):
 def main():
     args = sys.argv[1:]
     strict = "--strict" in args
-    gate = "--gate" in args
+    gate_res = "--gate" in args or "--gate-res" in args
+    gate_arch = "--gate" in args or "--gate-arch" in args
+    gate = gate_res or gate_arch
+    budget = os.path.join(HERE, "mem-budget.toml")
+    if "--budget" in args:
+        i = args.index("--budget")
+        if i + 1 >= len(args):
+            print("stack-chain: ERROR: --budget needs a file", file=sys.stderr)
+            return 2
+        budget = args[i + 1]
+        del args[i : i + 2]
     allpaths = "--all" in args
     only = None
     if "--root" in args:
@@ -473,10 +481,20 @@ def main():
         del args[i + 1]
     args = [a for a in args if not a.startswith("--")]
     if len(args) != 1:
-        print("usage: tools/stack-chain.py <elf> [--all] [--strict] [--gate] [--root REGEX]", file=sys.stderr)
+        print("usage: tools/stack-chain.py <elf> [--all] [--strict] [--gate | --gate-res | --gate-arch] [--budget FILE] [--root REGEX]", file=sys.stderr)
         return 2
     path = args[0]
     elf = crc.Elf(path)
+    c0cfg = crc.CORES["core0"]
+    named = ([("[core1] interrupts", n) for n in crc.CORES["core1"]["interrupts"]]
+             + [("[core0] shared", n) for n in c0cfg["shared"]]
+             + [("[core0.priority]", n) for n in c0cfg["priority"]]
+             + [(f"[core0.executor.{k}] irq", e["irq"]) for k, e in c0cfg["executor"].items()])
+    for table, nm in named:
+        hits = {a for n, st in elf.names.items() if n == nm and "Thunk_" not in n for a in st}
+        if len(hits) != 1:
+            print(f"stack-chain: ERROR: {table} name {nm} matched {len(hits)} functions (exactly one wanted) in {path}, from {crc.CORES_PATH}", file=sys.stderr)
+            return 2
     F = analyse(elf, disassemble(path))
     w = Walk(elf, F)
     if not w.dispatch:
@@ -527,7 +545,7 @@ def main():
     sym = {}
     for line in crc.tool("arm-none-eabi-nm", "-S", path).splitlines():
         p = line.split()
-        if len(p) >= 3 and p[-1] in ("_stack_start", "_stack_end"):
+        if len(p) >= 3 and p[-1] in ("_stack_start", "_stack_end", "__stack_margin", "__stack_floor_core0"):
             sym[p[-1]] = int(p[0], 16)
 
     print(f"stack-chain: {path}")
@@ -564,7 +582,7 @@ def main():
         res = reach("IRQ0:" + nm, w.deepest(a, (irq_task[nm],) if nm in irq_task else ()))
         if res is not None:
             levels[pr].append((nm, res[0] + EXC_FRAME, res[2]))
-    rc_bytes = next((b for nm, b, u in levels.get(CORE0_PRIO["SWI_IRQ_0"], []) if nm == "SWI_IRQ_0"), None)
+    rc_bytes = next((b for nm, b, u in levels.get(CORE0_PRIO.get(RC_IRQ, CORE0_DEFAULT_PRIO), []) if nm == RC_IRQ), None)
     print(f"core 0 interrupts, each with its {EXC_FRAME} B exception frame (equal priorities do not nest):")
     worst_level = {}
     for pr in sorted(levels):
@@ -648,6 +666,37 @@ def main():
         print("UNBOUNDED: none")
     bad = False
     if gate:
+        print("gates:")
+    if gate_res:
+        need = [n for n in ("__stack_margin", "__stack_floor_core0") if n not in sym]
+        if need:
+            raise SystemExit(f"stack-chain: ERROR: symbols not in the ELF (memory.x defines them): {', '.join(need)}")
+        import tomllib
+
+        try:
+            with open(budget, "rb") as fh:
+                rc_max = tomllib.load(fh)["stack"]["rc_irq_max"]
+        except (OSError, KeyError, tomllib.TOMLDecodeError) as e:
+            raise SystemExit(f"stack-chain: ERROR: {budget}: [stack] rc_irq_max: {e}")
+        margin, floor = sym["__stack_margin"], sym["__stack_floor_core0"]
+        g3 = total1 + margin <= size1
+        f0 = worst0 <= floor
+        rc_ok = rc_bytes is not None and rc_bytes <= rc_max
+        print(f"  G3 core 1: chain {total1} + margin {margin} = {total1 + margin} B <= its stack {size1} B: {'PASS' if g3 else 'FAIL'}")
+        print(f"  core-0 floor: computed {worst0} B (after start-up {total0}, boot {bt[0] + worst_level[0][1]}) <= memory.x's floor {floor} B: {'PASS' if f0 else 'FAIL'}")
+        print(f"  rc: {RC_IRQ} {rc_bytes} B (with its {EXC_FRAME} B frame) <= {rc_max} B: {'PASS' if rc_ok else 'FAIL'}")
+        if not g3:
+            print(f"FAIL stack-chain G3: chain core1_startup + {wi[0]} | CORE1_STACK, spawn_core1::<_, {sizes[0]}> in {path} | "
+                  f"{total1} + margin {margin} = {total1 + margin} B > stack {size1} B (src/main.rs CORE1_STACK_BYTES, memory.x __stack_margin)")
+        if not f0:
+            which = "after start-up" if total0 >= bt[0] + worst_level[0][1] else "boot"
+            print(f"FAIL stack-chain core-0 floor: core 0 chain {which} | _stack_start - _stack_end in {path} | "
+                  f"computed {worst0} B > floor {floor} B (memory.x __stack_floor_core0)")
+        if not rc_ok:
+            print(f"FAIL stack-chain rc: chain {RC_IRQ} | {RC_IRQ} and its task {c0[irq_task[RC_IRQ]]} in {path} | "
+                  f"{rc_bytes} B with its {EXC_FRAME} B frame > {rc_max} B ({budget} [stack] rc_irq_max)")
+        bad = not (g3 and f0 and rc_ok)
+    if gate_arch:
         save_fns = {a for a in F if SAVE_FNS.search(w.name(a))}
         if not save_fns:
             raise SystemExit(f"stack-chain: ERROR: S4: no function matches /{SAVE_FNS.pattern}/")
@@ -655,25 +704,15 @@ def main():
                      if nm not in CORE0_NOT_ENABLED]
         irq_roots += [("IRQ1:" + nm, irq[nm], ()) for nm in CORE1_IRQS if nm in irq]
         s4 = [(rid, p) for rid, a, tg in irq_roots if (p := w.path_to(a, tg, save_fns))]
-        try:
-            floors = FLOOR_ASSERT.findall(open(MEMORY_X).read())
-        except OSError as e:
-            raise SystemExit(f"stack-chain: ERROR: {MEMORY_X}: {e}")
-        if len(floors) != 1:
-            raise SystemExit(f"stack-chain: ERROR: {MEMORY_X}: the stack ASSERT /{FLOOR_ASSERT.pattern}/ matched {len(floors)} times (once wanted)")
-        floor = int(floors[0])
-        g3 = total1 + MARGIN <= size1
-        f0 = worst0 <= floor
-        rc_ok = rc_bytes is not None and rc_bytes <= RC_MAX
-        print("gates:")
-        print(f"  G3 core 1: chain {total1} + margin {MARGIN} = {total1 + MARGIN} B <= its stack {size1} B: {'PASS' if g3 else 'FAIL'}")
-        print(f"  core-0 floor: computed {worst0} B (after start-up {total0}, boot {bt[0] + worst_level[0][1]}) <= memory.x's floor {floor} B: {'PASS' if f0 else 'FAIL'}")
-        print(f"  rc: SWI_IRQ_0 {rc_bytes} B (with its {EXC_FRAME} B frame) <= {RC_MAX} B: {'PASS' if rc_ok else 'FAIL'}")
         print(f"  S4: settings flash work ({len(save_fns)} functions) from the {len(irq_roots)} interrupt roots: "
               f"{'PASS, reached from none' if not s4 else 'FAIL, reached from ' + str(len(s4))}")
         for rid, p in s4:
             print(f"    {rid}: " + " -> ".join(w.name(f)[:70] for f in p))
-        bad = not (g3 and f0 and rc_ok and not s4)
+        for rid, p in s4:
+            print(f"FAIL stack-chain S4: interrupt root {rid} | {w.name(p[-1])[:120]} in {path} | "
+                  f"settings flash work reachable from an interrupt over {len(p) - 1} calls; it runs in thread mode only (SAVE_FNS in tools/stack-chain.py)")
+        bad = bad or bool(s4)
+    if gate:
         print(f"stack-chain: gates {'FAIL' if bad else 'ok'}")
     return 1 if bad or (strict and sites) else 0
 

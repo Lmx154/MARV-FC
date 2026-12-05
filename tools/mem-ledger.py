@@ -51,7 +51,6 @@ _spec = importlib.util.spec_from_file_location("check_ram_code", os.path.join(HE
 crc = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(crc)
 
-SRAM_BASE = 0x2000_0000
 THRESHOLD = 256
 
 # .bss classes, by the demangled symbol name; first match wins.
@@ -90,7 +89,7 @@ class Ctx:
     pass
 
 
-def symbols(path, elf):
+def symbols(path, elf, lo, hi):
     """All sized FUNC and OBJECT symbols in SRAM: (addr, size, type, demangled name), sorted, one per address (the largest)."""
     raw = crc.tool("arm-none-eabi-readelf", "-sW", path).splitlines()
     dem = crc.tool("arm-none-eabi-readelf", "-sW", "-C", path).splitlines()
@@ -101,7 +100,7 @@ def symbols(path, elf):
         if not m or not md or m.group(3) not in ("FUNC", "OBJECT") or m.group(4) in ("UND", "ABS"):
             continue
         a, s = int(m.group(1), 16) & ~1, int(m.group(2))
-        if s and SRAM_BASE <= a < 0x2008_2000:
+        if s and lo <= a < hi:
             if a not in best or s > best[a][0]:
                 best[a] = (s, m.group(3), md.group(5))
     return sorted((a, s, t, n) for a, (s, t, n) in best.items())
@@ -133,9 +132,9 @@ def load(path):
     c.sym = nm_symbols(
         path,
         ["__sram_text", "__eram_code", "__eram_text", "__sdata", "__edata", "__sbss", "__ebss", "__suninit", "__euninit",
-         "_stack_end", "_stack_start"],
+         "_stack_end", "_stack_start", "__sram_base", "__sram_top", "__stack_floor_core0", "__stack_margin"],
     )
-    c.syms = symbols(path, elf)
+    c.syms = symbols(path, elf, c.sym["__sram_base"], c.sym["__sram_top"])
     # core 1's closure: check-ram-code.py's own roots
     roots, parent, dparent, seen, terms = crc.reach(elf, c.calls, c.drefs)
     c.c1_roots, c.c1_parent, c.c1_terms, c.c1_data = roots, parent, terms, seen
@@ -152,10 +151,11 @@ def load(path):
         if v is None:
             break
         a = v & ~1
-        if a in elf.funcs and a not in default and not re.search(r"^(DMA_IRQ_0|PIO2_IRQ_0)$", elf.funcs[a][1]):
+        if a in elf.funcs and a not in default and elf.funcs[a][1] not in crc.CORE1_ONLY:
             irq_roots.append(a)
     for a in elf.funcs:
-        if re.search(r"TaskStorage<marv_v2_firmware::(rc::__task_task|watchdog::__monitor_task)", elf.funcs[a][2]) and a not in default:
+        if re.search(r"TaskStorage<marv_v2_firmware::(" + "|".join(e["task"] for e in crc.CORES["core0"]["executor"].values()) + ")",
+                     elf.funcs[a][2]) and a not in default:
             if re.search(r"::poll$", elf.funcs[a][2]):
                 irq_roots.append(a)
     c.irq_funcs, c.irq_data = closure_from(elf, c.calls, c.drefs, sorted(set(irq_roots)))
@@ -193,7 +193,7 @@ def extent_bytes(seen, lo, hi):
 def ledger(c):
     sy, elf = c.sym, c.elf
     SR, EC, ET = sy["__sram_text"], sy["__eram_code"], sy["__eram_text"]
-    total = sy["_stack_start"] - SRAM_BASE
+    total = sy["__sram_top"] - sy["__sram_base"]
     L = collections.OrderedDict()
     code = [(a, s) for a, s, t, n in c.syms if t == "FUNC" and SR <= a < EC]
     code_bytes = sum(s for a, s in code)
@@ -220,14 +220,14 @@ def ledger(c):
     L["stack_core0"] = sy["_stack_start"] - sy["_stack_end"]
     order = [k for k, _, _ in CLASSES]
     L = collections.OrderedDict((k, L[k]) for k in order)
-    if sum(L.values()) != total or ET != SR + c.elf.secs[".ram_text"]["size"] or SR != SRAM_BASE:
-        fail(f"the classes add up to {sum(L.values())} B, the SRAM is {total} B (or .ram_text is not 0x20000000..__eram_text)")
+    if sum(L.values()) != total or ET != SR + c.elf.secs[".ram_text"]["size"] or SR != sy["__sram_base"]:
+        fail(f"the classes add up to {sum(L.values())} B, the SRAM is {total} B (or .ram_text is not {sy['__sram_base']:#x}..__eram_text)")
     return L, total
 
 
 def print_ledger(c, L, total):
     print(f"mem-ledger: {c.path}")
-    print(f"  SRAM 0x20000000..{c.sym['_stack_start']:#x} = {total} B; core 1 closure: {len(c.c1_funcs)} functions, check-ram-code's")
+    print(f"  SRAM {c.sym['__sram_base']:#x}..{c.sym['__sram_top']:#x} = {total} B; core 1 closure: {len(c.c1_funcs)} functions, check-ram-code's")
     print(f"  {'class':34s} {'bytes':>8s} {'%':>6s}   reference (Fable)")
     for k, label, ref in CLASSES:
         r = "" if ref is None else f"{ref:8d}  {100.0 * (L[k] - ref) / ref:+6.2f} %"
@@ -247,34 +247,42 @@ def check_budget(c, L, total, path):
     except (OSError, tomllib.TOMLDecodeError) as e:
         fail(f"{path}: {e}")
     bad = []
-    if b.get("sram", {}).get("total") != total:
-        bad.append(f"the SRAM is {total} B, the budget file says {b.get('sram', {}).get('total')}")
     print(f"  budget {path}:")
     for k, label, _ in CLASSES:
         mx = b.get("class", {}).get(k, {}).get("max")
         if k == "stack_core0":
             continue
         if mx is None:
-            bad.append(f"class {k} has no max in the budget")
+            bad.append((f"class {k} has no max in the budget", f"budget: class {k} | {path} | no max in [class.{k}]"))
             continue
         ok = L[k] <= mx
         print(f"    {label:34s} {L[k]:8d} <= {mx:8d}  {'ok' if ok else 'OVER by %d' % (L[k] - mx)}")
         if not ok:
-            bad.append(f"{label}: {L[k]} B over its budget {mx} B by {L[k] - mx} B")
-    need = b["sram"]["stack_required"]
+            bad.append((f"{label}: {L[k]} B over its budget {mx} B by {L[k] - mx} B",
+                        f"budget: class {k} | {label} in {c.path} | {L[k]} B > max {mx} B by {L[k] - mx} B, max from {path} [class.{k}]"))
+    floor, margin = c.sym["__stack_floor_core0"], c.sym["__stack_margin"]
+    need = floor + margin
     unalloc = L["stack_core0"] - need
-    mn = b["sram"]["reserve_min"]
+    mn = b.get("sram", {}).get("reserve_min")
+    if mn is None:
+        fail(f"{path}: no reserve_min in [sram]")
     ok = unalloc >= mn
     print(f"    {'unallocated (stack - required)':34s} {unalloc:8d} >= {mn:8d}  {'ok' if ok else 'UNDER by %d' % (mn - unalloc)}"
           f"   (core 0 stack {L['stack_core0']} - required {need})")
     if not ok:
-        bad.append(f"unallocated SRAM {unalloc} B is under the reserve {mn} B")
+        bad.append((f"unallocated SRAM {unalloc} B is under the reserve {mn} B",
+                    f"budget: unallocated SRAM | core 0 stack _stack_start - _stack_end in {c.path} | {L['stack_core0']} - required {need} "
+                    f"(memory.x __stack_floor_core0 {floor} + __stack_margin {margin}) = {unalloc} B < reserve_min {mn} B, from {path} [sram]"))
     if c.xip_consts:
-        bad.append(f"closure constants in XIP = {len(c.xip_consts)}, 0 required (R3')")
+        bad.append((f"closure constants in XIP = {len(c.xip_consts)}, 0 required (R3')",
+                    f"budget: closure constants in XIP | {c.xip_consts[0][0]:#010x} in {c.path} | {len(c.xip_consts)} constants "
+                    f"({sum(s for _, s in c.xip_consts)} B) in XIP, 0 required (R3')"))
     if bad:
         print("mem-ledger: FAIL")
-        for m in bad:
+        for m, _ in bad:
             print(f"  {m}")
+        for _, f in bad:
+            print(f"FAIL mem-ledger {f}")
         return 1
     print("mem-ledger: budget ok")
     return 0

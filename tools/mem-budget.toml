@@ -39,9 +39,10 @@
 # at or above `reserve_min`; 25 332 B today (25 700 B at I3, 16 996 B at I2, 21 092 B at I1, 3 684 B before I1).
 
 [sram]
-total = 532480            # 0x20000000 .. 0x20082000, the top of SRAM9; the ELF must agree
-stack_required = 28252    # memory.x: _stack_start - _stack_end >= 26204 + 2048
 reserve_min = 2048        # unallocated SRAM under this fails the check (today 25 332)
+
+[stack]
+rc_irq_max = 9400
 
 [class.code_core1]
 # code in .ram_text that core 1's closure reaches (tools/check-ram-code.py); growth here is flight-core code

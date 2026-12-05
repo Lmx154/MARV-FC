@@ -35,3 +35,6 @@ sim-fault = []
 # its free-fall test reads true, so arm ON within 5 s restarts the motors on the bench (spin-up from ESC telemetry). Never
 # in the flight image.
 restart-bench = []
+
+[package.metadata.marv]
+forbidden-deps = ["embassy-time", "embassy-sync", "defmt"]
