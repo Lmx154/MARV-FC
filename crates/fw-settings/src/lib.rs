@@ -201,6 +201,20 @@ mod tests {
     }
 
     #[test]
+    fn the_table_is_append_only_so_the_first_155_parameters_keep_their_names_and_order() {
+        const PINNED: usize = 155;
+        const PINNED_HASH: u64 = 493_131_526_296_514_680;
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for def in TABLE.iter().take(PINNED) {
+            for byte in def.name.bytes().chain([0]) {
+                hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+        assert!(TABLE.len() >= PINNED, "the table shrank to {}", TABLE.len());
+        assert_eq!(hash, PINNED_HASH, "a parameter among the first {PINNED} moved, was renamed or was removed");
+    }
+
+    #[test]
     fn the_whole_table_is_accepted_with_every_validator() {
         let mut params = Params::<COUNT>::new(&TABLE).unwrap();
         assert!(params.set_validator(baro::TABLE[0].device, baro::validate));

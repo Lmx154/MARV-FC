@@ -14,7 +14,10 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 KEY = "comment-free"
 TABLE = "[package.metadata.marv]"
 SAFETY_ID = re.compile(rb"// SAFETY: MARV-S-[0-9]+")
-COMMENT = re.compile(r"^\s*COMMENT@(\d+)\.\.(\d+) ", re.M)
+NODE = re.compile(r'^( *)([A-Z_]+)@(\d+)\.\.(\d+)(?: "(.*)")?$', re.M)
+OPEN = {"L_PAREN": "(", "L_BRACK": "[", "L_CURLY": "{"}
+CLOSE = {"R_PAREN": "(", "R_BRACK": "[", "R_CURLY": "{"}
+DOC_PATH = ("PATH", "PATH_SEGMENT", "NAME_REF")
 SHOWN = 20
 EXCERPT = 50
 
@@ -38,14 +41,41 @@ def comments(path):
         sys.exit(2)
     tree = run(["rust-analyzer", "parse"], src).decode()
     lines = [i for i, b in enumerate(src) if b == 10]
+    nodes = [(len(m.group(1)), m.group(2), int(m.group(3)), int(m.group(4)), m.group(5)) for m in NODE.finditer(tree)]
+    line_of = lambda pos: bisect.bisect_left(lines, pos) + 1
+    for _, kind, start, end, _ in nodes:
+        if kind == "ERROR":
+            print(f"comments: ERROR: {path}:{line_of(start)}: syntax error, unexpected {src[start:end].decode(errors='replace')!r}", file=sys.stderr)
+            sys.exit(2)
+    depth = {"(": 0, "[": 0, "{": 0}
+    for _, kind, start, _, _ in nodes:
+        if kind in OPEN:
+            depth[OPEN[kind]] += 1
+        elif kind in CLOSE:
+            opener = CLOSE[kind]
+            depth[opener] -= 1
+            if depth[opener] < 0:
+                print(f"comments: ERROR: {path}:{line_of(start)}: syntax error, unmatched closing delimiter", file=sys.stderr)
+                sys.exit(2)
+    for opener, n in depth.items():
+        if n:
+            print(f"comments: ERROR: {path}: syntax error, {n} unclosed {opener!r}", file=sys.stderr)
+            sys.exit(2)
     found = []
-    for m in COMMENT.finditer(tree):
-        start, end = int(m.group(1)), int(m.group(2))
-        text = src[start:end]
-        if SAFETY_ID.fullmatch(text):
-            continue
-        excerpt = " ".join(text.decode(errors="replace").split())[:EXCERPT]
-        found.append((excerpt, bisect.bisect_left(lines, start) + 1))
+    attr = None
+    for i, (indent, kind, start, end, text) in enumerate(nodes):
+        if kind == "COMMENT":
+            body = src[start:end]
+            if SAFETY_ID.fullmatch(body):
+                continue
+            found.append((" ".join(body.decode(errors="replace").split())[:EXCERPT], line_of(start)))
+        elif kind == "ATTR":
+            attr = (start, end)
+        elif kind == "KEY_VALUE_META":
+            tail = nodes[i + 1:i + 5]
+            if [n[1] for n in tail[:3]] == list(DOC_PATH) and len(tail) == 4 and tail[3][1] == "IDENT" and tail[3][4] == "doc":
+                a, b = attr if attr and attr[0] <= start and end <= attr[1] else (start, end)
+                found.append((" ".join(src[a:b].decode(errors="replace").split())[:EXCERPT], line_of(a)))
     return found
 
 
@@ -58,7 +88,7 @@ def report(findings, why):
 
 def main():
     ap = argparse.ArgumentParser(description=f"Comment-free crates: every workspace package with {TABLE} {KEY} = true has no comment "
-                                 "token in a tracked .rs file, except `// SAFETY: MARV-S-<digits>` (tokens from `rust-analyzer parse`).")
+                                 "token in a tracked .rs file, except `// SAFETY: MARV-S-<digits>` (tokens from `rust-analyzer parse`), and no `doc` attribute.")
     ap.add_argument("--file", help="ad hoc: this one file instead of the opted-in crates")
     args = ap.parse_args()
     if args.file:

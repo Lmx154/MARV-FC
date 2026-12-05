@@ -36,9 +36,10 @@ interrupt-save gate).
   ram-negative, rodata-negative, psram-negative  tools/check-ram-code.py exits 1
   save-irq-negative                              tools/stack-chain.py --gate-arch exits nonzero naming S4 and settings::save
   full run only, no build:
-  comments           tools/comments.py --file on a temporary file of a line, a block, an outer and an inner doc comment and two strings
-                     holding `//`: exits 1 with a FAIL line for each of the four comments and none for the strings; a file holding
-                     only `// SAFETY: MARV-S-001` exits 0
+  comments           tools/comments.py --file on a temporary file of a line, a block, an outer and an inner doc comment, the doc
+                     attributes #[doc = ..], #![doc = ..] and #[cfg_attr(.., doc = ..)], and two strings holding `//`: exits 1 with
+                     a FAIL line for each of the seven and none for the strings; a file holding only `// SAFETY: MARV-S-001` exits 0;
+                     a file with a syntax error exits 2
   lint-contracts     cargo clippy --release --example lint_negative exits 101 naming allow_attributes_without_reason and
                      disallowed_methods (a suppression without a reason, a flash erase and program outside the guard)
   then (also on failure) the default ELF is built again, so the release ELF is never left a negative-control build
@@ -218,7 +219,7 @@ if [ "$negative" -eq 1 ] && [ "$selector" != res ]; then
 fi
 if [ "$negative" -eq 1 ] && [ -z "$selector" ]; then
     echo "== negative control: comments"
-    printf '// line\n/* block */\n/// outer\nfn f() {\n    //! inner\n}\nconst A: &str = "// in a string";\nconst B: &str = r#"/* in a raw string */"#;\n' >"$work/comments-negative.rs"
+    printf '#![doc = "inner attribute"]\n// line\n/* block */\n/// outer\nfn f() {\n    //! inner\n}\nconst A: &str = "// in a string";\nconst B: &str = r#"/* in a raw string */"#;\n#[doc = "attribute"]\nstruct D;\n#[cfg_attr(all(), doc = "conditional")]\nstruct E;\n' >"$work/comments-negative.rs"
     python3 tools/comments.py --file "$work/comments-negative.rs" >"$work/check-comments.log" 2>&1
     status=$?
     grep '^FAIL comments: ' "$work/check-comments.log"
@@ -227,8 +228,12 @@ if [ "$negative" -eq 1 ] && [ -z "$selector" ]; then
     printf '// SAFETY: MARV-S-001\n' >"$work/comments-safety.rs"
     python3 tools/comments.py --file "$work/comments-safety.rs" >"$work/check-comments-safety.log" 2>&1
     safety=$?
-    echo "negative comments: comments.py --file exit $status (1 required), FAIL lines $failing (4 required), naming a string $strings (0 required); only a safety identifier: exit $safety (0 required)"
-    { [ "$status" -eq 1 ] && [ "$failing" -eq 4 ] && [ "$strings" -eq 0 ] && [ "$safety" -eq 0 ]; } || fail "negative control comments"
+    printf 'fn f() {\n    let x = ;\n' >"$work/comments-broken.rs"
+    python3 tools/comments.py --file "$work/comments-broken.rs" >"$work/check-comments-broken.log" 2>&1
+    broken=$?
+    cat "$work/check-comments-broken.log"
+    echo "negative comments: comments.py --file exit $status (1 required), FAIL lines $failing (7 required), naming a string $strings (0 required); only a safety identifier: exit $safety (0 required); a syntax error: exit $broken (2 required)"
+    { [ "$status" -eq 1 ] && [ "$failing" -eq 7 ] && [ "$strings" -eq 0 ] && [ "$safety" -eq 0 ] && [ "$broken" -eq 2 ]; } || fail "negative control comments"
     echo "== negative control: lint-contracts"
     cargo clippy --release --example lint_negative -- -D warnings >"$work/check-lint-contracts.log" 2>&1
     status=$?
