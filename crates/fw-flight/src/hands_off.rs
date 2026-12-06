@@ -4046,4 +4046,178 @@ mod tests {
         r.i.battery_low = true;
         assert_eq!(r.step().state, State::Land);
     }
+
+    #[test]
+    fn the_stick_loss_time_is_the_tunings_rc_fs_timeout() {
+        let tuned = Tuning { rc_fs_timeout_us: 2_500_000, ..Tuning::DEFAULT };
+        let mut r = Rig::new();
+        r.h = HandsOff::new(&tuned);
+        r.step();
+        r.i.armed = true;
+        assert_eq!(r.report(T0 + 1_000, Switch3::High).state, State::Pilot);
+        r.i.airborne = true;
+        assert_eq!(r.report(T0 + 2_000, Switch3::High).state, State::Pilot);
+        let last = r.last_report();
+        assert_eq!(r.at(last + 2_500_000).state, State::Pilot, "exactly the tuned time");
+        assert_eq!(r.at(last + 2_500_001).state, State::Hold);
+    }
+
+    #[test]
+    fn the_low_mark_counts_as_ever_airborne_and_only_an_armed_step_sets_or_keeps_it() {
+        let mut r = Rig::new();
+        r.i.td_held = false;
+        r.i.lifted = true;
+        r.step();
+        assert!(!r.h.ever_airborne(), "disarmed");
+        r.i.armed = true;
+        r.i.lifted = false;
+        assert_eq!(r.report(T0 + 1_000, Switch3::High).state, State::Pilot);
+        assert!(!r.h.ever_airborne());
+        r.i.lifted = true;
+        r.at(T0 + 2_000);
+        assert!(r.h.ever_airborne());
+        r.i.lifted = false;
+        r.at(T0 + 3_000);
+        assert!(r.h.ever_airborne(), "kept");
+        assert_eq!(r.at(T0 + 1_000 + LOSS + 1).state, State::Land, "lifted, TD not held: LAND, not STOP");
+        r.i.armed = false;
+        r.at(T0 + 4_000_000);
+        assert!(!r.h.ever_airborne(), "cleared on a disarmed step");
+    }
+
+    #[test]
+    fn only_an_arm_switch_stop_carries_the_ground_predicate() {
+        let mut r = Rig::pilot();
+        r.i.td_held = false;
+        let out = column(&mut r, 5);
+        assert_eq!((out.state, out.disarm, out.arm_stop_ground), (State::Stop, true, Some(false)), "in the air");
+        let mut r = Rig::pilot();
+        r.i.airborne = false;
+        let out = column(&mut r, 4);
+        assert_eq!((out.state, out.disarm, out.arm_stop_ground), (State::Stop, true, Some(true)), "on the ground");
+        let mut r = Rig::crsf_pilot();
+        let t = r.now() + 1_000;
+        let out = r.report_with(t, FULL, Switch3::High, false);
+        assert_eq!((out.state, out.reason, out.arm_stop_ground), (State::Stop, Some(Reason::ArmOff), Some(false)));
+        let mut r = Rig::land();
+        r.i.airborne = false;
+        let out = r.step();
+        assert_eq!((out.state, out.reason, out.disarm, out.arm_stop_ground), (State::Stop, Some(Reason::Landed), true, None));
+        let mut r = Rig::hold();
+        r.i.armed = false;
+        let out = r.step();
+        assert_eq!((out.state, out.reason, out.disarm, out.arm_stop_ground), (State::Stop, Some(Reason::Disarmed), false, None));
+        assert_eq!(Rig::hold().step().arm_stop_ground, None, "no stop");
+    }
+
+    #[test]
+    fn the_land_law_is_given_in_land_and_in_the_takeover_descent_only() {
+        let rigs: [(&str, fn() -> Rig, bool); 7] = [
+            ("pilot", Rig::pilot, false),
+            ("takeover", Rig::takeover, false),
+            ("hold", Rig::hold, false),
+            ("auto", Rig::auto, false),
+            ("return", Rig::ret, false),
+            ("blind", Rig::blind, false),
+            ("land", Rig::land, true),
+        ];
+        for (name, make, want) in rigs {
+            assert_eq!(make().step().land_law.is_some(), want, "{name}");
+        }
+        assert_eq!(Rig::new().step().land_law, None, "stop");
+        let mut r = Rig::takeover();
+        r.i.battery_critical = true;
+        let out = r.step();
+        assert!(out.takeover_descent && out.land_law.is_some());
+    }
+
+    #[test]
+    fn the_landing_reason_is_the_first_of_tier_battery_and_track_and_home_comes_last() {
+        let reason = |make: fn() -> Rig, tier: bool, critical: bool, fault: bool, home: bool| {
+            let mut r = make();
+            if tier {
+                r.drop_tier(Tier::T2);
+            }
+            r.i.battery_critical = critical;
+            r.h.track_fault = fault;
+            r.i.home_reached = home;
+            let t = r.now() + TIER_DEBOUNCE_US;
+            let out = r.at(t);
+            (out.state, out.reason)
+        };
+        assert_eq!(reason(Rig::hold, true, true, true, false), (State::Land, Some(Reason::Tier)));
+        assert_eq!(reason(Rig::hold, false, true, true, false), (State::Land, Some(Reason::BattCrit)));
+        assert_eq!(reason(Rig::hold, false, false, true, false), (State::Land, Some(Reason::Track)));
+        assert_eq!(reason(Rig::ret, true, false, false, true), (State::Land, Some(Reason::Tier)));
+        assert_eq!(reason(Rig::ret, false, true, false, true), (State::Land, Some(Reason::BattCrit)));
+        assert_eq!(reason(Rig::ret, false, false, true, true), (State::Land, Some(Reason::Track)));
+        assert_eq!(reason(Rig::ret, false, false, false, true), (State::Land, Some(Reason::Home)));
+    }
+
+    #[test]
+    fn the_flights_source_is_the_first_armed_steps_and_clears_when_disarmed() {
+        let mut r = Rig::pilot();
+        assert!(r.h.mavlink_flight());
+        let t = r.now() + 1_000;
+        r.i.crsf = r.i.crsf.map(|s| RcSample { source: RcSource::Crsf, t_us: t, ..s });
+        r.at(t);
+        assert!(r.h.mavlink_flight() && r.h.ho_allowed(), "a later report's source does not change it");
+        r.i.armed = false;
+        r.step();
+        assert!(!r.h.mavlink_flight() && r.h.ho_allowed(), "disarmed: no source");
+        r.i.armed = true;
+        let t = r.now() + 1_000;
+        r.i.crsf = r.i.crsf.map(|s| RcSample { t_us: t, ..s });
+        r.at(t);
+        assert!(!r.h.mavlink_flight() && !r.h.ho_allowed(), "the new arming's report is CRSF");
+    }
+
+    #[test]
+    fn low_reached_in_blind_uses_the_low_return_too() {
+        let mut r = Rig::blind();
+        r.heartbeat(r.now() + 1_000);
+        r.i.battery_low = true;
+        assert_eq!(r.step().state, State::Blind);
+        r.i.battery_low = false;
+        r.i.tier = Tier::T3;
+        assert_eq!(r.step().state, State::Land);
+        let out = r.cmd(Command::Abort);
+        assert_eq!((out.command, out.state), (Some(CommandResult::Accepted), State::Hold));
+        r.i.battery_low = true;
+        assert_eq!(r.step().state, State::Hold, "LOW reached in BLIND: used");
+    }
+
+    #[test]
+    fn an_entry_from_hold_or_land_does_not_set_a_new_anchor() {
+        let a = Some(([10.0, 10.0], 0.0));
+        let mut r = Rig::hold();
+        assert_eq!(r.h.anchor(), a);
+        r.i.position_ne_m = [12.0, 10.0];
+        assert_eq!(r.cmd(Command::Land).state, State::Land);
+        assert_eq!(r.h.anchor(), a, "HOLD to LAND");
+        let t = r.now() + 1_000;
+        assert_eq!(r.report(t, Switch3::Low).state, State::Takeover);
+        assert_eq!(r.h.anchor(), a, "LAND to TAKEOVER");
+    }
+
+    #[cfg(feature = "sim")]
+    #[test]
+    fn sim_clear_anchor_forgets_the_anchor_and_a_pending_one() {
+        let mut r = hold_from([0.0, 0.0], [0.0, 0.0]);
+        assert!(r.h.anchor().is_some());
+        r.h.sim_clear_anchor();
+        assert_eq!(r.h.anchor(), None);
+        r.i.position_ne_m = [100.0, 0.0];
+        r.step();
+        assert!(!r.h.track_fault());
+        let mut r = Rig::pilot();
+        r.i.position_ne_valid = false;
+        let t = r.last_report() + LOSS + 1;
+        assert_eq!(r.heartbeat(t).state, State::Hold);
+        assert_eq!(r.h.anchor(), None);
+        r.h.sim_clear_anchor();
+        r.i.position_ne_valid = true;
+        r.step();
+        assert_eq!(r.h.anchor(), None, "a pending anchor is forgotten too");
+    }
 }

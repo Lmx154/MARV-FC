@@ -38,7 +38,7 @@ fn finite(o: &LegOut) {
 }
 
 fn wp(g: &LegGuidance, k: usize) -> [f32; 3] {
-    g.wp[k]
+    g.wp_ned_m[k]
 }
 
 #[derive(Clone, Copy)]
@@ -288,13 +288,13 @@ fn vertical_rate_restarts_from_rest_at_entry() {
             let o = g.step(DT, p, true, true);
             p = [o.position_ne[0], o.position_ne[1], o.down_m];
         }
-        assert!((g.vd + LEG_CLIMB_MS).abs() < 1e-4, "{}", g.vd);
+        assert!((g.velocity_d_ms + LEG_CLIMB_MS).abs() < 1e-4, "{}", g.velocity_d_ms);
         if ret {
             assert!(g.enter_return(p, HOME, 40.0, R, 3.0));
         } else {
             assert!(g.enter(p, HOME, &ORIGIN, &m, 0, 3.0));
         }
-        assert_eq!(g.vd, 0.0);
+        assert_eq!(g.velocity_d_ms, 0.0);
         let o = g.step(DT, p, true, true);
         assert!((o.velocity_d_ms + LEG_ACC_Z_MSS * DT).abs() < 1e-6, "{ret}: {o:?}");
     }
@@ -840,5 +840,35 @@ fn closed_loop_corner_overshoot_drops_with_the_arrival_gate_and_the_accel_feed_f
         assert!(worst(o0) > 0.1 && worst(o1) > worst(o0), "control: {o0:?} {o1:?}");
         assert!(worst(o2) < 0.5 * worst(o0), "{o2:?} against {o0:?}");
         assert!(t2 < libm::atanf(A / fw_core::calib::GRAVITY_MSS).to_degrees() + 1.0 && (cruise < 5.0 || t2 < t0), "{t2} against {t0}");
+    }
+}
+
+#[test]
+fn the_arrival_radius_is_capped_by_the_track_fault_bound_less_the_margin_and_the_cruise_by_its_maximum() {
+    for speed in [2.0, 5.0] {
+        let cap = crate::hands_off::track_fault_m(speed) - ARRIVAL_MARGIN_M;
+        assert!(cap > 0.0 && cap < 100.0, "{cap}");
+        assert_eq!(LegGuidance::radius(100.0, speed), cap);
+        assert_eq!(LegGuidance::radius(cap / 2.0, speed), cap / 2.0);
+    }
+    assert_eq!(LegGuidance::radius(f32::NAN, 5.0), 0.0);
+    assert_eq!(LegGuidance::radius(-1.0, 5.0), 0.0);
+    assert_eq!(LegGuidance::cruise(3.0), 3.0);
+    assert_eq!(LegGuidance::cruise(100.0), LEG_SPEED_MAX_MS);
+    assert_eq!(LegGuidance::cruise(-1.0), 0.0);
+    assert_eq!(LegGuidance::cruise(f32::NAN), 0.0);
+}
+
+#[test]
+fn a_carrot_within_the_snap_distance_of_the_leg_end_is_at_the_end_and_at_rest() {
+    let m = mission(&[(100.0, 0.0, 10.0)], R);
+    for (gap_m, snaps) in [(0.5 * LEG_SNAP_M, true), (4.0 * LEG_SNAP_M, false)] {
+        let mut g = LegGuidance::new();
+        assert!(g.enter([0.0, 0.0, -10.0], HOME, &ORIGIN, &m, 0, 3.0));
+        g.s_m = g.line.len - gap_m;
+        let c = g.carrot_ne();
+        let o = g.step(DT, [c[0], c[1], -10.0], true, true);
+        assert_eq!(g.s_m == g.line.len, snaps, "gap {gap_m}");
+        assert_eq!((g.v_ms == 0.0, o.velocity_ne == [0.0; 2]), (snaps, snaps), "gap {gap_m}");
     }
 }

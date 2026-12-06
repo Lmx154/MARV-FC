@@ -3,6 +3,8 @@ use crate::tuning::Tuning;
 use fw_core::esc::LINES;
 
 pub const HARMONICS: usize = 3;
+const _: () = assert!(HARMONICS >= 1);
+const _: () = assert!(HARMONICS <= 3);
 
 pub fn usable(f1_hz: Option<f32>) -> Option<f32> {
     f1_hz.filter(|f| f.is_finite() && *f > 0.0)
@@ -228,6 +230,7 @@ mod tests {
     }
 
     fn gain(n: &mut Notch, f_hz: f32) -> f32 {
+        assert_eq!((f_hz * 2.0).fract(), 0.0, "the last 1600 samples are a whole number of cycles");
         let mut sum = 0.0_f64;
         for i in 0..3200 {
             let x = libm::sinf(core::f32::consts::TAU * f_hz * i as f32 / FS);
@@ -322,5 +325,81 @@ mod tests {
         a.apply([0.5, 0.1, 0.0]);
         a.reset();
         assert_eq!((a.coefs, a.banks, a.seeded), (b.coefs, b.banks, b.seeded));
+    }
+
+    #[test]
+    fn a_frequency_is_usable_when_finite_and_above_zero() {
+        assert_eq!(usable(Some(120.0)), Some(120.0));
+        assert_eq!(usable(Some(f32::MIN_POSITIVE)), Some(f32::MIN_POSITIVE));
+        for f in [0.0, -0.0, -5.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(usable(Some(f)), None, "{f}");
+        }
+        assert_eq!(usable(None), None);
+    }
+
+    #[test]
+    fn the_harmonics_in_use_are_the_tuned_count_clamped_to_one_through_the_most() {
+        for (tuned, want) in [(0, 1), (1, 1), (2, 2), (HARMONICS, HARMONICS), (HARMONICS + 5, HARMONICS)] {
+            let n = Notch::new(&Tuning { notch_harmonics: tuned, ..Tuning::DEFAULT }, FS);
+            assert_eq!(n.harmonics, want, "tuned {tuned}");
+        }
+    }
+
+    #[test]
+    fn a_new_notch_has_every_weight_zero_and_every_centre_the_lowest() {
+        let n = notch();
+        let w0 = core::f32::consts::TAU * Tuning::DEFAULT.notch_min_hz / FS;
+        let lowest = coef(libm::sinf(w0), libm::cosf(w0), Tuning::DEFAULT.notch_q, 0.0);
+        for row in &n.coefs {
+            for c in row {
+                assert_eq!(*c, lowest);
+            }
+        }
+    }
+
+    #[test]
+    fn the_three_axes_share_one_set_of_coefficients() {
+        let mut n = notch();
+        n.set_rotor_hz([Some(100.0), Some(130.0), None, Some(90.0)]);
+        for k in 0..400 {
+            let x = libm::sinf(0.37 * k as f32);
+            let y = n.apply([x, x, x]);
+            assert_eq!(y[0].to_bits(), y[1].to_bits(), "step {k}");
+            assert_eq!(y[0].to_bits(), y[2].to_bits(), "step {k}");
+        }
+    }
+
+    #[test]
+    fn a_stage_of_weight_zero_still_runs_so_its_memory_is_current() {
+        let mut n = notch();
+        n.set_rotor_hz([None; LINES]);
+        n.apply([1.0, 2.0, 3.0]);
+        n.apply([4.0, 5.0, 6.0]);
+        for (bank, x) in n.banks.iter().zip([4.0_f32, 5.0, 6.0]) {
+            for d in bank.delay.iter().flatten() {
+                assert_eq!(d.x1, x);
+            }
+        }
+    }
+
+    #[test]
+    fn the_first_sample_starts_each_stages_memory_at_its_own_input() {
+        let mut n = notch();
+        n.set_rotor_hz([Some(100.0), None, None, None]);
+        for k in 0..5 {
+            let y = n.apply([1.5, -2.5, 0.25]);
+            for (got, want) in y.iter().zip([1.5_f32, -2.5, 0.25]) {
+                assert!((got - want).abs() <= 1e-5, "step {k}: {got} vs {want}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_stage_mixes_its_notched_output_with_its_input_by_its_weight() {
+        let mut n = Notch::new(&Tuning { notch_harmonics: 1, ..Tuning::DEFAULT }, FS);
+        n.set_rotor_hz([Some(55.0), None, None, None]);
+        assert_eq!(n.coefs[0][0].w, 0.5);
+        let got = gain(&mut n, 55.0);
+        assert!((got - 0.5).abs() <= 2e-3, "{got}");
     }
 }

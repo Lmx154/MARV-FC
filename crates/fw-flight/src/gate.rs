@@ -9,6 +9,7 @@ use fw_core::rc::{RcSample, RcSource};
 use marv_card::{IDLE_LEVEL, LEVEL_MAX};
 
 pub const FLIGHT_GAP_DISARM_US: u64 = 100_000;
+const _: () = assert!(FLIGHT_GAP_DISARM_US == fw_core::health::Limits::DESIGN.recovery_backoff_ms[0] as u64 * 1_000);
 
 pub const RESTART_WINDOW_US: u64 = 5_000_000;
 
@@ -117,7 +118,7 @@ pub struct Gate {
     cos_angle_max: f32,
     stop_us: Option<u64>,
     fall: Fall,
-    f_at: Option<(u64, f32)>,
+    f_ms2_at: Option<(u64, f32)>,
     arm_note: Option<(u64, ArmNote)>,
     fall_note: Option<(u64, FallNote)>,
     #[cfg(test)]
@@ -138,7 +139,7 @@ impl Gate {
             cos_angle_max: libm::cosf(tuning.angle_max_rad),
             stop_us: None,
             fall: Fall::Wait,
-            f_at: None,
+            f_ms2_at: None,
             arm_note: None,
             fall_note: None,
             #[cfg(test)]
@@ -214,7 +215,7 @@ impl Gate {
                     if restart {
                         let x100 = |v: f32| (v * 100.0 + 0.5) as u32;
                         let t_ms = self.stop_us.map_or(0, |s| t_us.saturating_sub(s) / 1000);
-                        let f = self.f_at.map_or(0.0, |(_, f)| f);
+                        let f = self.f_ms2_at.map_or(0.0, |(_, f)| f);
                         self.arm_note = Some((
                             t_us,
                             ArmNote::Restart {
@@ -279,7 +280,7 @@ impl Gate {
     pub(crate) fn fall_step(&mut self, t_us: u64, f_ms2: [f32; 3]) {
         let [x, y, z] = f_ms2;
         let f = libm::sqrtf(x * x + y * y + z * z);
-        self.f_at = Some((t_us, f));
+        self.f_ms2_at = Some((t_us, f));
         #[cfg(test)]
         let settle = if self.settle_off { 0 } else { FALL_SETTLE_US };
         #[cfg(not(test))]
@@ -310,7 +311,7 @@ impl Gate {
     }
 
     fn restart_ok(&self, t_us: u64) -> bool {
-        let low_now = self.f_at.is_some_and(|(t, f)| t == t_us && f < FREEFALL_G * GRAVITY_MSS);
+        let low_now = self.f_ms2_at.is_some_and(|(t, f)| t == t_us && f < FREEFALL_G * GRAVITY_MSS);
         self.stop_us.is_some_and(|s| t_us.saturating_sub(s) <= RESTART_WINDOW_US)
             && ((self.fall == Fall::On && low_now) || BENCH)
     }
@@ -1256,5 +1257,77 @@ mod tests {
                 HS_N.end_save();
             }
         }
+    }
+
+    #[test]
+    fn the_arming_throttle_is_allowed_up_to_the_limit_and_refused_above_it() {
+        static HS_THR: Handshake = Handshake::new();
+        HS_THR.set_permit(true);
+        let limit = Tuning::DEFAULT.arm_thr_max;
+        let above = f32::from_bits(limit.to_bits() + 1);
+        for (thr, arms) in [(limit, true), (above, false)] {
+            let mut gate = Gate::new(&Tuning::DEFAULT, &HS_THR);
+            step(&mut gate, 1_000, Some(report(1_000, false, 0.0)), LEVELS);
+            let cmd = step(&mut gate, 2_000, Some(report(2_000, true, thr)), LEVELS);
+            assert_eq!((gate.armed(), cmd.throttles().is_some()), (arms, arms), "throttle {thr}");
+            gate.disarm();
+        }
+    }
+
+    #[test]
+    fn the_refusal_names_the_first_failed_check_in_the_order_of_the_checks() {
+        static HS_ORD: Handshake = Handshake::new();
+        HS_ORD.set_permit(true);
+        assert!(HS_ORD.begin_save());
+        let mut gate = Gate::new(&Tuning::DEFAULT, &HS_ORD);
+        let (s, c) = (libm::sinf(0.6), libm::cosf(0.6));
+        let order = [Refusal::Thr, Refusal::Tilt, Refusal::Rates, Refusal::Lean, Refusal::Ctl, Refusal::Ms, Refusal::Busy];
+        let mut t = 1_000;
+        for (fixed, want) in order.into_iter().enumerate() {
+            t += 1_000;
+            step(&mut gate, t, Some(report(t, false, 0.0)), LEVELS);
+            t += 1_000;
+            let attitude = if fixed > 3 { [1.0, 0.0, 0.0, 0.0] } else { [c, s, 0.0, 0.0] };
+            let valid = Valid { tilt: fixed > 1, rates: fixed > 2, ..Valid::NONE };
+            let nav = NavState { attitude, valid, ..level_nav(t) };
+            let rc = RcSample { source: RcSource::Receiver, mission: fixed <= 5, ..report(t, true, if fixed > 0 { 0.0 } else { 0.5 }) };
+            let levels = (fixed > 4).then_some(MotorLevels { level: [600; 4] });
+            gate.apply(t, Some(&rc), &nav, levels.as_ref(), false, false);
+            assert_eq!(gate.arm_note(), Some(ArmNote::Refused(want)), "{want:?}");
+        }
+    }
+
+    #[test]
+    fn a_disarm_from_disarmed_leaves_a_handshake_flag_the_gate_did_not_set() {
+        static HS_FOREIGN: Handshake = Handshake::new();
+        HS_FOREIGN.set_permit(true);
+        assert!(HS_FOREIGN.try_arm());
+        let mut gate = Gate::new(&Tuning::DEFAULT, &HS_FOREIGN);
+        gate.disarm();
+        assert!(HS_FOREIGN.armed());
+        step(&mut gate, 1_000, Some(report(1_000, false, 0.0)), LEVELS);
+        assert!(!gate.armed() && HS_FOREIGN.armed());
+    }
+
+    #[test]
+    fn the_restart_waives_the_lean_check_as_well_as_the_throttle_check() {
+        static HS_LEAN: Handshake = Handshake::new();
+        HS_LEAN.set_permit(true);
+        let (s, c) = (libm::sinf(0.6), libm::cosf(0.6));
+        let lean = |t| NavState { attitude: [c, s, 0.0, 0.0], ..level_nav(t) };
+        let mut gate = Gate::new(&Tuning::DEFAULT, &HS_LEAN);
+        let mut t = 1_000;
+        armed_at_hover(&mut gate, &mut t);
+        t += 1_000;
+        gate.stop(t, Some(false));
+        for k in 0..600 {
+            t += 1_000;
+            let rc = (k % 10 == 0).then(|| report(t, false, 0.0));
+            fall_apply(&mut gate, t, rc, -0.1 * GRAVITY_MSS, Some(lean(t)));
+        }
+        t += 1_000;
+        let cmd = fall_apply(&mut gate, t, Some(report(t, true, 0.0)), -0.1 * GRAVITY_MSS, Some(lean(t)));
+        assert!(gate.armed() && cmd.throttles().is_some());
+        assert!(matches!(gate.arm_note(), Some(ArmNote::Restart { .. })), "{:?}", gate.arm_note());
     }
 }

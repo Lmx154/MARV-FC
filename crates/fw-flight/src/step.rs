@@ -57,6 +57,13 @@ pub enum BattDescent {
     NoHeight = 3,
 }
 
+const _: () = assert!(
+    BattDescent::Off as u8 == 0
+        && BattDescent::Descending as u8 == 1
+        && BattDescent::Cancelled as u8 == 2
+        && BattDescent::NoHeight as u8 == 3
+);
+
 const NOTCH_POLES_DEFAULT: i32 = 14;
 
 const NOTCH_POLES_RANGE: core::ops::RangeInclusive<i32> = 2..=64;
@@ -67,6 +74,7 @@ pub const LAND_SPEED_MS: f32 = 0.5;
 
 pub const LAND_SPEED_HIGH_MS: f32 = 1.5;
 
+
 pub const LAND_ALT_LOW_M: f32 = 10.0;
 
 pub const LAND_RATE_ACC_MSS: f32 = 1.0;
@@ -75,6 +83,8 @@ const LAND_SLOW_MARGIN_M: f32 =
     (LAND_SPEED_HIGH_MS * LAND_SPEED_HIGH_MS - LAND_SPEED_MS * LAND_SPEED_MS) / (2.0 * LAND_RATE_ACC_MSS);
 
 const HOME_VD_MAX_MS: f32 = LAND_SPEED_MS;
+
+const _: () = assert!((LAND_SPEED_HIGH_MS + HOME_VD_MAX_MS) / LAND_RATE_ACC_MSS <= 2.0);
 
 const HOME_WAIT_US: u64 = (guidance::LEG_CLIMB_MS / LAND_RATE_ACC_MSS * 1e6) as u64;
 
@@ -92,10 +102,18 @@ const HOVER_SIN_PITCH_MAX: f32 = 0.087_155_74;
 const HOVER_MIN_G: f32 = 1.0 / GAIN_MAX;
 const HOVER_MAX_G: f32 = 1.0 / GAIN_MIN;
 
+const _: () = assert!((HOVER_MIN_G - 0.685).abs() < 0.005 && (HOVER_MAX_G - 1.61).abs() < 0.005);
+
 const GAIN_MAX: f32 = 1.46;
 const GAIN_MIN: f32 = 0.62;
 
+const _: () = assert!(
+    (GAIN_MAX - 1.30 * (1.0 + CARD_CHECK_FRAC)).abs() < 0.005 && (GAIN_MIN - 0.70 * (1.0 - CARD_CHECK_FRAC)).abs() < 0.005
+);
+
 pub const EVER_AIRBORNE_G: f32 = 0.5 / GAIN_MAX;
+
+const _: () = assert!((EVER_AIRBORNE_G - 0.34).abs() < 0.005);
 
 pub const SURE_LIFTED_US: u64 = 500_000;
 
@@ -2493,6 +2511,53 @@ mod tests {
             assert_eq!(out.allocation.is_some(), allocated);
             assert_eq!(out.demand.is_ok(), allocated);
             assert_eq!(out.motors, MotorCommand::STOP);
+        }
+    }
+
+    #[test]
+    fn valid_bits_are_tilt_1_heading_2_rates_4_velocity_ne_8_velocity_d_16_position_ne_32_position_d_64() {
+        let none = Valid::NONE;
+        assert_eq!(valid_bits(&none), 0);
+        assert_eq!(valid_bits(&Valid { tilt: true, ..none }), 1);
+        assert_eq!(valid_bits(&Valid { heading: true, ..none }), 2);
+        assert_eq!(valid_bits(&Valid { rates: true, ..none }), 4);
+        assert_eq!(valid_bits(&Valid { velocity_ne: true, ..none }), 8);
+        assert_eq!(valid_bits(&Valid { velocity_d: true, ..none }), 16);
+        assert_eq!(valid_bits(&Valid { position_ne: true, ..none }), 32);
+        assert_eq!(valid_bits(&Valid { position_d: true, ..none }), 64);
+    }
+
+    #[test]
+    fn mode_codes_are_acro_0_angle_1_altitude_2_position_3() {
+        assert_eq!(
+            [Mode::Acro, Mode::Angle, Mode::Altitude, Mode::Position].map(mode_code),
+            [0, 1, 2, 3]
+        );
+    }
+
+    #[test]
+    fn leg_msg_is_the_index_in_two_digits_and_at_most_99() {
+        assert_eq!(&leg_msg(0), b"HO WP 00");
+        assert_eq!(&leg_msg(7), b"HO WP 07");
+        assert_eq!(&leg_msg(42), b"HO WP 42");
+        assert_eq!(&leg_msg(99), b"HO WP 99");
+        assert_eq!(&leg_msg(100), b"HO WP 99");
+        assert_eq!(&leg_msg(255), b"HO WP 99");
+    }
+
+    #[test]
+    fn card_check_pct_is_at_most_999() {
+        let log = Cell::new(0);
+        let rec = Rec {
+            log: &log,
+            valid: Valid::NONE,
+            accept: true,
+        };
+        let mut flight = Flight::new(rec, rec, rec, &Tuning::DEFAULT, &HANDSHAKE);
+        flight.hover_us = HOVER_VALID_US;
+        for ratio in [10.0, 20.0, 1000.0] {
+            flight.hover_n = ratio * MASS * GRAVITY_MSS;
+            assert_eq!(flight.card_check_pct(), Some(999), "{ratio}");
         }
     }
 

@@ -9,6 +9,7 @@ pub use fw_core::esc::{
 pub const PERIOD_US: u64 = 1_000;
 
 pub const BURST_FRAMES: u8 = 10;
+const _: () = assert!(BURST_FRAMES >= 6);
 
 pub const BURST_GATE_US: u64 = 1_000_000;
 
@@ -888,5 +889,17 @@ mod tests {
             ending(2, 2, 100, TestCause::Limit, Some(10_000_000), 13_030_000)
         );
         assert_eq!(s.throttle_frames, 905);
+    }
+
+    #[test]
+    fn the_read_failure_and_start_counts_saturate() {
+        let mut esc = Esc::new();
+        esc.status.flight_read_failures = u32::MAX - 1;
+        esc.status.starts = u32::MAX - 1;
+        for _ in 0..3 {
+            esc.flight_read_failed();
+            esc.start_begin();
+        }
+        assert_eq!((esc.status().flight_read_failures, esc.status().starts), (u32::MAX, u32::MAX));
     }
 }

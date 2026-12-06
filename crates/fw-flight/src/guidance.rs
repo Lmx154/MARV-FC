@@ -78,7 +78,7 @@ impl Line {
 
 #[derive(Clone, Copy, Debug)]
 pub struct LegGuidance {
-    wp: [[f32; 3]; GDN_TARGETS],
+    wp_ned_m: [[f32; 3]; GDN_TARGETS],
     count: usize,
     radius_m: f32,
     cruise_ms: f32,
@@ -86,11 +86,11 @@ pub struct LegGuidance {
     phase: LegPhase,
     line: Line,
     home_ne: [f32; 2],
-    s: f32,
-    v: f32,
-    d: f32,
-    d_goal: f32,
-    vd: f32,
+    s_m: f32,
+    v_ms: f32,
+    down_m: f32,
+    down_goal_m: f32,
+    velocity_d_ms: f32,
     e_m: f32,
     #[cfg(test)]
     lag_unsigned: bool,
@@ -107,7 +107,7 @@ impl Default for LegGuidance {
 impl LegGuidance {
     pub const fn new() -> Self {
         LegGuidance {
-            wp: [[0.0; 3]; GDN_TARGETS],
+            wp_ned_m: [[0.0; 3]; GDN_TARGETS],
             count: 0,
             radius_m: 0.0,
             cruise_ms: 0.0,
@@ -115,11 +115,11 @@ impl LegGuidance {
             phase: LegPhase::Idle,
             line: Line { start: [0.0; 2], end: [0.0; 2], len: 0.0, dir: [0.0; 2] },
             home_ne: [0.0; 2],
-            s: 0.0,
-            v: 0.0,
-            d: 0.0,
-            d_goal: 0.0,
-            vd: 0.0,
+            s_m: 0.0,
+            v_ms: 0.0,
+            down_m: 0.0,
+            down_goal_m: 0.0,
+            velocity_d_ms: 0.0,
             e_m: 0.0,
             #[cfg(test)]
             lag_unsigned: false,
@@ -138,7 +138,7 @@ impl LegGuidance {
             return false;
         }
         let mut d_prev = pd;
-        for (dst, (&(lat_e7, lon_e7), &z)) in self.wp.iter_mut().zip(mission.targets.iter().zip(mission.alts_m.iter())).take(count) {
+        for (dst, (&(lat_e7, lon_e7), &z)) in self.wp_ned_m.iter_mut().zip(mission.targets.iter().zip(mission.alts_m.iter())).take(count) {
             let [n, e, _] = ned_from_geo(origin, &GeoPoint { lat_e7, lon_e7, alt_mm: origin.alt_mm });
             let d = home.d - z;
             let d = if d.is_finite() { d } else { d_prev };
@@ -188,12 +188,12 @@ impl LegGuidance {
     }
 
     pub fn down_m(&self) -> f32 {
-        self.d
+        self.down_m
     }
 
     pub fn lead_ok(&self, d_m: f32, lead_s: f32) -> bool {
-        let rate = if self.d_goal > self.d { LEG_DESCENT_MS } else { LEG_CLIMB_MS };
-        libm::fabsf(d_m - self.d) < rate * lead_s
+        let rate = if self.down_goal_m > self.down_m { LEG_DESCENT_MS } else { LEG_CLIMB_MS };
+        libm::fabsf(d_m - self.down_m) < rate * lead_s
     }
 
     #[allow(clippy::manual_clamp, reason = "not `clamp`: flight-core code, no panic path")]
@@ -205,40 +205,40 @@ impl LegGuidance {
         }
         let veh = [pn, pe];
         let mut event = LegEvent::None;
-        let stopped = self.s >= self.line.len;
+        let stopped = self.s_m >= self.line.len;
         #[cfg(test)]
         let stopped = stopped || self.arrive_at_radius;
         match self.phase {
             LegPhase::Leg => {
-                if Self::dist(veh, self.line.end) <= self.radius_m && self.d == self.d_goal && stopped {
+                if Self::dist(veh, self.line.end) <= self.radius_m && self.down_m == self.down_goal_m && stopped {
                     if self.idx + 1 >= self.count {
                         self.phase = LegPhase::Done;
-                        self.s = self.line.len;
-                        self.v = 0.0;
+                        self.s_m = self.line.len;
+                        self.v_ms = 0.0;
                     } else {
                         event = LegEvent::Arrived(self.active());
                         self.idx += 1;
                         let [n, e, d] = self.waypoint(self.idx);
                         self.line = Line::new(self.line.end, [n, e]);
-                        self.s = self.line.project(veh);
-                        self.v = 0.0;
-                        self.d_goal = d;
+                        self.s_m = self.line.project(veh);
+                        self.v_ms = 0.0;
+                        self.down_goal_m = d;
                     }
                 }
             }
             LegPhase::Climb => {
-                if self.d == self.d_goal {
+                if self.down_m == self.down_goal_m {
                     self.phase = LegPhase::HomeLeg;
                     self.line = Line::new(self.line.end, self.home_ne);
-                    self.s = 0.0;
-                    self.v = 0.0;
+                    self.s_m = 0.0;
+                    self.v_ms = 0.0;
                 }
             }
             LegPhase::HomeLeg => {
                 if Self::dist(veh, self.line.end) <= self.radius_m && stopped {
                     self.phase = LegPhase::Home;
-                    self.s = self.line.len;
-                    self.v = 0.0;
+                    self.s_m = self.line.len;
+                    self.v_ms = 0.0;
                 }
             }
             LegPhase::Idle | LegPhase::Done | LegPhase::Home => {}
@@ -253,27 +253,27 @@ impl LegGuidance {
         let k = if ahead { 1.0 } else { (1.0 - Self::dist(veh, c) / LAG_E_MAX_M).max(0.0).min(1.0) };
         let dte = k * dt;
         let mut accel = 0.0;
-        if self.s < self.line.len {
-            let (a, r) = (Tuning::GUIDANCE_ACC_MS2, self.line.len - self.s);
-            let brake = 0.5 * (sqrtf((a * a * dte * dte + 8.0 * a * r - 4.0 * a * dte * self.v).max(0.0)) - a * dte);
+        if self.s_m < self.line.len {
+            let (a, r) = (Tuning::GUIDANCE_ACC_MS2, self.line.len - self.s_m);
+            let brake = 0.5 * (sqrtf((a * a * dte * dte + 8.0 * a * r - 4.0 * a * dte * self.v_ms).max(0.0)) - a * dte);
             let target_v = self.cruise_ms.min(brake.max(0.0));
             let max_dv = a * dte;
-            let v_new = self.v + (target_v - self.v).max(-max_dv).min(max_dv);
+            let v_new = self.v_ms + (target_v - self.v_ms).max(-max_dv).min(max_dv);
             if dt > 0.0 {
-                accel = (k * (v_new - self.v) / dt).max(-a).min(a);
+                accel = (k * (v_new - self.v_ms) / dt).max(-a).min(a);
             }
-            let s_new = self.s + 0.5 * (self.v + v_new) * dte;
-            (self.s, self.v) = if s_new >= self.line.len - LEG_SNAP_M { (self.line.len, 0.0) } else { (s_new, v_new) };
+            let s_new = self.s_m + 0.5 * (self.v_ms + v_new) * dte;
+            (self.s_m, self.v_ms) = if s_new >= self.line.len - LEG_SNAP_M { (self.line.len, 0.0) } else { (s_new, v_new) };
         } else {
-            self.v = 0.0;
+            self.v_ms = 0.0;
         }
-        let vel = [self.line.dir[0] * self.v * k, self.line.dir[1] * self.v * k];
+        let vel = [self.line.dir[0] * self.v_ms * k, self.line.dir[1] * self.v_ms * k];
         let acc = [self.line.dir[0] * accel, self.line.dir[1] * accel];
         let mut accel_d = 0.0;
         if lead_ok {
-            let gap = self.d_goal - self.d;
+            let gap = self.down_goal_m - self.down_m;
             let sign = libm::copysignf(1.0, gap);
-            let (a, r, v) = (LEG_ACC_Z_MSS, libm::fabsf(gap), self.vd * sign);
+            let (a, r, v) = (LEG_ACC_Z_MSS, libm::fabsf(gap), self.velocity_d_ms * sign);
             let cap = if gap > 0.0 { LEG_DESCENT_MS } else { LEG_CLIMB_MS };
             let brake = 0.5 * (sqrtf((a * a * dt * dt + 8.0 * a * r - 4.0 * a * dt * v).max(0.0)) - a * dt);
             let target_v = cap.min(brake.max(0.0));
@@ -283,30 +283,30 @@ impl LegGuidance {
                 accel_d = (sign * (v_new - v) / dt).max(-LEG_ACC_Z_MSS).min(LEG_ACC_Z_MSS);
             }
             let r_new = r - 0.5 * (v + v_new) * dt;
-            (self.d, self.vd) = if r_new <= LEG_SNAP_M { (self.d_goal, 0.0) } else { (self.d_goal - sign * r_new, sign * v_new) };
+            (self.down_m, self.velocity_d_ms) = if r_new <= LEG_SNAP_M { (self.down_goal_m, 0.0) } else { (self.down_goal_m - sign * r_new, sign * v_new) };
         } else {
-            self.vd = 0.0;
+            self.velocity_d_ms = 0.0;
         }
         self.e_m = Self::dist(veh, self.carrot_ne());
-        self.out(vel, acc, self.vd, accel_d, false, event)
+        self.out(vel, acc, self.velocity_d_ms, accel_d, false, event)
     }
 
     fn begin(&mut self, d: f32, d_goal: f32) {
-        self.s = 0.0;
-        self.v = 0.0;
-        self.d = d;
-        self.d_goal = d_goal;
-        self.vd = 0.0;
+        self.s_m = 0.0;
+        self.v_ms = 0.0;
+        self.down_m = d;
+        self.down_goal_m = d_goal;
+        self.velocity_d_ms = 0.0;
         self.e_m = 0.0;
     }
 
     fn waypoint(&self, k: usize) -> [f32; 3] {
-        self.wp.get(k).copied().unwrap_or([self.line.end[0], self.line.end[1], self.d_goal])
+        self.wp_ned_m.get(k).copied().unwrap_or([self.line.end[0], self.line.end[1], self.down_goal_m])
     }
 
     fn carrot_ne(&self) -> [f32; 2] {
         let l = &self.line;
-        if self.s >= l.len { l.end } else { [l.start[0] + l.dir[0] * self.s, l.start[1] + l.dir[1] * self.s] }
+        if self.s_m >= l.len { l.end } else { [l.start[0] + l.dir[0] * self.s_m, l.start[1] + l.dir[1] * self.s_m] }
     }
 
     fn level_event(&self) -> LegEvent {
@@ -322,7 +322,7 @@ impl LegGuidance {
             position_ne: self.carrot_ne(),
             velocity_ne,
             accel_ne,
-            down_m: self.d,
+            down_m: self.down_m,
             velocity_d_ms,
             accel_d_mss,
             e_m: self.e_m,
