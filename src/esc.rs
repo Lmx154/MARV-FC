@@ -92,6 +92,10 @@ pub async fn task(mut drv: Driver, mut test: TripleReader<'static, TestCmd>) -> 
     let mut deadline = crate::now_us();
     loop {
         let t0 = crate::now_us();
+        #[cfg(feature = "panic-flight")]
+        if crate::watchdog::PANIC_FLIGHT_GO.load(Ordering::Relaxed) {
+            defmt::panic!("panic-flight: the ESC task on the flight core panics on purpose");
+        }
         let (cmd, _) = test.read();
         let flight = match crate::flight::OUT.try_read(1) {
             Some(o) => (o.t_us, o.motors),
@@ -124,6 +128,11 @@ static ENDED_SEQ: AtomicU32 = AtomicU32::new(0);
 
 fn snapshot() -> EscStatus {
     ESC.try_read(READ_ATTEMPTS).unwrap_or(EscStatus::INITIAL)
+}
+
+#[cfg(feature = "panic-flight")]
+pub fn test_spin_first_us() -> Option<u64> {
+    snapshot().test_spin.map(|s| s.first_us)
 }
 
 pub fn flight_spin() -> bool {

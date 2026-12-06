@@ -114,6 +114,8 @@ pub fn boot(wd: &mut Watchdog) {
         },
         Ordering::Relaxed,
     );
+    #[cfg(feature = "panic-flight")]
+    panic_flight_checks(reason, record);
     let report = wdg::boot_report(kind, record);
     let line = report.map_or(TextLine::new(format_args!("nothing")), |r| {
         TextLine::new(format_args!("{}", r))
@@ -201,6 +203,8 @@ pub fn start_monitor(wd: Watchdog) {
 }
 
 pub fn report(begun_seen: &mut u32, ended_seen: &mut u32) {
+    #[cfg(feature = "panic-flight")]
+    panic_flight_poll();
     let begun = BEGUN.load(Ordering::Acquire);
     if begun != *begun_seen {
         *begun_seen = begun;
@@ -418,4 +422,89 @@ pub async fn hang_flight_arm() {
         }
     })
     .await
+}
+
+#[cfg(feature = "panic-flight")]
+pub static PANIC_FLIGHT_GO: AtomicBool = AtomicBool::new(false);
+
+#[cfg(feature = "panic-flight")]
+const PANIC_AFTER_SPIN_US: u64 = 1_000_000;
+
+#[cfg(feature = "panic-flight")]
+const NOTICE_MAX_MS: u32 = wdg::STALL_MS + CHECK_MS;
+
+#[cfg(feature = "panic-flight")]
+static PANIC_FLIGHT_ANNOUNCED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(feature = "panic-flight")]
+fn panic_flight_poll() {
+    if !HANG_ARMED.load(Ordering::Relaxed) {
+        return;
+    }
+    if !PANIC_FLIGHT_ANNOUNCED.swap(true, Ordering::Relaxed) {
+        defmt::info!(
+            "[INFO] panic-flight: armed; start a motor test (props off) that spins longer than {=u64} ms: the flight core panics once the spin has run that long, once per power cycle",
+            PANIC_AFTER_SPIN_US / 1000
+        );
+    }
+    let Some(first_us) = crate::esc::test_spin_first_us() else {
+        return;
+    };
+    let spun_us = crate::now_us().saturating_sub(first_us);
+    if spun_us < PANIC_AFTER_SPIN_US || !HANG_ARMED.swap(false, Ordering::Relaxed) {
+        return;
+    }
+    defmt::info!(
+        "[INFO] panic-flight: the flight core panics now, at {=u64} ms of uptime, {=u64} ms into the motor test spin",
+        Instant::now().as_millis(),
+        spun_us / 1000
+    );
+    defmt::info!(
+        "[INFO] panic-flight: WATCH THE MOTOR and time how long it keeps turning after this line; its frames stop with the panic, the monitor notices after {=u32} to {=u32} ms and stops feeding, the board resets {=u32} ms after the last feed; the firmware cannot see the motor",
+        wdg::STALL_MS,
+        NOTICE_MAX_MS,
+        PERIOD_MS
+    );
+    PANIC_FLIGHT_GO.store(true, Ordering::Relaxed);
+}
+
+#[cfg(feature = "panic-flight")]
+fn panic_flight_check(pass: bool, what: &str, value: u32) {
+    if pass {
+        defmt::info!("[PASS] panic-flight: {=str} ({=u32})", what, value);
+    } else {
+        defmt::error!("[FAIL] panic-flight: {=str} ({=u32})", what, value);
+    }
+}
+
+#[cfg(feature = "panic-flight")]
+fn panic_flight_checks(reason: Option<ResetReason>, record: Option<scratch::Record>) {
+    let Some(reason) = reason else {
+        return;
+    };
+    panic_flight_check(
+        matches!(reason, ResetReason::TimedOut),
+        "the reset was the watchdog's (reset reason: 1 TimedOut, 2 Forced)",
+        match reason {
+            ResetReason::TimedOut => 1,
+            ResetReason::Forced => 2,
+        },
+    );
+    panic_flight_check(
+        record.is_some_and(|r| r.reason == Reason::StallFlight),
+        "the record names the flight core (record: 0 none, 1 core 0 stall, 2 flight core stall, 3 requested)",
+        record.map_or(0, |r| r.reason as u32 + 1),
+    );
+    let age_ms = record.map_or(0, |r| r.age_ms());
+    panic_flight_check(
+        record.is_some() && (wdg::STALL_MS..=NOTICE_MAX_MS).contains(&age_ms),
+        "the recorded stall age is from STALL_MS to STALL_MS + CHECK_MS, in ms",
+        age_ms,
+    );
+    let task_id = record.map_or(task::NONE, |r| r.task_id);
+    panic_flight_check(
+        matches!(task_id, task::FBEAT | task::IMU1 | task::IMU2),
+        "the recorded task is one the flight core tags (16 FBEAT, 17 IMU1, 18 IMU2)",
+        u32::from(task_id),
+    );
 }

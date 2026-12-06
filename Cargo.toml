@@ -179,6 +179,8 @@ hang-core0 = []
 hang-flight = []
 spin-1s = []
 hang-irqoff = []
+# Props-off bench of a flight-core panic (src/watchdog.rs, src/esc.rs): once per power cycle, 1 s after a bench motor-test spin starts, the ESC task panics on purpose; after the watchdog's reset the boot checks the reset reason and the record against the monitor's design. PROPS OFF; never for flight.
+panic-flight = []
 
 # The supervisor's periodic `[STAT]` lines (uptime, devices, watchdog) are not printed.
 quiet-stat = []
