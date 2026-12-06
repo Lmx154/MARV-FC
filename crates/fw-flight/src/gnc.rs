@@ -354,4 +354,31 @@ mod tests {
         };
         assert!(!baro.covers(&altitude.requires()));
     }
+
+    #[test]
+    fn an_attitude_only_estimator_has_no_origin() {
+        let mut m = Mahony::new(&Tuning::DEFAULT);
+        assert_eq!(m.origin(), None);
+        for i in 0..400u64 {
+            let s = Sensors {
+                imu1: ImuSample {
+                    reading: ImuReading {
+                        gyro_rads: [0.0; 3],
+                        accel_ms2: [0.0, 0.0, -9.8],
+                        temperature_c: 0.0,
+                    },
+                    t_us: i * 1_250,
+                    seq: i as u32,
+                },
+                imu2: None,
+                baro: None,
+                mag: None,
+                gnss: None,
+                external: None,
+            };
+            m.set_armed(true);
+            m.update(&s);
+            assert_eq!(m.origin(), None, "step {i}");
+        }
+    }
 }

@@ -178,6 +178,7 @@ struct ImuEntry {
     gyro: [f32; 3],
     accel: [f32; 3],
 }
+const _: () = assert!(size_of::<ImuEntry>() == 32);
 
 #[derive(Clone, Copy, Debug, Default)]
 struct BaroWait {
@@ -1654,6 +1655,21 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_delay_equal_to_the_buffer_is_accepted() {
+        let t = Tuning { nav_gps_delay_us: Tuning::DEFAULT.nav_buffer_us, ..Tuning::DEFAULT };
+        assert!(Eskf::new(&t).is_ok());
+    }
+
+    #[test]
+    fn with_gps_vd_refuses_a_zero_predict_period_and_an_s_ring_too_short_and_accepts_the_exact_size() {
+        let zero = Tuning { nav_predict_us: 0, ..Tuning::DEFAULT };
+        assert_eq!(Eskf::with_gps_vd(&zero).err(), Some(EskfError::RingTooSmall));
+        let long = Tuning { nav_buffer_us: Tuning::DEFAULT.nav_buffer_us + Tuning::DEFAULT.nav_predict_us, ..Tuning::DEFAULT };
+        assert_eq!(Eskf::with_gps_vd(&long).err(), Some(EskfError::RingTooSmall));
+        assert!(Eskf::with_gps_vd(&Tuning::DEFAULT).is_ok());
+    }
+
+    #[test]
     fn o1_ned_from_geo_across_the_wrap_and_by_hand() {
         let o = GeoPoint { lat_e7: 0, lon_e7: 1_799_999_000, alt_mm: 0 };
         let p = GeoPoint { lat_e7: 10_000, lon_e7: -1_799_999_000, alt_mm: -2_500 };
@@ -1860,6 +1876,107 @@ pub(crate) mod tests {
         assert!(s2.gps_disarmed > s1.gps_disarmed);
         run(&mut f, &mut w, 1.0, |_| true, |_, _, _| {});
         assert_eq!(f.stats().gps_resets, s2.gps_resets + 1);
+    }
+
+    fn fix(t_us: u64, std_mm: Option<u32>, fix_type: u8) -> GnssSample {
+        let reading = GnssReading {
+            fix_type,
+            lat_e7: Some(ORIGIN.lat_e7),
+            lon_e7: Some(ORIGIN.lon_e7),
+            alt_mm: Some(ORIGIN.alt_mm),
+            speed_mm_s: None,
+            course_cdeg: None,
+            sats_used: None,
+            hdop_x100: None,
+            vdop_x100: None,
+            time: None,
+            date: None,
+            lat_std_mm: std_mm,
+            lon_std_mm: std_mm,
+            alt_std_mm: None,
+            vel_ned_mm_s: None,
+        };
+        GnssSample { reading, t_us, seq: 0 }
+    }
+
+    #[test]
+    fn the_first_fix_only_starts_the_interval_rule_and_the_origin_latches_at_the_second_with_the_filters_d_unaligned() {
+        let mut f = Eskf::new(&Tuning::DEFAULT).unwrap();
+        f.nom.p[2] = -2.0;
+        assert!(!f.yaw_aligned && !f.armed);
+        f.gnss_arrival(&fix(1_000_000, Some(500), 3));
+        assert_eq!((f.origin, f.stats.gps_unaccepted, f.stats.gps_prealign), (None, 1, 0));
+        f.gnss_arrival(&fix(1_200_000, Some(500), 3));
+        assert_eq!((f.stats.gps_unaccepted, f.stats.gps_prealign), (1, 1));
+        assert_eq!(f.origin, Some(GeoPoint { alt_mm: ORIGIN.alt_mm - 2000, ..ORIGIN }));
+    }
+
+    #[test]
+    fn a_fix_without_the_accuracy_becomes_the_previous_fix_and_one_below_type_3_does_not() {
+        let mut f = Eskf::new(&Tuning::DEFAULT).unwrap();
+        f.gnss_arrival(&fix(1_000_000, None, 3));
+        assert_eq!((f.origin, f.stats.gps_unaccepted), (None, 1));
+        f.gnss_arrival(&fix(1_200_000, Some(500), 3));
+        assert_eq!((f.origin.is_some(), f.stats.gps_unaccepted), (true, 1));
+        let mut g = Eskf::new(&Tuning::DEFAULT).unwrap();
+        g.gnss_arrival(&fix(1_000_000, Some(500), 2));
+        g.gnss_arrival(&fix(1_200_000, Some(500), 3));
+        assert_eq!((g.origin, g.stats.gps_unaccepted), (None, 2));
+    }
+
+    #[test]
+    fn any_change_of_the_armed_state_drops_the_queued_jobs_and_the_reject_timers_and_no_change_keeps_them() {
+        let job = GpsJob { plan: GpsPlan::Reset, ne: [0.0; 2], sigma_ne: [1.0; 2], vel: None };
+        let mut f = Eskf::with_gps_vd(&Tuning::DEFAULT).unwrap();
+        for armed in [true, true, false, false, true] {
+            f.started = true;
+            f.gps_job = Some(job);
+            f.vd_job = Some((1.0, 1.0));
+            f.rej_since = [Some(1), Some(2)];
+            let edge = armed != f.armed;
+            f.set_armed(armed);
+            assert_eq!(f.started, !edge, "armed {armed}");
+            assert_eq!(f.gps_job.is_none(), edge, "armed {armed}");
+            assert_eq!(f.vd_job.is_none(), edge, "armed {armed}");
+            assert_eq!(f.rej_since == [None; 2], edge, "armed {armed}");
+        }
+    }
+
+    #[test]
+    fn reinitialisation_goes_back_to_not_aligned_keeping_the_origin_the_datum_the_buffers_and_the_counters() {
+        let (mut f, _) = flying(&Tuning::DEFAULT, 10.0, [1.0, 0.0, 0.0]);
+        assert!(f.tilt_aligned && f.yaw_aligned && f.origin.is_some() && f.datum_m.is_some() && f.ring.len > 0 && f.fix_hist.len > 0);
+        let (origin, datum, stats) = (f.origin, f.datum_m, f.stats);
+        let lens = |f: &Eskf| [f.ring.len, f.baro_wait.len, f.mag_wait.len, f.fix_hist.len];
+        let before = lens(&f);
+        f.reinitialise();
+        assert!(!f.tilt_aligned && !f.yaw_aligned);
+        assert_eq!((f.origin, f.datum_m), (origin, datum));
+        assert_eq!(f.stats, EskfStats { reinits: stats.reinits + 1, ..stats });
+        assert_eq!(lens(&f), before);
+    }
+
+    #[test]
+    fn the_yaw_row_is_refused_when_the_horizontal_field_is_below_sqrt_epsilon_of_the_field_and_wrap_keeps_minus_pi_to_pi() {
+        let q = [1.0, 0.0, 0.0, 0.0];
+        let edge = sqrtf(f32::EPSILON);
+        let field = |horizontal: f32| [horizontal * 50.0, 0.0, 50.0 * sqrtf(1.0 - horizontal * horizontal)];
+        assert_eq!(yaw_h(&q, &field(0.5 * edge)), None);
+        assert!(yaw_h(&q, &field(2.0 * edge)).is_some());
+        assert_eq!(yaw_h(&q, &[f32::NAN, 0.0, 50.0]), None);
+        assert_eq!((wrap(PI), wrap(-PI), wrap(0.0)), (PI, -PI, 0.0));
+        assert!(wrap(PI + 0.5) < -PI + 0.6 && wrap(PI + 0.5) > -PI);
+        assert!(wrap(-PI - 0.5) > PI - 0.6 && wrap(-PI - 0.5) < PI);
+    }
+
+    #[test]
+    fn a_push_into_a_full_fifo_drops_and_returns_the_oldest_and_keeps_the_order() {
+        let mut b = Fifo::<u32, 3>::new();
+        assert_eq!((b.push(1), b.push(2), b.push(3)), (None, None, None));
+        assert!(b.full());
+        assert_eq!((b.push(4), b.len), (Some(1), 3));
+        assert_eq!([b.get(0), b.get(1), b.get(2)], [2, 3, 4]);
+        assert_eq!((b.pop(), b.front()), (Some(2), Some(3)));
     }
 
     #[test]

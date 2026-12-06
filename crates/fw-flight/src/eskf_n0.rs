@@ -9,6 +9,7 @@ pub const VEL: usize = 3;
 pub const POS: usize = 6;
 pub const GYRO_BIAS: usize = 9;
 pub const ACCEL_BIAS: usize = 12;
+const _: () = assert!(VEL == ATT + 3 && POS == VEL + 3 && GYRO_BIAS == POS + 3 && ACCEL_BIAS == GYRO_BIAS + 3 && N == ACCEL_BIAS + 3);
 
 pub type Cov = [[f32; N]; N];
 
@@ -415,6 +416,76 @@ mod tests {
         let innov = 6.0 * sqrtf(p0[POS][POS] + 0.09);
         assert!(!fuse_position(&mut n, &mut p, 0, innov, 0.09, 5.0));
         assert_eq!((n, p), (n0, p0));
+    }
+
+    fn nominal_at_rest() -> Nominal {
+        Nominal { q: [1.0, 0.0, 0.0, 0.0], v: [0.0; 3], p: [0.0; 3], bg: [0.0; 3], ba: [0.0; 3], dvel: [0.0; 3], dt_sum: 0.0 }
+    }
+
+    #[test]
+    fn dense_fuse_refuses_a_gated_innovation_and_leaves_state() {
+        let mut rng = Rng(11);
+        let (n0, p0) = (random_nominal(&mut rng), random_p(&mut rng));
+        let h: [f32; N] = core::array::from_fn(|_| rng.next());
+        let mut s = 0.25;
+        for i in 0..N {
+            for j in 0..N {
+                s += h[i] * p0[i][j] * h[j];
+            }
+        }
+        let (mut n, mut p) = (n0, p0);
+        assert!(!fuse(&mut n, &mut p, &h, 6.0 * sqrtf(s), 0.25, 5.0));
+        assert_eq!((n, p), (n0, p0));
+    }
+
+    #[test]
+    fn fusion_with_a_non_positive_or_nan_innovation_variance_is_refused_and_leaves_state() {
+        let n0 = nominal_at_rest();
+        let zero = [[0.0f32; N]; N];
+        let mut h = [0.0f32; N];
+        h[POS] = 1.0;
+        let (mut n, mut p) = (n0, zero);
+        assert!(!fuse(&mut n, &mut p, &h, 0.0, 0.0, 1e3));
+        assert!(!fuse_position(&mut n, &mut p, 0, 0.1, -1.0, 1e3));
+        assert!(!fuse_position(&mut n, &mut p, 0, 0.1, f32::NAN, 1e3));
+        assert_eq!((n, p), (n0, zero));
+    }
+
+    #[test]
+    fn fusion_holds_the_covariance_diagonal_at_or_above_zero() {
+        let mut rng = Rng(5);
+        let mut raw_negative = 0;
+        for _ in 0..2000 {
+            let a: [f32; N] = core::array::from_fn(|_| rng.next());
+            let h: [f32; N] = core::array::from_fn(|_| rng.next());
+            let mut p0 = [[0.0f32; N]; N];
+            for i in 0..N {
+                for j in 0..N {
+                    p0[i][j] = a[i] * a[j];
+                }
+            }
+            let ph: [f32; N] = core::array::from_fn(|i| (0..N).map(|j| p0[i][j] * h[j]).sum());
+            let s: f32 = (0..N).map(|i| h[i] * ph[i]).sum();
+            let inv = 1.0 / s;
+            raw_negative += (0..N).filter(|&i| p0[i][i] - ph[i] * inv * ph[i] < 0.0).count();
+            let (mut n, mut p) = (nominal_at_rest(), p0);
+            assert!(fuse(&mut n, &mut p, &h, 0.0, 0.0, 1e3));
+            assert!((0..N).all(|i| p[i][i] >= 0.0), "{:?}", core::array::from_fn::<f32, N, _>(|i| p[i][i]));
+        }
+        assert!(raw_negative > 0, "no case reached a negative raw diagonal");
+    }
+
+    #[test]
+    fn process_noise_is_added_to_attitude_velocity_and_both_biases_and_not_to_position() {
+        let mut p = [[0.0f32; N]; N];
+        covariance_predict(&mut p, &[1.0, 0.0, 0.0, 0.0], &[0.0; 3], 0.01, &NOISE);
+        for i in 0..3 {
+            assert_eq!(p[ATT + i][ATT + i], NOISE.gyro * 0.01);
+            assert_eq!(p[VEL + i][VEL + i], NOISE.accel * 0.01);
+            assert_eq!(p[GYRO_BIAS + i][GYRO_BIAS + i], NOISE.gyro_bias * 0.01);
+            assert_eq!(p[ACCEL_BIAS + i][ACCEL_BIAS + i], NOISE.accel_bias * 0.01);
+            assert_eq!(p[POS + i][POS + i], 0.0);
+        }
     }
 
     #[test]

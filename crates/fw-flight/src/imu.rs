@@ -14,6 +14,14 @@ pub const REQ_APPLY: u8 = 4;
 pub const REQ_SELF_TEST: u8 = 8;
 pub const TRANSITIONS: usize = 4;
 
+const _: () = {
+    assert!(REQ_CHECK.count_ones() == 1);
+    assert!(REQ_RESTART.count_ones() == 1);
+    assert!(REQ_APPLY.count_ones() == 1);
+    assert!(REQ_SELF_TEST.count_ones() == 1);
+    assert!((REQ_CHECK | REQ_RESTART | REQ_APPLY | REQ_SELF_TEST).count_ones() == 4);
+};
+
 const DEADLINE_FLOOR_US: u64 = 10_000;
 const SLICE_MS: u64 = 100;
 const READ_ATTEMPTS: u32 = 64;
@@ -871,15 +879,43 @@ mod tests {
 
     struct FakeDelay;
 
+    std::thread_local! {
+        static SLICES: Cell<(u32, u32)> = const { Cell::new((0, 0)) };
+        static RESTART_AFTER_SLICE: Cell<Option<&'static ImuCells>> = const { Cell::new(None) };
+    }
+
     impl DelayNs for FakeDelay {
         async fn delay_ns(&mut self, ns: u32) {
             advance(u64::from(ns) / 1000);
+        }
+
+        async fn delay_ms(&mut self, ms: u32) {
+            SLICES.with(|s| {
+                let (count, longest) = s.get();
+                s.set((count + 1, longest.max(ms)));
+            });
+            advance(u64::from(ms) * 1000);
+            if let Some(cells) = RESTART_AFTER_SLICE.take() {
+                cells.request_restart(9);
+            }
         }
     }
 
     type Task = ImuTask<'static, FakeAdapter, FakeDelay, ()>;
 
     fn setup() -> (&'static ImuCells, Task, Rc<RefCell<Fake>>) {
+        setup_with(P_US as u32, FakeDelay, |_| ())
+    }
+
+    fn setup_with<D: DelayNs, S: SampleSink>(
+        period_us: u32,
+        delay: D,
+        sink: impl FnOnce(&'static ImuCells) -> S,
+    ) -> (
+        &'static ImuCells,
+        ImuTask<'static, FakeAdapter, D, S>,
+        Rc<RefCell<Fake>>,
+    ) {
         NOW.with(|n| n.set(1_000_000));
         let cells: &'static ImuCells = Box::leak(Box::new(ImuCells::new()));
         let fake = Rc::new(RefCell::new(Fake {
@@ -912,17 +948,17 @@ mod tests {
         let task = ImuTask::new(
             cells,
             FakeAdapter(fake.clone()),
-            FakeDelay,
+            delay,
             now,
-            P_US as u32,
+            period_us,
             Limits::DESIGN,
-            (),
+            sink(cells),
         )
         .expect("first writer");
         (cells, task, fake)
     }
 
-    fn step(task: &mut Task) -> bool {
+    fn step<D: DelayNs, S: SampleSink>(task: &mut ImuTask<'static, FakeAdapter, D, S>) -> bool {
         let mut fut = pin!(task.once());
         let mut cx = Context::from_waker(Waker::noop());
         fut.as_mut().poll(&mut cx).is_ready()
@@ -1375,5 +1411,178 @@ mod tests {
             end.checks >= 1,
             "the stale CHECK was taken after the restart"
         );
+    }
+
+    #[test]
+    fn a_check_reads_the_status_only_when_the_last_sample_and_the_last_read_are_older_than_t() {
+        let late = |period_us: u32, steps: &[(u64, bool)]| {
+            let (cells, mut task, fake) = setup_with(period_us, FakeDelay, |_| ());
+            assert!(step(&mut task));
+            for _ in 0..5 {
+                assert!(step(&mut task));
+            }
+            for &(late_us, reads) in steps {
+                let before = fake.borrow().status_calls;
+                late_check(cells, &mut task, &fake, late_us);
+                assert_eq!(
+                    fake.borrow().status_calls,
+                    before + u32::from(reads),
+                    "period {period_us} us, {late_us} us more"
+                );
+            }
+        };
+        late(1_000, &[(10_000, false), (1, true), (9_999, false), (2, true)]);
+        late(5_000, &[(11_000, false), (4_000, false), (1, true)]);
+    }
+
+    #[test]
+    fn a_gap_over_one_and_a_half_periods_is_a_long_gap_and_counts_after_verify_only_with_a_verify_step_in_it() {
+        let (cells, mut task, fake) = started();
+        while status(cells).verifies == 0 {
+            assert!(step(&mut task));
+        }
+        let s = status(cells);
+        assert_eq!((s.long_gaps, s.long_gaps_after_verify), (0, 0));
+        assert_eq!((s.verify_min_us, s.verify_max_us), (0, 0));
+        fake.borrow_mut().slow_step = true;
+        for _ in 0..40 {
+            assert!(step(&mut task));
+        }
+        let slow = status(cells);
+        let verifies = slow.verifies - s.verifies;
+        assert!(verifies >= 3, "{verifies}");
+        assert_eq!(slow.long_gaps, verifies);
+        assert_eq!(slow.long_gaps_after_verify, verifies);
+        assert_eq!((slow.verify_min_us, slow.verify_max_us), (0, 1600));
+        fake.borrow_mut().slow_step = false;
+        fake.borrow_mut().pending = Pending::Data;
+        late_check(cells, &mut task, &fake, 15_000);
+        let missed = status(cells);
+        assert_eq!(missed.missed_edges, 1);
+        assert_eq!(missed.long_gaps, slow.long_gaps + 1);
+        assert_eq!(missed.long_gaps_after_verify, slow.long_gaps_after_verify);
+    }
+
+    #[test]
+    fn a_power_on_reset_reported_by_the_status_read_enters_recovering() {
+        let (cells, mut task, fake) = started();
+        fake.borrow_mut().pending = Pending::PowerOnReset;
+        late_check(cells, &mut task, &fake, 15_000);
+        let s = status(cells);
+        assert_eq!(s.state, State::Recovering);
+        assert_eq!(s.health.last_error, ErrorKind::Por);
+        assert_eq!(s.health.errors, 0);
+    }
+
+    #[test]
+    fn a_restart_that_ends_failed_publishes_its_number_with_bit_zero_clear() {
+        let (cells, mut task, fake) = started();
+        failed_after_four(cells, &mut task, &fake);
+        assert_eq!(status(cells).restart_outcome, 0);
+        cells.request_restart(3);
+        let mut done = None;
+        for _ in 0..400 {
+            assert!(step(&mut task));
+            let s = status(cells);
+            if s.restart_outcome >> 1 == 3 {
+                done = Some(s);
+                break;
+            }
+        }
+        let done = done.expect("the restart published its outcome");
+        assert_eq!(done.restart_outcome, 3 << 1);
+        assert!(matches!(done.state, State::Failed | State::Absent), "{:?}", done.state);
+    }
+
+    #[test]
+    fn a_second_task_on_the_same_cells_is_refused_and_the_sink_gets_each_good_sample_once_after_it_is_published() {
+        struct Tap {
+            cells: &'static ImuCells,
+            seen: Rc<RefCell<Vec<u32>>>,
+        }
+        impl SampleSink for Tap {
+            fn sample(&mut self, sample: &ImuSample) {
+                let published = self.cells.read().and_then(|s| s.latest);
+                assert_eq!(published, Some(*sample));
+                self.seen.borrow_mut().push(sample.seq);
+            }
+        }
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let (cells, mut task, fake) = setup_with(P_US as u32, FakeDelay, |cells| Tap {
+            cells,
+            seen: seen.clone(),
+        });
+        for _ in 0..300 {
+            assert!(step(&mut task));
+        }
+        let samples = status(cells).samples;
+        assert!(samples > 100);
+        assert_eq!(*seen.borrow(), (0..samples).collect::<Vec<u32>>());
+        let second = ImuTask::new(
+            cells,
+            FakeAdapter(fake.clone()),
+            FakeDelay,
+            now,
+            P_US as u32,
+            Limits::DESIGN,
+            (),
+        );
+        assert!(second.is_none());
+    }
+
+    #[test]
+    fn the_edge_is_taken_first_and_leaves_the_kick_bits_for_the_next_wait() {
+        let kick = Kick::new();
+        let mut cx = Context::from_waker(Waker::noop());
+        kick.kick(REQ_CHECK | REQ_RESTART);
+        let mut both = pin!(edge_or_kick(core::future::ready(()), &kick));
+        assert!(matches!(both.as_mut().poll(&mut cx), Poll::Ready(Woken::Edge)));
+        assert_eq!(kick.take(), REQ_CHECK | REQ_RESTART);
+        kick.kick(REQ_RESTART);
+        let mut only_kick = pin!(edge_or_kick(core::future::pending::<()>(), &kick));
+        match only_kick.as_mut().poll(&mut cx) {
+            Poll::Ready(Woken::Kick(bits)) => assert_eq!(bits, REQ_RESTART),
+            _ => panic!("the kick did not wake"),
+        }
+    }
+
+    #[test]
+    fn a_back_off_is_waited_in_slices_of_at_most_slice_ms_and_progress_moves_with_each() {
+        let (cells, mut task, fake) = started();
+        missed_three(cells, &mut task, &fake);
+        fake.borrow_mut().producing = true;
+        fake.borrow_mut().acquire_fails = true;
+        SLICES.with(|s| s.set((0, 0)));
+        let mut waited = 0;
+        while status(cells).state != State::Failed {
+            let (slices, progress) = (SLICES.with(Cell::get).0, status(cells).progress);
+            assert!(step(&mut task));
+            let moved = status(cells).progress - progress;
+            let slices = SLICES.with(Cell::get).0 - slices;
+            assert!(moved >= slices, "{moved} progress for {slices} slices");
+            waited += slices;
+        }
+        assert_eq!(u64::from(SLICES.with(Cell::get).1), SLICE_MS);
+        assert!(waited > 4, "{waited}");
+    }
+
+    #[test]
+    fn a_restart_request_ends_a_back_off_wait_after_the_slice_it_arrived_in() {
+        let (cells, mut task, fake) = started();
+        missed_three(cells, &mut task, &fake);
+        fake.borrow_mut().producing = true;
+        fake.borrow_mut().acquire_fails = true;
+        let first = status(cells).attempt_ms;
+        while status(cells).attempt_ms == first {
+            assert!(step(&mut task));
+        }
+        assert!(step(&mut task));
+        SLICES.with(|s| s.set((0, 0)));
+        RESTART_AFTER_SLICE.set(Some(cells));
+        assert!(step(&mut task));
+        assert_eq!(SLICES.with(Cell::get).0, 1);
+        assert_eq!(status(cells).restart_taken, 0);
+        assert!(step(&mut task));
+        assert_eq!(status(cells).restart_taken, 9);
     }
 }

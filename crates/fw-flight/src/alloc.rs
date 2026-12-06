@@ -1,27 +1,29 @@
 use crate::gnc::{Allocation, Allocator, MotorLevels, Saturation, ThrustTorque};
 use marv_card::{IDLE_LEVEL, K_F, LEVEL_MAX, LEVEL_MIN, MAX_ROTOR_SPEED, MIX, SPEED_AT_LEVEL_MIN};
 
+const _: () = assert!(IDLE_LEVEL <= LEVEL_MAX);
+
 #[derive(Clone, Copy, Debug)]
 pub struct CardAllocator {
-    t_lo: f32,
-    t_hi: f32,
+    t_lo_n: f32,
+    t_hi_n: f32,
 }
 
 impl CardAllocator {
     pub fn new() -> Self {
-        let idle = speed(IDLE_LEVEL);
+        let idle = speed_rads(IDLE_LEVEL);
         CardAllocator {
-            t_lo: K_F * idle * idle,
-            t_hi: K_F * MAX_ROTOR_SPEED * MAX_ROTOR_SPEED,
+            t_lo_n: K_F * idle * idle,
+            t_hi_n: K_F * MAX_ROTOR_SPEED * MAX_ROTOR_SPEED,
         }
     }
 
     pub fn collective_range(&self) -> (f32, f32) {
-        (4.0 * self.t_lo, 4.0 * self.t_hi)
+        (4.0 * self.t_lo_n, 4.0 * self.t_hi_n)
     }
 
     fn thrusts(&self, demand: &ThrustTorque) -> ([f32; 4], Saturation) {
-        let (lo, hi) = (self.t_lo, self.t_hi);
+        let (lo, hi) = (self.t_lo_n, self.t_hi_n);
         let [tx, ty, tz] = demand.torque_nm;
 
         let c = demand.thrust_n.max(4.0 * lo).min(4.0 * hi);
@@ -93,7 +95,7 @@ impl Allocator for CardAllocator {
     }
 }
 
-fn speed(level: u16) -> f32 {
+fn speed_rads(level: u16) -> f32 {
     let span =
         (f32::from(level) - f32::from(LEVEL_MIN)) / (f32::from(LEVEL_MAX) - f32::from(LEVEL_MIN));
     SPEED_AT_LEVEL_MIN + span * (MAX_ROTOR_SPEED - SPEED_AT_LEVEL_MIN)
@@ -224,13 +226,53 @@ mod tests {
         assert!((roll - tx).abs() < 1e-4, "roll {roll}");
         assert!(pitch.abs() < 1e-4, "pitch {pitch}");
         for t in u {
-            assert!(t >= alloc.t_lo && t <= alloc.t_hi, "{u:?}");
+            assert!(t >= alloc.t_lo_n && t <= alloc.t_hi_n, "{u:?}");
         }
         for l in alloc.allocate(&d).levels.level {
             assert!((IDLE_LEVEL..=LEVEL_MAX).contains(&l));
         }
-        let out = alloc.allocate(&demand(8.0 * alloc.t_hi, [0.0; 3]));
+        let out = alloc.allocate(&demand(8.0 * alloc.t_hi_n, [0.0; 3]));
         assert!(out.saturation.thrust_high, "{:?}", out.saturation);
         assert_eq!(out.levels.level, [LEVEL_MAX; 4]);
+    }
+
+    #[test]
+    fn the_level_map_runs_from_the_card_idle_speed_to_the_card_maximum() {
+        assert_eq!(speed_rads(LEVEL_MIN), SPEED_AT_LEVEL_MIN);
+        assert!((speed_rads(LEVEL_MAX) - MAX_ROTOR_SPEED).abs() < 1e-5 * MAX_ROTOR_SPEED);
+        let a = CardAllocator::new();
+        assert_eq!(level(a.t_lo_n), IDLE_LEVEL);
+        assert_eq!(level(a.t_hi_n), LEVEL_MAX);
+        assert_eq!(level(f32::NAN), IDLE_LEVEL);
+    }
+
+    #[test]
+    fn roll_and_pitch_are_given_up_after_yaw_and_the_collective_is_only_lowered() {
+        let alloc = CardAllocator::new();
+        let hover = MASS * GRAVITY_MSS;
+        let (u, sat) = alloc.thrusts(&demand(hover, [10.0, 0.0, 0.0]));
+        assert!(sat.roll && sat.pitch && !sat.yaw, "{sat:?}");
+        for t in u {
+            assert!(t >= alloc.t_lo_n && t <= alloc.t_hi_n, "{u:?}");
+        }
+        let (lo, hi) = alloc.collective_range();
+        for c in [1.2 * lo, hover, 0.9 * hi] {
+            let (u, _) = alloc.thrusts(&demand(c, [0.3, -0.2, 0.0]));
+            assert!(u.iter().sum::<f32>() <= c + 1e-3, "{c}: {u:?}");
+        }
+        let c = 0.98 * hi;
+        let (u, sat) = alloc.thrusts(&demand(c, [0.3, 0.0, 0.0]));
+        assert!(sat.thrust_high, "{sat:?}");
+        assert!(u.iter().sum::<f32>() < c - 0.1, "{u:?}");
+    }
+
+    #[test]
+    fn largest_fit_is_the_largest_step_inside_the_window_and_zero_when_none_fits() {
+        let base = [1.0; 4];
+        assert_eq!(largest_fit(&base, &[1.0, 0.0, 0.0, 0.0], 0.0, 3.0, 10.0), 2.0);
+        assert_eq!(largest_fit(&base, &[1.0, 0.0, 0.0, 0.0], 0.0, 3.0, 1.5), 1.5);
+        assert_eq!(largest_fit(&base, &[-1.0, 0.0, 0.0, 0.0], 0.0, 3.0, 10.0), 1.0);
+        assert_eq!(largest_fit(&[5.0; 4], &[0.0; 4], 0.0, 3.0, 10.0), 0.0);
+        assert_eq!(largest_fit(&[0.0, 3.0, 2.0, 2.0], &[1.0, 1.0, 0.0, 0.0], 1.0, 3.0, 10.0), 0.0);
     }
 }

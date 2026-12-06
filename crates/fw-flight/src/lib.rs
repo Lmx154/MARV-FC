@@ -74,6 +74,24 @@ mod tests {
         assert_eq!(fut.as_mut().poll(&mut cx), Poll::Ready(3));
         assert_eq!(running.load(Ordering::Relaxed), 17);
     }
+
+    #[test]
+    fn liveness_copies_ping_into_pong_after_each_kick_and_not_before() {
+        let (kick, ping, pong) = (Kick::new(), AtomicU32::new(0), AtomicU32::new(0));
+        let mut fut = pin!(liveness(&kick, &ping, &pong));
+        let mut cx = Context::from_waker(Waker::noop());
+        ping.store(5, Ordering::Release);
+        assert_eq!(fut.as_mut().poll(&mut cx), Poll::Pending);
+        assert_eq!(pong.load(Ordering::Acquire), 0);
+        kick.kick(1);
+        assert_eq!(fut.as_mut().poll(&mut cx), Poll::Pending);
+        assert_eq!(pong.load(Ordering::Acquire), 5);
+        ping.store(6, Ordering::Release);
+        assert_eq!(pong.load(Ordering::Acquire), 5);
+        kick.kick(1);
+        assert_eq!(fut.as_mut().poll(&mut cx), Poll::Pending);
+        assert_eq!(pong.load(Ordering::Acquire), 6);
+    }
 }
 
 pub mod eskf_n0;

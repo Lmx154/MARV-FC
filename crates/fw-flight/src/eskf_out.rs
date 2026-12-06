@@ -17,6 +17,7 @@ pub const OUT: usize = (Tuning::DEFAULT.nav_buffer_us / Tuning::DEFAULT.nav_pred
 pub const DT_CORR_MIN_S: f32 = 1e-4;
 pub const DT_CORR_MAX_S: f32 = 0.03;
 pub const TAU_MAX_S: f32 = 10.0;
+const _: () = assert!(DT_CORR_MIN_S < DT_CORR_MAX_S && DT_CORR_MAX_S < TAU_MAX_S);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OutError {
@@ -710,6 +711,53 @@ mod tests {
         let s = *bare.stats();
         println!("t2: {nav_sigma_eq} steps identical; {resets} reset steps; yaw aligns {} resets {}, gps resets {}, height resets {}", s.yaw_aligns, s.yaw_resets, s.gps_resets, s.height_resets);
         assert!(s.yaw_aligns >= 1 && s.yaw_resets >= 1 && s.gps_resets >= 2 && s.height_resets >= 1);
+    }
+
+    #[test]
+    fn a_run_through_every_reset_kind_loses_no_correction_and_drops_no_ring_entry() {
+        let t = Tuning::DEFAULT;
+        let st = stream(&t, 100);
+        let mut core = Eskf::new(&t).unwrap();
+        let mut steer = EskfSteer::new(&mut core, &t).unwrap();
+        for s in &st {
+            steer.set_armed(armed_but(s, 61_000_000, 70_000_000));
+            steer.update(s);
+        }
+        let s = *steer.core().stats();
+        assert!(s.yaw_resets >= 1 && s.gps_resets >= 2 && s.height_resets >= 1);
+        assert_eq!((steer.skipped(), steer.reset_older(), steer.ring_dropped()), (0, 0, 0));
+        assert!(steer.pushed() as usize > 10 * OUT && steer.corrected() > 0);
+    }
+
+    #[test]
+    fn a_non_finite_imu_sample_propagates_nothing_and_does_not_move_the_propagated_time() {
+        let t = Tuning::DEFAULT;
+        let st = stream(&t, 12);
+        let mut core = Eskf::new(&t).unwrap();
+        let mut steer = EskfSteer::new(&mut core, &t).unwrap();
+        let k = st.iter().position(|s| s.imu1.t_us >= 9_000_000).unwrap();
+        for s in &st[..k] {
+            steer.set_armed(armed_at(s));
+            steer.update(s);
+        }
+        assert!(steer.out.live);
+        let (t_before, pushed, since) = (steer.out.t_us, steer.out.pushed, steer.out.since_push_us);
+        let mut bad = st[k];
+        bad.imu1.reading.gyro_rads[0] = f32::NAN;
+        steer.set_armed(armed_at(&bad));
+        let n = steer.update(&bad);
+        assert_eq!(steer.out.t_us, t_before);
+        assert_eq!((steer.out.pushed, steer.out.since_push_us), (pushed, since));
+        assert!(n.attitude.iter().chain(&n.velocity_ms).chain(&n.position_m).all(|x| x.is_finite()));
+        steer.update(&st[k + 1]);
+        assert_eq!(steer.out.t_us, st[k + 1].imu1.t_us);
+    }
+
+    #[test]
+    fn limit_keeps_the_closed_interval_and_now_minus_is_zero_when_the_time_is_not_later() {
+        assert_eq!((limit(-1.0, 0.0, 2.0), limit(0.0, 0.0, 2.0), limit(1.0, 0.0, 2.0), limit(2.0, 0.0, 2.0), limit(3.0, 0.0, 2.0)), (0.0, 0.0, 1.0, 2.0, 2.0));
+        assert_eq!((now_minus(10, 10), now_minus(9, 10), now_minus(0, u64::MAX)), (0.0, 0.0, 0.0));
+        assert_eq!(now_minus(1_000_010, 10), 1.0);
     }
 
     fn rates_vs_mahony(t: &Tuning, secs: u64) -> f32 {

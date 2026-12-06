@@ -25,6 +25,9 @@ pub const KF_BOUND: f32 = 0.12;
 
 const HIST: usize = 128;
 
+const _: () = assert!((KNOTS as u16 - 1) * KNOT_STEP == LEVEL_TOP, "the knots span the command levels 0 to LEVEL_TOP");
+const _: () = assert!(W_COVERED >= 0.99 * ESC_HZ && W_COVERED <= 1.01 * ESC_HZ, "a covered knot is one second of ESC samples");
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LiveMap {
     pub theta: [[f32; KNOTS]; 4],
@@ -94,7 +97,7 @@ struct Motor {
     w: [f32; KNOTS],
     short_since: Option<u64>,
     plateau: bool,
-    last: (f32, f32),
+    last_predicted_measured_rads: (f32, f32),
 }
 
 #[derive(Clone, Debug)]
@@ -119,7 +122,7 @@ impl Learner {
             w: [0.0; KNOTS],
             short_since: None,
             plateau: false,
-            last: (0.0, 0.0),
+            last_predicted_measured_rads: (0.0, 0.0),
         };
         Learner {
             prior,
@@ -172,7 +175,7 @@ impl Learner {
     }
 
     pub fn last_sample(&self, m: usize) -> (f32, f32) {
-        self.m[m].last
+        self.m[m].last_predicted_measured_rads
     }
 
     pub fn highest_covered_level(&self, m: usize) -> Option<u16> {
@@ -286,7 +289,7 @@ impl Learner {
                 mo.plateau = false;
             }
             if inp.new_omega[m] && inp.lifted && !inp.blind && !inp.touchdown && self.steady(m, now) {
-                self.m[m].last = (pred, inp.omega[m]);
+                self.m[m].last_predicted_measured_rads = (pred, inp.omega[m]);
                 self.learn(m, c, inp.omega[m] / inp.volts);
             }
         }
@@ -759,5 +762,29 @@ mod tests {
     fn card_prior_matches_the_line() {
         let p = Prior::card().0;
         assert!((p[4] - (93.6 + 1.2064 * 500.0) / 15.4).abs() < 0.05, "{}", p[4]);
+    }
+
+    #[test]
+    fn command_zero_is_stop_and_never_learns() {
+        assert_eq!(learned_after(|t| inp(t, 0, 1.0, 15.0), 100), 0);
+        assert!(learned_after(|t| inp(t, 1, 1.0, 15.0), 100) > 50);
+    }
+
+    #[test]
+    fn hover_ok_gates_only_the_kf_shadow() {
+        assert!(learned_after(|t| Inputs { hover_ok: false, ..inp(t, 500, 1.0, 15.0) }, 100) > 50);
+    }
+
+    #[test]
+    fn the_card_prior_is_the_allocators_speed_line_over_the_line_voltage_capped_above_the_knee() {
+        use marv_card::{LEVEL_MAX, LEVEL_MIN, MAX_ROTOR_SPEED, SPEED_AT_LEVEL_MIN};
+        let p = Prior::card().0;
+        for (k, &v) in p.iter().enumerate() {
+            let level = k as u16 * KNOT_STEP;
+            let span = (f32::from(level) - f32::from(LEVEL_MIN)) / (f32::from(LEVEL_MAX) - f32::from(LEVEL_MIN));
+            let line = (SPEED_AT_LEVEL_MIN + span * (MAX_ROTOR_SPEED - SPEED_AT_LEVEL_MIN)) / CARD_LINE_V;
+            let want = if level <= PRIOR_KNEE_LEVEL { line } else { line.min(VENDOR_SPEED / VENDOR_V) };
+            assert!((v / want - 1.0).abs() < 1e-4, "knot {k}: {v} vs {want}");
+        }
     }
 }

@@ -17,7 +17,7 @@ pub fn isa_height_m(pressure_pa: f32) -> f32 {
 
 #[derive(Clone, Copy, Debug)]
 pub struct VertKf {
-    x: [f32; 3],
+    x_d_vd_bd: [f32; 3],
     p: [[f32; 3]; 3],
     init: bool,
     datum_m: Option<f32>,
@@ -43,7 +43,7 @@ pub struct VertKf {
 impl VertKf {
     pub fn new(tuning: &Tuning) -> Self {
         VertKf {
-            x: [0.0; 3],
+            x_d_vd_bd: [0.0; 3],
             p: [[0.0; 3]; 3],
             init: false,
             datum_m: None,
@@ -68,7 +68,7 @@ impl VertKf {
     }
 
     pub fn bias_d(&self) -> f32 {
-        self.x[2]
+        self.x_d_vd_bd[2]
     }
 
     pub fn bias_d_sigma(&self) -> f32 {
@@ -127,7 +127,7 @@ impl VertKf {
             }
         }
         let finite = self
-            .x
+            .x_d_vd_bd
             .iter()
             .chain(self.p.iter().flatten())
             .all(|v| v.is_finite());
@@ -138,7 +138,7 @@ impl VertKf {
 
     fn initialise(&mut self, t_us: u64, h_b: f32) {
         let sb = self.baro_sigma_m;
-        self.x = [-h_b, 0.0, 0.0];
+        self.x_d_vd_bd = [-h_b, 0.0, 0.0];
         self.p = [[0.0; 3]; 3];
         self.p[0][0] = sb * sb;
         self.p[1][1] = self.p0_vel_ms * self.p0_vel_ms;
@@ -157,9 +157,9 @@ impl VertKf {
         let dt = dt_us as f32 * 1e-6;
         let down = down_in_body(q);
         let f_d: f32 = down.iter().zip(f).map(|(d, v)| d * v).sum();
-        let [d, vd, bd] = self.x;
+        let [d, vd, bd] = self.x_d_vd_bd;
         let a_d = f_d + GRAVITY_MSS - bd;
-        self.x = [d + vd * dt + 0.5 * a_d * dt * dt, vd + a_d * dt, bd];
+        self.x_d_vd_bd = [d + vd * dt + 0.5 * a_d * dt * dt, vd + a_d * dt, bd];
 
         self.since_predict_us += dt_us;
         if self.since_predict_us < self.predict_us {
@@ -192,12 +192,12 @@ impl VertKf {
         let ph = p.map(|row| -row[0] + tau * row[1]);
         let [ph0, ph1, _] = ph;
         let s = -ph0 + tau * ph1 + r;
-        let [d, vd, _] = self.x;
+        let [d, vd, _] = self.x_d_vd_bd;
         let innov = h_b - (-d + vd * tau);
         let g = self.gate_sigma;
         self.last_baro = (innov, s);
         if innov * innov <= g * g * s {
-            for (xi, phi) in self.x.iter_mut().zip(ph) {
+            for (xi, phi) in self.x_d_vd_bd.iter_mut().zip(ph) {
                 *xi += phi / s * innov;
             }
             for (row, phi) in self.p.iter_mut().zip(ph) {
@@ -213,10 +213,10 @@ impl VertKf {
         }
         self.rejected = self.rejected.wrapping_add(1);
         if t_us.saturating_sub(self.last_aid_us) >= self.aid_timeout_us {
-            self.last_baro = (-h_b - self.x[0], r);
-            self.x[0] = -h_b;
+            self.last_baro = (-h_b - self.x_d_vd_bd[0], r);
+            self.x_d_vd_bd[0] = -h_b;
             if !armed {
-                self.x[1] = 0.0;
+                self.x_d_vd_bd[1] = 0.0;
             }
             for row in self.p.iter_mut() {
                 row[0] = 0.0;
@@ -284,8 +284,8 @@ impl Estimator for MahonyBaro {
         );
         let aided = nav.valid.tilt && v.aided(nav.t_us);
         if v.init {
-            nav.position_m[2] = v.x[0];
-            nav.velocity_ms[2] = v.x[1];
+            nav.position_m[2] = v.x_d_vd_bd[0];
+            nav.velocity_ms[2] = v.x_d_vd_bd[1];
         }
         nav.valid.velocity_d = aided;
         nav.valid.position_d = aided;
@@ -638,7 +638,7 @@ mod tests {
         let mut m = Mahony::new(&t);
         let k0 = 1_000_000 / PERIOD_US;
         drive(&mut e, 0, k0, |_| Some(pressure_at(0.0)));
-        e.vert.x[1] = f32::NAN;
+        e.vert.x_d_vd_bd[1] = f32::NAN;
         let navs = drive(&mut e, k0, BARO_EVERY, |_| Some(pressure_at(1.0)));
         assert!(!navs[0].valid.position_d && !navs[0].valid.velocity_d && navs[0].valid.tilt);
         assert!(navs[1..].iter().all(|n| !n.valid.position_d));
@@ -654,5 +654,87 @@ mod tests {
             last = Some(m.update(&sensors(k * PERIOD_US, [0.0; 3], LEVEL, None)));
         }
         assert_eq!(last.unwrap().attitude, n.attitude);
+    }
+
+    #[test]
+    fn isa_height_m_inverts_the_pressure_law() {
+        for h in [0.0, 10.0, 100.0, 1_000.0, 3_000.0] {
+            let got = isa_height_m(pressure_at(h));
+            assert!((f64::from(got) - h).abs() < 0.1, "{h} m: {got}");
+        }
+    }
+
+    #[test]
+    fn the_vertical_filter_holds_nothing_before_tilt_and_initialises_at_the_first_sample_after_it() {
+        let t = Tuning::DEFAULT;
+        let sigma2 = t.nav_baro_sigma_m * t.nav_baro_sigma_m;
+        let mut e = MahonyBaro::new(&t);
+        for k in 0..64 {
+            let p = (k % BARO_EVERY == 0).then(|| pressure_at(0.0));
+            e.update(&sensors(k * PERIOD_US, [0.0; 3], LEVEL.map(|v| 2.0 * v), p));
+        }
+        let v = e.vert();
+        assert_eq!((v.initialised(), v.fused(), v.predicts()), (false, 0, 0));
+        assert_eq!(v.x_d_vd_bd, [0.0; 3]);
+        let mut e = MahonyBaro::new(&t);
+        drive(&mut e, 0, 112, |_| None);
+        let v = e.vert();
+        assert_eq!((v.initialised(), v.fused(), v.predicts()), (false, 0, 0));
+        drive(&mut e, 112, 1, |_| Some(pressure_at(100.0)));
+        let v = e.vert();
+        assert_eq!((v.initialised(), v.fused(), v.predicts()), (true, 1, 0));
+        assert_eq!(v.x_d_vd_bd, [0.0; 3]);
+        assert_eq!(v.last_baro(), (0.0, sigma2));
+        assert_eq!(v.p[0][0], sigma2);
+        assert_eq!(v.p[1][1], t.nav_p0_vel_ms * t.nav_p0_vel_ms);
+        assert_eq!(v.p[2][2], t.nav_p0_ba_ms2 * t.nav_p0_ba_ms2);
+        assert_eq!(v.bias_d(), 0.0);
+        assert!((v.bias_d_sigma() - t.nav_p0_ba_ms2).abs() < 1e-6);
+    }
+
+    #[test]
+    fn the_covariance_is_propagated_once_per_nav_predict_us_of_imu_time() {
+        let t = Tuning::DEFAULT;
+        let mut e = MahonyBaro::new(&t);
+        drive(&mut e, 0, 112, |_| None);
+        drive(&mut e, 112, 1, |_| Some(pressure_at(0.0)));
+        let per = t.nav_predict_us.div_ceil(PERIOD_US);
+        assert_eq!(per * PERIOD_US, t.nav_predict_us);
+        drive(&mut e, 113, 100 * per, |_| None);
+        assert_eq!(e.vert().predicts(), 100);
+    }
+
+    #[test]
+    fn a_height_reset_zeroes_the_d_row_and_column_and_reports_its_change_and_variance() {
+        let t = Tuning::DEFAULT;
+        let step_m = f64::from(4.0 * t.nav_gate_sigma * t.nav_baro_sigma_m);
+        let r = t.nav_baro_sigma_m * t.nav_baro_sigma_m;
+        let mut e = MahonyBaro::new(&t);
+        let (mut k, mut d_before) = (0, 0.0);
+        while e.vert().resets() == 0 {
+            assert!(k * PERIOD_US < 30_000_000, "no reset");
+            let h = match k * PERIOD_US {
+                0..2_000_000 => 0.0,
+                2_000_000..4_000_000 => 1.0,
+                _ => 1.0 + step_m,
+            };
+            let p = (k % BARO_EVERY == 0).then(|| pressure_at(h));
+            d_before = e.vert.x_d_vd_bd[0];
+            e.update(&sensors(k * PERIOD_US, [0.0; 3], LEVEL, p));
+            let m = e.vert.p;
+            for i in 0..3 {
+                assert!(m[i][i] >= 0.0, "step {k}: {m:?}");
+                for j in 0..3 {
+                    assert_eq!(m[i][j], m[j][i], "step {k}");
+                }
+            }
+            k += 1;
+        }
+        assert_eq!(e.vert.p[0], [r, 0.0, 0.0]);
+        assert_eq!((e.vert.p[1][0], e.vert.p[2][0]), (0.0, 0.0));
+        let (change, variance) = e.vert().last_baro();
+        assert_eq!(variance, r);
+        assert!(d_before < -0.9, "D before the reset {d_before}");
+        assert!((e.vert.x_d_vd_bd[0] - d_before - change).abs() < 1e-3, "{change}");
     }
 }

@@ -9,14 +9,17 @@ pub const ACCEL_MIN_G: f32 = 0.9;
 pub const ACCEL_MAX_G: f32 = 1.1;
 pub const DT_MAX_US: u64 = 5_000;
 
+const _: () = assert!(KP_DISARMED == 10.0 * KP_ARMED);
+const _: () = assert!(ACCEL_MIN_G < ACCEL_MAX_G);
+
 #[derive(Clone, Copy, Debug)]
 pub struct Mahony {
     q: [f32; 4],
-    rates: [f32; 3],
+    rates_rads: [f32; 3],
     t_prev_us: Option<u64>,
     tilt: bool,
     armed: bool,
-    accel_lpf: [f32; 3],
+    accel_lpf_ms2: [f32; 3],
     gyro_lpf_hz: f32,
     accel_lpf_hz: f32,
 }
@@ -25,11 +28,11 @@ impl Mahony {
     pub fn new(tuning: &Tuning) -> Self {
         Mahony {
             q: [1.0, 0.0, 0.0, 0.0],
-            rates: [0.0; 3],
+            rates_rads: [0.0; 3],
             t_prev_us: None,
             tilt: false,
             armed: false,
-            accel_lpf: [0.0; 3],
+            accel_lpf_ms2: [0.0; 3],
             gyro_lpf_hz: tuning.ins_gyro_lpf_hz,
             accel_lpf_hz: tuning.ins_accel_lpf_hz,
         }
@@ -49,27 +52,27 @@ impl Estimator for Mahony {
 
         match self.t_prev_us {
             Some(_) => {
-                let [r0, r1, r2] = self.rates;
+                let [r0, r1, r2] = self.rates_rads;
                 let [w0, w1, w2] = omega;
                 let hz = self.gyro_lpf_hz;
-                self.rates = [
+                self.rates_rads = [
                     pt1(r0, w0, dt, hz),
                     pt1(r1, w1, dt, hz),
                     pt1(r2, w2, dt, hz),
                 ];
                 let hz = self.accel_lpf_hz;
-                for (a, x) in self.accel_lpf.iter_mut().zip(f) {
+                for (a, x) in self.accel_lpf_ms2.iter_mut().zip(f) {
                     *a = pt1(*a, x, dt, hz);
                 }
             }
             None => {
-                self.rates = omega;
-                self.accel_lpf = f;
+                self.rates_rads = omega;
+                self.accel_lpf_ms2 = f;
             }
         }
         self.t_prev_us = Some(t_us);
 
-        let fl = self.accel_lpf;
+        let fl = self.accel_lpf_ms2;
         let norm = libm::sqrtf(fl.iter().map(|v| v * v).sum());
         let accepted = (ACCEL_MIN_G * GRAVITY_MSS..=ACCEL_MAX_G * GRAVITY_MSS).contains(&norm);
         let d_meas = fl.map(|v| -v / norm);
@@ -104,7 +107,7 @@ impl Estimator for Mahony {
         NavState {
             t_us,
             attitude: self.q,
-            rates_rads: self.rates,
+            rates_rads: self.rates_rads,
             velocity_ms: [0.0; 3],
             position_m: [0.0; 3],
             valid: Valid {
@@ -308,5 +311,143 @@ mod tests {
         assert!(seen_armed);
         assert!(worst_roll <= 0.5, "roll error {worst_roll} deg");
         assert!(worst_pitch <= 0.5, "pitch error {worst_pitch} deg");
+    }
+
+    fn settled_at(m: &mut Mahony, f: [f32; 3], steps: usize) -> ([f32; 4], u64) {
+        let mut t = 0;
+        let mut q = [1.0, 0.0, 0.0, 0.0];
+        for _ in 0..steps {
+            q = m.update(&sensors(t, [0.0; 3], f)).attitude;
+            t += PERIOD_US;
+        }
+        (q, t)
+    }
+
+    fn tilted(deg: f32) -> [f32; 3] {
+        let phi = deg.to_radians();
+        [0.0, -GRAVITY_MSS * phi.sin(), -GRAVITY_MSS * phi.cos()]
+    }
+
+    #[test]
+    fn a_disarmed_filter_corrects_several_times_faster_than_an_armed_one() {
+        let moved = |armed: bool| {
+            let mut m = Mahony::new(&Tuning::DEFAULT);
+            m.set_armed(armed);
+            let (before, mut t) = settled_at(&mut m, tilted(20.0), 100);
+            let mut after = before;
+            for _ in 0..100 {
+                after = m.update(&sensors(t, [0.0; 3], tilted(25.0))).attitude;
+                t += PERIOD_US;
+            }
+            angle(after, before)
+        };
+        let ratio = moved(false) / moved(true);
+        assert!(ratio > 5.0 && ratio < 10.0, "disarmed/armed {ratio}");
+    }
+
+    #[test]
+    fn the_tilt_starts_at_the_first_accepted_downward_sample_and_is_never_cleared() {
+        let level = |scale: f32| [0.0, 0.0, -scale * GRAVITY_MSS];
+        for (f, starts, name) in [
+            (level(0.85), false, "0.85 g"),
+            (level(0.95), true, "0.95 g"),
+            (level(1.05), true, "1.05 g"),
+            (level(1.15), false, "1.15 g"),
+            (level(-1.0), false, "up"),
+            (level(ACCEL_MIN_G), true, "the lower edge"),
+            (level(ACCEL_MAX_G), true, "the upper edge"),
+        ] {
+            let nav = Mahony::new(&Tuning::DEFAULT).update(&sensors(0, [0.0; 3], f));
+            assert_eq!(nav.valid.tilt, starts, "{name}");
+            if !starts {
+                assert_eq!(nav.attitude, [1.0, 0.0, 0.0, 0.0], "{name}");
+            }
+        }
+        let mut m = Mahony::new(&Tuning::DEFAULT);
+        let (_, mut t) = settled_at(&mut m, level(1.0), 10);
+        for _ in 0..200 {
+            assert!(m.update(&sensors(t, [0.0; 3], level(3.0))).valid.tilt);
+            t += PERIOD_US;
+        }
+    }
+
+    #[test]
+    fn the_first_accepted_sample_is_the_shortest_rotation_to_down_with_no_yaw() {
+        let n = 0.94f32.sqrt();
+        let d = [0.3 / n, -0.2 / n, 0.9 / n];
+        let f = d.map(|v| -GRAVITY_MSS * v);
+        let q = Mahony::new(&Tuning::DEFAULT).update(&sensors(0, [0.0; 3], f)).attitude;
+        assert_eq!(q[3], 0.0);
+        assert!(q[0] > 0.0);
+        let down = down_in_body(q);
+        for (a, b) in down.iter().zip(d) {
+            assert!((a - b).abs() < 1e-5, "{down:?} vs {d:?}");
+        }
+    }
+
+    #[test]
+    fn the_window_gates_the_filtered_accelerometer_not_the_raw_sample() {
+        let f = tilted(20.0);
+        let mut m = Mahony::new(&Tuning::DEFAULT);
+        let (before, t) = settled_at(&mut m, f, 1600);
+        let spike = [0.0, -2.0 * f[1], 2.0 * f[2]];
+        let after = m.update(&sensors(t, [0.0; 3], spike)).attitude;
+        assert!(angle(after, before) > 1e-5, "{}", angle(after, before));
+    }
+
+    #[test]
+    fn a_gap_longer_than_dt_max_integrates_only_dt_max() {
+        let f = tilted(20.0);
+        let mut m = Mahony::new(&Tuning::DEFAULT);
+        let (before, t) = settled_at(&mut m, f, 1600);
+        let nav = m.update(&sensors(t + 10 * DT_MAX_US, [1.0, 0.0, 0.0], f));
+        let gained = roll(nav.attitude) - roll(before);
+        let capped = DT_MAX_US as f32 * 1e-6;
+        assert!((gained - capped).abs() < 1e-4, "gained {gained} rad, capped {capped}");
+    }
+
+    #[test]
+    fn rates_start_at_the_gyro_and_follow_it_as_a_pt1() {
+        let f = [0.0, 0.0, -GRAVITY_MSS];
+        let gyro = [1.0, 2.0, 3.0];
+        let mut m = Mahony::new(&Tuning::DEFAULT);
+        assert_eq!(m.update(&sensors(0, gyro, f)).rates_rads, gyro);
+        let next = m.update(&sensors(PERIOD_US, [0.0; 3], f)).rates_rads;
+        let rc = 1.0 / (2.0 * std::f32::consts::PI * Tuning::DEFAULT.ins_gyro_lpf_hz);
+        let dt = PERIOD_US as f32 * 1e-6;
+        for (r, w) in next.iter().zip(gyro) {
+            assert!((r - w * (1.0 - dt / (dt + rc))).abs() < 1e-5, "{next:?}");
+        }
+    }
+
+    #[test]
+    fn the_quaternion_helpers_follow_their_stated_conventions() {
+        use crate::quat::conj;
+        let (i, j, k) = ([0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]);
+        let neg = |q: [f32; 4]| q.map(|v| -v);
+        assert_eq!(mul(i, j), k);
+        assert_eq!(mul(j, k), i);
+        assert_eq!(mul(k, i), j);
+        assert_eq!(mul(j, i), neg(k));
+        assert_eq!(mul(k, j), neg(i));
+        assert_eq!(mul(i, k), neg(j));
+        assert_eq!(conj([1.0, 2.0, 3.0, 4.0]), [1.0, -2.0, -3.0, -4.0]);
+        assert_eq!(normalise([0.0; 4]), [1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(normalise([f32::NAN, 0.0, 0.0, 0.0]), [1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(normalise([0.0, 0.0, 4.0, 0.0]), [0.0, 0.0, 1.0, 0.0]);
+        assert_eq!(cross([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]), [0.0, 0.0, 1.0]);
+        assert_eq!(cross([1.0, 2.0, 3.0], [4.0, 5.0, 6.0]), [-3.0, 6.0, -3.0]);
+        let half = 0.5f32.sqrt();
+        let down = down_in_body([half, half, 0.0, 0.0]);
+        for (a, b) in down.iter().zip([0.0, 1.0, 0.0]) {
+            assert!((a - b).abs() < 1e-6, "{down:?}");
+        }
+        let pitched = down_in_body([half, 0.0, half, 0.0]);
+        for (a, b) in pitched.iter().zip([-1.0, 0.0, 0.0]) {
+            assert!((a - b).abs() < 1e-6, "{pitched:?}");
+        }
+        let hz = 10.0;
+        let rc = 1.0 / (2.0 * std::f32::consts::PI * hz);
+        assert!((pt1(0.0, 1.0, rc, hz) - 0.5).abs() < 1e-6);
     }
 }

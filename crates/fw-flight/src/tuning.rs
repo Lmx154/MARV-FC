@@ -268,6 +268,49 @@ impl Tuning {
     }
 }
 
+const fn bounds_are_thirds_and_triples(default: &[f32], lower: &[f32], upper: &[f32], first: bool) -> bool {
+    match (default, lower, upper) {
+        ([d, d_rest @ ..], [lo, lo_rest @ ..], [hi, hi_rest @ ..]) => {
+            let lower_ok = *lo <= *d / 3.0 * 1.000_001 && *lo >= *d / 3.0 * 0.99;
+            let upper_ok = if first {
+                *hi < *d * 3.0
+            } else {
+                *hi >= *d * 3.0 * 0.999_999 && *hi <= *d * 3.0 * 1.01
+            };
+            lower_ok && upper_ok && bounds_are_thirds_and_triples(d_rest, lo_rest, hi_rest, false)
+        }
+        _ => true,
+    }
+}
+
+const _: () = assert!(
+    bounds_are_thirds_and_triples(&Gains::of(&Tuning::DEFAULT).0, &Gains::MIN.0, &Gains::MAX.0, true),
+    "a gain's bounds are default / 3 and default x 3 rounded outward to 3 significant figures (ATC_ANG_RP_P's upper below)"
+);
+
+const _: () = {
+    let [p0, p1, p2] = Tuning::DEFAULT.atc_rat_p;
+    let [i0, i1, i2] = Tuning::DEFAULT.atc_rat_i;
+    let [d0, d1, _] = Tuning::DEFAULT.atc_rat_d;
+    assert!(i0 == p0, "roll rate I is rate P x 1.0");
+    assert!(i1 == p1, "pitch rate I is rate P x 1.0");
+    assert!(i2 >= p2 * 0.1 * 0.999_99 && i2 <= p2 * 0.1 * 1.000_01, "yaw rate I is rate P x 0.1");
+    assert!(d0 / p0 >= 0.045 * 0.99 && d0 / p0 <= 0.045 * 1.01, "roll Kd/Kp is 0.045 s");
+    assert!(d1 / p1 >= 0.045 * 0.99 && d1 / p1 <= 0.045 * 1.01, "pitch Kd/Kp is 0.045 s");
+};
+
+const _: () = assert!(
+    PILOT_SPEED_XY_MIN_MS <= Tuning::DEFAULT.pilot_speed_xy_ms && Tuning::DEFAULT.pilot_speed_xy_ms <= PILOT_SPEED_XY_MAX_MS,
+    "the default horizontal pilot speed is inside the accepted range"
+);
+
+const _: () = assert!(
+    Tuning::DEFAULT.notch_harmonics >= 1 && Tuning::DEFAULT.notch_harmonics <= crate::notch::HARMONICS,
+    "the default notch harmonics are used in full"
+);
+
+const _: () = assert!(Tuning::DEFAULT.ins_gyro_lpf_hz >= 50.0, "the gyro filter is at least 50 Hz");
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -393,5 +436,15 @@ mod tests {
                 assert_eq!(back.to_bits(), d.to_bits(), "{which} {name}: {d}");
             }
         }
+    }
+
+    #[test]
+    fn full_thrust_is_the_pilots_multiple_of_the_weight_capped_by_four_rotors() {
+        let weight = MASS * GRAVITY_MSS;
+        let rotors = 4.0 * K_F * MAX_ROTOR_SPEED * MAX_ROTOR_SPEED;
+        assert_eq!(full_thrust_n(1.0), weight);
+        assert_eq!(full_thrust_n(Tuning::DEFAULT.pilot_thrust_max_g), 2.0 * weight, "the default makes the stick one straight line");
+        assert!(full_thrust_n(Tuning::DEFAULT.pilot_thrust_max_g) < rotors);
+        assert_eq!(full_thrust_n(1e6), rotors);
     }
 }
