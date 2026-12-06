@@ -4,6 +4,9 @@ pub const MAX_ENTRIES: usize = 169;
 
 pub const MAX_DEVICE: u8 = 31;
 
+const _: () = assert!(MAX_ENTRIES == crate::record::MAX_ENTRIES);
+const _: () = assert!((MAX_DEVICE as u32) < u32::BITS);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Apply {
     Configure,
@@ -674,6 +677,21 @@ mod tests {
     fn set_validator_rejects_device_above_31() {
         let mut p = store();
         assert!(!p.set_validator(32, v_imu1));
+    }
+
+    #[test]
+    fn set_validator_accepts_the_highest_device_31() {
+        let mut p = store();
+        assert!(p.set_validator(31, v_imu1));
+    }
+
+    #[test]
+    fn a_newer_notice_replaces_an_older_one() {
+        let mut p = store();
+        p.set(BAUD, ParamValue::I32(57_600)).unwrap();
+        assert_eq!(p.set(ID, ParamValue::I32(0)), Err(ParamError::OutOfRange));
+        assert_eq!(p.take_notice().unwrap().kind, NoticeKind::OutOfRange);
+        assert_eq!(p.take_notice(), None);
     }
 
     fn refused(p: &mut Params<16>, i: u16, v: ParamValue, err: ParamError, kind: NoticeKind) {

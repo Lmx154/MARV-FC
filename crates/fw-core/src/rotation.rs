@@ -223,6 +223,41 @@ mod tests {
     }
 
     #[test]
+    fn the_names_are_the_yaw_steps_and_the_upside_down_ones_are_roll_180_then_the_same_yaw() {
+        let yaws = [
+            Rotation::None,
+            Rotation::Yaw45,
+            Rotation::Yaw90,
+            Rotation::Yaw135,
+            Rotation::Yaw180,
+            Rotation::Yaw225,
+            Rotation::Yaw270,
+            Rotation::Yaw315,
+        ];
+        let flipped = [
+            Rotation::Roll180,
+            Rotation::Roll180Yaw45,
+            Rotation::Roll180Yaw90,
+            Rotation::Roll180Yaw135,
+            Rotation::Pitch180,
+            Rotation::Roll180Yaw225,
+            Rotation::Roll180Yaw270,
+            Rotation::Roll180Yaw315,
+        ];
+        for (k, (yaw, flip)) in yaws.into_iter().zip(flipped).enumerate() {
+            assert_eq!(yaw.as_i32(), k as i32);
+            assert_eq!(flip.as_i32(), 8 + k as i32);
+            let a = k as f32 * core::f32::consts::FRAC_PI_4;
+            assert!(close(yaw.rotate([1.0, 0.0, 0.0]), [a.cos(), a.sin(), 0.0]), "{k}");
+            assert_eq!(yaw.rotate([0.0, 0.0, 1.0]), [0.0, 0.0, 1.0]);
+            for v in [[1.0, 2.0, 3.0], [0.3, -1.7, 2.9]] {
+                let want = yaw.rotate(Rotation::Roll180.rotate(v));
+                assert!(close(flip.rotate(v), want), "{k} {v:?}");
+            }
+        }
+    }
+
+    #[test]
     fn the_mountings_map_the_owners_axes() {
         assert_eq!(
             Rotation::Roll180.rotate([0.0, 0.0, 9.81]),

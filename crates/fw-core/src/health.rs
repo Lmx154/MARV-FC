@@ -49,6 +49,10 @@ impl Limits {
     };
 }
 
+const _: () = assert!(Limits::DESIGN.start_retries as usize == Limits::DESIGN.start_backoff_ms.len());
+const _: () =
+    assert!(Limits::DESIGN.max_attempts as usize == Limits::DESIGN.recovery_backoff_ms.len());
+
 impl Default for Limits {
     fn default() -> Self {
         Limits::DESIGN
@@ -1047,6 +1051,168 @@ mod tests {
             quiet(Action::WaitUntil(u64::MAX))
         );
         assert_eq!(r.at(u64::MAX, Event::Tick), quiet(Action::Start));
+    }
+
+    #[test]
+    fn results_for_an_operation_not_in_flight_are_ignored() {
+        let mut r = Rig::new();
+        assert_eq!(r.at(0, Event::StartOk), quiet(Action::Start));
+        assert_eq!(r.h.state(), State::Starting);
+        let mut r = Rig::booted();
+        let before = *r.h.counters();
+        for e in [
+            Event::StartOk,
+            Event::StartFailed { identified: true },
+            Event::ReconfigureDone { ok: false },
+            Event::RecoverDone { ok: false },
+            Event::RestartDone { ok: false },
+        ] {
+            assert_eq!(r.at(1, e), quiet(Action::None));
+            assert_eq!(r.h.state(), State::Ok);
+        }
+        assert_eq!(*r.h.counters(), before);
+        let mut r = Rig::booted();
+        r.at(0, Event::PowerOnReset);
+        for e in [
+            Event::RecoverDone { ok: true },
+            Event::RestartDone { ok: true },
+            Event::ReconfigureDone { ok: true },
+            Event::StartOk,
+        ] {
+            assert_eq!(r.at(10, e), quiet(Action::WaitUntil(100)));
+        }
+        assert_eq!(r.at(100, Event::Tick), quiet(Action::Recover));
+        for e in [
+            Event::RestartDone { ok: true },
+            Event::ReconfigureDone { ok: true },
+            Event::StartOk,
+        ] {
+            assert_eq!(r.at(101, e), quiet(Action::None));
+        }
+        assert_eq!(
+            r.at(102, Event::RecoverDone { ok: false }),
+            quiet(Action::Restart)
+        );
+        assert_eq!(
+            r.at(103, Event::RecoverDone { ok: true }),
+            quiet(Action::None)
+        );
+        assert_eq!(r.h.state(), State::Recovering);
+    }
+
+    #[test]
+    fn a_clock_that_steps_backwards_only_lengthens_a_wait() {
+        let mut r = Rig::new();
+        r.at(1000, Event::Tick);
+        assert_eq!(
+            r.at(1000, Event::StartFailed { identified: false }),
+            quiet(Action::WaitUntil(1100))
+        );
+        assert_eq!(r.at(500, Event::Tick), quiet(Action::WaitUntil(1100)));
+        assert_eq!(r.at(1099, Event::Tick), quiet(Action::WaitUntil(1100)));
+        assert_eq!(r.at(1100, Event::Tick), quiet(Action::Start));
+    }
+
+    #[test]
+    fn the_last_back_off_entry_is_reused_beyond_the_table() {
+        let limits = Limits {
+            start_retries: 5,
+            max_attempts: 6,
+            ..Limits::DESIGN
+        };
+        let mut r = Rig::with(limits);
+        let f = Event::StartFailed { identified: false };
+        r.at(0, Event::Tick);
+        let mut t = 0;
+        let mut waits = std::vec::Vec::new();
+        for _ in 0..5 {
+            let Action::WaitUntil(until) = r.at(t, f).action else {
+                panic!("no wait");
+            };
+            waits.push(until - t);
+            t = until;
+            assert_eq!(r.at(t, Event::Tick), quiet(Action::Start));
+        }
+        assert_eq!(waits, [100, 300, 1000, 1000, 1000]);
+        assert_eq!(r.at(t, f), st(Action::Park, Some(Report::Absent)));
+        let mut r = Rig::with(limits);
+        r.boot(0);
+        r.at(0, Event::PowerOnReset);
+        let (issued, last) = r.fail_all(0, 6);
+        assert_eq!(issued, [100, 420, 1440, 4460, 7480, 10500]);
+        assert_eq!(last, st(Action::Park, Some(Report::Failed)));
+    }
+
+    #[test]
+    fn good_samples_floor_the_score_at_zero() {
+        let limits = Limits {
+            good_weight: 2,
+            ..Limits::DESIGN
+        };
+        let mut r = Rig::with(limits);
+        r.boot(0);
+        r.at(1, Event::Error(ErrorKind::Bus));
+        assert_eq!(r.h.score(), 3);
+        r.at(2, Event::Good);
+        assert_eq!((r.h.score(), r.h.state()), (1, State::Degraded));
+        r.at(3, Event::Good);
+        assert_eq!((r.h.score(), r.h.state()), (0, State::Ok));
+    }
+
+    #[test]
+    fn flap_entries_below_two_turn_the_check_off_and_two_fails_the_second_entry() {
+        for entries in [0, 1] {
+            let limits = Limits {
+                flap_entries: entries,
+                ..Limits::DESIGN
+            };
+            let mut r = Rig::with(limits);
+            r.boot(0);
+            for i in 0..10 {
+                assert_eq!(
+                    por_cycle(&mut r, i * 1000).report,
+                    Some(Report::EnteredRecovering),
+                    "{entries} entries, cycle {i}"
+                );
+            }
+        }
+        let limits = Limits {
+            flap_entries: 2,
+            ..Limits::DESIGN
+        };
+        let mut r = Rig::with(limits);
+        r.boot(0);
+        assert_eq!(por_cycle(&mut r, 0).report, Some(Report::EnteredRecovering));
+        assert_eq!(por_cycle(&mut r, 1000).report, Some(Report::Failed));
+    }
+
+    #[test]
+    fn present_survives_a_restart() {
+        let mut r = Rig::booted();
+        assert!(r.h.counters().present);
+        assert_eq!(r.at(5, Event::Restart), quiet(Action::Start));
+        assert!(r.h.counters().present);
+        r.at(6, Event::StartFailed { identified: false });
+        assert!(r.h.counters().present);
+    }
+
+    #[test]
+    fn the_machine_never_records_stuck_on_its_own() {
+        for seq in 0..200u64 {
+            let mut rng = Rng(0x1234_5678_9ABC_DEF1 ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+            let mut h = Health::new(Limits::DESIGN);
+            let mut now = 0;
+            let mut last = Action::None;
+            for _ in 0..80 {
+                now += time_step(&mut rng);
+                let event = match random_event(&mut rng, last) {
+                    Event::Error(_) => Event::Error(ErrorKind::Bus),
+                    e => e,
+                };
+                last = h.step(event, now).action;
+                assert_ne!(h.counters().last_error, ErrorKind::Stuck, "{seq}");
+            }
+        }
     }
 
     struct Rng(u64);

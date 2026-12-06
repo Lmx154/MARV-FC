@@ -119,4 +119,16 @@ mod tests {
         );
         assert_eq!(Reasons::default().refusal(), "Arming refused: busy");
     }
+
+    #[test]
+    fn the_refusal_names_the_first_reason_in_the_order_booting_imu1_esc_busy() {
+        let all = Reasons::BOOTING.bits() | Reasons::IMU1.bits() | Reasons::ESC.bits() | Reasons::BUSY.bits();
+        let without = |gone: &[Reasons]| {
+            Reasons::from_bits(gone.iter().fold(all, |bits, r| bits & !r.bits())).refusal()
+        };
+        assert_eq!(without(&[]), "Arming refused: booting");
+        assert_eq!(without(&[Reasons::BOOTING]), "Arming refused: IMU1 not OK");
+        assert_eq!(without(&[Reasons::BOOTING, Reasons::IMU1]), "Arming refused: ESC not OK");
+        assert_eq!(without(&[Reasons::BOOTING, Reasons::IMU1, Reasons::ESC]), "Arming refused: busy");
+    }
 }

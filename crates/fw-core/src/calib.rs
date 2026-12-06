@@ -987,4 +987,144 @@ mod tests {
         }
         assert_eq!(cal.outcome(), MagOutcome::Failed(Failure::Cancelled, None));
     }
+
+    #[test]
+    fn accel_converges_on_the_length_of_the_difference_and_offsets_the_mean_of_the_two_averages() {
+        let drive = |step: [f32; 3]| {
+            let mut cal = AccelCal::new(BODY_GRAVITY_MSS);
+            for seq in 0..(ACCEL_WINDOW * 2) {
+                let w = (seq / ACCEL_WINDOW) as f32;
+                cal.push(seq, [w * step[0], w * step[1], -GRAVITY_MSS + w * step[2]]);
+            }
+            cal
+        };
+        let near = drive([0.028, 0.028, 0.028]);
+        assert_eq!(near.percent(), 100);
+        let Some(Ok(offset)) = near.result() else {
+            panic!("{:?}", near.result());
+        };
+        assert!(close(offset, [0.014; 3], 1e-4), "{offset:?}");
+        let far = drive([0.03, 0.03, 0.03]);
+        assert_eq!(far.result(), None);
+        assert_eq!(far.windows(), 2);
+        assert_eq!(far.percent(), 10);
+    }
+
+    #[test]
+    fn the_accel_offset_limit_is_per_axis_and_inclusive_at_gravity() {
+        let run = |sample: [f32; 3]| {
+            let mut cal = AccelCal::new(BODY_GRAVITY_MSS);
+            for seq in 0..(2 * ACCEL_WINDOW) {
+                cal.push(seq, sample);
+            }
+            cal.result()
+        };
+        assert_eq!(
+            run([0.0, 0.0, 0.0]),
+            Some(Ok([0.0, 0.0, GRAVITY_MSS]))
+        );
+        for axis in 0..3 {
+            for (excess, ok) in [(GRAVITY_MSS - 0.01, true), (GRAVITY_MSS + 0.01, false)] {
+                for sign in [1.0, -1.0] {
+                    let mut sample = BODY_GRAVITY_MSS;
+                    sample[axis] += sign * excess;
+                    let result = run(sample);
+                    if ok {
+                        assert!(matches!(result, Some(Ok(_))), "{axis} {sign} {result:?}");
+                    } else {
+                        assert_eq!(
+                            result,
+                            Some(Err(Failure::OffsetTooLarge)),
+                            "{axis} {sign}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gyro_samples_beyond_the_count_are_ignored() {
+        let mut g = GyroCal::new();
+        for seq in 0..GYRO_SAMPLES {
+            g.push(seq, BIAS);
+        }
+        let done = g.result();
+        assert!(matches!(done, Some(Ok(_))));
+        for seq in GYRO_SAMPLES..(GYRO_SAMPLES + 100) {
+            g.push(seq, [1.0, 1.0, 1.0]);
+        }
+        assert_eq!(g.count(), GYRO_SAMPLES);
+        assert_eq!(g.result(), done);
+        assert_eq!(g.percent(), 100);
+    }
+
+    #[test]
+    fn stats_are_zero_without_samples_and_variance_is_zero_below_two() {
+        let mut s = Stats3::new();
+        assert_eq!(s.count(), 0);
+        assert_eq!(s.mean(), [0.0; 3]);
+        s.push([1.0, 2.0, 3.0]);
+        assert_eq!(s.variance(), [0.0; 3]);
+        assert_eq!(s.mean(), [1.0, 2.0, 3.0]);
+        assert_eq!(sqrt(0.0), 0.0);
+    }
+
+    #[test]
+    fn a_seq_is_fresh_unless_it_was_the_one_just_before() {
+        let mut f = Fresh::default();
+        assert!(f.take(7));
+        assert!(!f.take(7));
+        assert!(f.take(8));
+        assert!(f.take(7));
+    }
+
+    #[test]
+    fn run_progress_is_the_slowest_imu_in_the_run_and_any_failure_fails_the_run() {
+        let mut run = Run::start(Kind::Gyro, [true, true], Rotation::None).unwrap();
+        for seq in 0..50 {
+            run.push(0, seq, BIAS, [0.0; 3]);
+        }
+        for seq in 0..100 {
+            run.push(1, seq, BIAS, [0.0; 3]);
+        }
+        assert_eq!(run.percent(), 40);
+        let mut run = Run::start(Kind::Gyro, [false, true], Rotation::None).unwrap();
+        for seq in 0..25 {
+            run.push(1, seq, BIAS, [0.0; 3]);
+        }
+        assert_eq!(run.percent(), 20);
+        let mut run = Run::start(Kind::Gyro, [true, true], Rotation::None).unwrap();
+        for seq in 0..GYRO_SAMPLES {
+            let x = if seq % 2 == 0 { 0.2 } else { -0.2 };
+            run.push(1, seq, [x, 0.0, 0.0], [0.0; 3]);
+        }
+        assert_eq!(run.outcome(), Outcome::Failed(Failure::Moving, Some(1)));
+    }
+
+    #[test]
+    fn the_compass_offset_limit_applies_to_every_axis() {
+        for axis in 0..3 {
+            for (x, ok) in [(199.0, true), (201.0, false), (-199.0, true), (-201.0, false)] {
+                let mut centre = [0.0; 3];
+                centre[axis] = x;
+                let out = mag_run(|i| sphere(i, 3_000, 50.0, centre));
+                if ok {
+                    assert!(matches!(out, MagOutcome::Done(_)), "{axis} {x} {out:?}");
+                } else {
+                    assert!(
+                        matches!(out, MagOutcome::Failed(Failure::OffsetOutOfRange, Some(_))),
+                        "{axis} {x} {out:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_test_mount_is_its_own_inverse_and_the_test_board_is_not() {
+        let v = [0.3, -1.7, 2.9];
+        assert_eq!(MOUNT.rotate(MOUNT.rotate(v)), v);
+        assert_ne!(Rotation::Yaw90.rotate(Rotation::Yaw90.rotate(v)), v);
+    }
 }

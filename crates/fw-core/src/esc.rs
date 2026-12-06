@@ -512,6 +512,36 @@ mod tests {
     }
 
     #[test]
+    fn a_snapshot_is_as_new_as_the_end_of_its_latest_start() {
+        let mut s = live();
+        s.last_exchange_us = NOW - 2 * FRESH_US;
+        s.start_ended_us = Some(NOW);
+        assert!(s.is_fresh(NOW + FRESH_US));
+        assert!(esc_info(&s, NOW).is_some());
+        s.last_exchange_us = NOW;
+        s.start_ended_us = Some(NOW - 2 * FRESH_US);
+        assert!(s.is_fresh(NOW + FRESH_US));
+        s.last_exchange_us = NOW - 2 * FRESH_US;
+        assert!(!s.is_fresh(NOW));
+    }
+
+    #[test]
+    fn a_stale_snapshot_is_stuck_even_inside_the_starting_window() {
+        let mut s = live();
+        s.start_ended_us = Some(NOW - 1);
+        let at = NOW + 2 * FRESH_US;
+        assert!(at - (NOW - 1) < STARTING_US);
+        assert_eq!(s.answering_count(at), 0);
+        assert_eq!(
+            verdict(&s, at),
+            Verdict {
+                state: State::Failed,
+                last_error: ErrorKind::Stuck
+            }
+        );
+    }
+
+    #[test]
     fn the_device_row_counts_sums_and_ages() {
         let mut s = live();
         s.starts = 2;

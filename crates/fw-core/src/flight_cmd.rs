@@ -248,6 +248,32 @@ mod tests {
     }
 
     #[test]
+    fn only_pause_param1_and_set_mode_param1_and_param2_are_checked() {
+        use FlightCommand::*;
+        let ones = [1.0; 7];
+        assert_eq!(decode(MavCmd::MAV_CMD_NAV_RETURN_TO_LAUNCH, &ones), Decoded::Command(Return));
+        assert_eq!(decode(MavCmd::MAV_CMD_NAV_RETURN_TO_LAUNCH, &[f32::NAN; 7]), Decoded::Command(Return));
+        assert_eq!(decode(MavCmd::MAV_CMD_MISSION_START, &[f32::NAN; 7]), Decoded::Command(Start));
+        let mut pause = ones;
+        pause[0] = 0.0;
+        assert_eq!(decode(MavCmd::MAV_CMD_DO_PAUSE_CONTINUE, &pause), Decoded::Command(Pause));
+        let mut abort = ones;
+        abort[1] = 3.0;
+        assert_eq!(decode(MavCmd::MAV_CMD_DO_SET_MODE, &abort), Decoded::Command(Abort));
+        abort[1] = 6.0;
+        assert_eq!(decode(MavCmd::MAV_CMD_DO_SET_MODE, &abort), Decoded::Command(Land));
+    }
+
+    #[test]
+    fn the_request_byte_is_the_command_one_to_five_with_the_radio_bit_0x10() {
+        use FlightCommand::*;
+        for (n, c) in [Start, Pause, Abort, Land, Return].into_iter().enumerate() {
+            assert_eq!(request_byte(c, false), n as u8 + 1);
+            assert_eq!(request_byte(c, true), n as u8 + 1 + 0x10);
+        }
+    }
+
+    #[test]
     fn only_the_station_sender_moves_the_station_heartbeat_time() {
         assert_eq!(station_heartbeat_us(None, None, None), None, "no heartbeat: none");
         let t = station_heartbeat_us(None, Some(1_000), Some(STATION));

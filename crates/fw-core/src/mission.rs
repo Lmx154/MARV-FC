@@ -32,6 +32,23 @@ pub mod result {
     pub const OPERATION_CANCELLED: u8 = 15;
 }
 
+const _: () = assert!(ITEM_BYTES == 2 * core::mem::size_of::<i32>() + core::mem::size_of::<u32>());
+const _: () = assert!(FRAME_STORED as u32 == mavlink_device::dialect::MavFrame::MAV_FRAME_GLOBAL_RELATIVE_ALT as u32);
+const _: () = assert!(COMMAND_WAYPOINT as u32 == mavlink_device::dialect::MavCmd::MAV_CMD_NAV_WAYPOINT as u32);
+const _: () = assert!(COMMAND_RETURN as u32 == mavlink_device::dialect::MavCmd::MAV_CMD_NAV_RETURN_TO_LAUNCH as u32);
+const _: () = assert!(result::ACCEPTED as u32 == mavlink_device::dialect::MavMissionResult::MAV_MISSION_ACCEPTED as u32);
+const _: () = assert!(result::ERROR as u32 == mavlink_device::dialect::MavMissionResult::MAV_MISSION_ERROR as u32);
+const _: () = assert!(result::UNSUPPORTED_FRAME as u32 == mavlink_device::dialect::MavMissionResult::MAV_MISSION_UNSUPPORTED_FRAME as u32);
+const _: () = assert!(result::UNSUPPORTED as u32 == mavlink_device::dialect::MavMissionResult::MAV_MISSION_UNSUPPORTED as u32);
+const _: () = assert!(result::NO_SPACE as u32 == mavlink_device::dialect::MavMissionResult::MAV_MISSION_NO_SPACE as u32);
+const _: () = assert!(result::INVALID as u32 == mavlink_device::dialect::MavMissionResult::MAV_MISSION_INVALID as u32);
+const _: () = assert!(result::INVALID_PARAM5_X as u32 == mavlink_device::dialect::MavMissionResult::MAV_MISSION_INVALID_PARAM5_X as u32);
+const _: () = assert!(result::INVALID_PARAM6_Y as u32 == mavlink_device::dialect::MavMissionResult::MAV_MISSION_INVALID_PARAM6_Y as u32);
+const _: () = assert!(result::INVALID_PARAM7 as u32 == mavlink_device::dialect::MavMissionResult::MAV_MISSION_INVALID_PARAM7 as u32);
+const _: () = assert!(result::INVALID_SEQUENCE as u32 == mavlink_device::dialect::MavMissionResult::MAV_MISSION_INVALID_SEQUENCE as u32);
+const _: () = assert!(result::DENIED as u32 == mavlink_device::dialect::MavMissionResult::MAV_MISSION_DENIED as u32);
+const _: () = assert!(result::OPERATION_CANCELLED as u32 == mavlink_device::dialect::MavMissionResult::MAV_MISSION_OPERATION_CANCELLED as u32);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Link {
     Usb,
@@ -2096,6 +2113,40 @@ mod tests {
         assert_eq!(s.change_counter(), 2);
         let _ = upload(&mut s, r, &many(1), 4);
         assert_eq!(s.change_counter(), 3);
+    }
+
+    #[test]
+    fn change_counter_wraps() {
+        let mut s = MissionService::new();
+        s.changes = u32::MAX;
+        let _ = s.handle(0, false, &fr(Link::Usb, clear_all()));
+        assert_eq!(s.change_counter(), 0);
+        let _ = upload(&mut s, Link::Usb, &many(2), 1);
+        assert_eq!(s.change_counter(), 1);
+    }
+
+    #[test]
+    fn a_mission_ack_of_any_type_ends_a_download() {
+        let r = Link::Radio;
+        for result in [0u8, 1, 4, 15] {
+            let mut s = MissionService::new();
+            let _ = upload(&mut s, r, &full3(), 0);
+            assert!(s.handle(1, false, &fr(r, req_list())).is_some());
+            assert_eq!(s.handle(2, false, &fr(r, Rx::Ack { result, mission_type: 0 })), None);
+            assert!(!s.busy(), "type {result}");
+            assert_eq!(s.poll(100_000 * MS), None);
+        }
+    }
+
+    #[test]
+    fn any_mission_message_of_the_owner_restarts_the_download_timer_a_dropped_item_too() {
+        let mut s = MissionService::new();
+        let r = Link::Radio;
+        let _ = upload(&mut s, r, &full3(), 0);
+        assert!(s.handle(0, false, &fr(r, req_list())).is_some());
+        assert_eq!(s.handle(8000 * MS, false, &fr(r, item(0, 1, 2))), None);
+        assert_eq!(s.poll(16_999 * MS), None);
+        assert_eq!(s.poll(17_000 * MS), want_ack(r, result::OPERATION_CANCELLED, 0, 0));
     }
 
     #[test]

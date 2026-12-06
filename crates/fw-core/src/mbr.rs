@@ -80,6 +80,26 @@ mod tests {
     }
 
     #[test]
+    fn partition_1_is_read_from_the_standard_mbr_byte_offsets_little_endian() {
+        let mut b = [0u8; 512];
+        b[450] = 0x0c;
+        b[454..458].copy_from_slice(&[0x00, 0x08, 0x00, 0x00]);
+        b[458..462].copy_from_slice(&[0xe8, 0x03, 0x00, 0x00]);
+        b[510] = 0x55;
+        b[511] = 0xaa;
+        assert_eq!(
+            partition1(&b, CARD),
+            Ok(Partition {
+                kind: 0x0c,
+                first_block: 2048,
+                blocks: 1_000
+            })
+        );
+        b[510] = 0x00;
+        assert_eq!(partition1(&b, CARD), Err(WrongFormat::NoSignature));
+    }
+
+    #[test]
     fn other_partition_types_are_the_wrong_format() {
         for kind in [0x00, 0x01, 0x04, 0x06, 0x07, 0x0e, 0x83, 0xee, 0xef] {
             assert_eq!(

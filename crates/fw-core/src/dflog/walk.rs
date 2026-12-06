@@ -14,6 +14,8 @@ const MAX_RECORD: usize = {
     max
 };
 
+const _: () = assert!(MAX_RECORD == FMT.length as usize);
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TypeStats {
     pub count: u32,
@@ -434,6 +436,19 @@ mod tests {
             assert_eq!(got.records as usize, s.records.len());
             assert_eq!(got.tail_bytes, 0);
         }
+    }
+
+    #[test]
+    fn a_corrupted_payload_is_still_counted_and_never_bad_bytes() {
+        let s = sample();
+        let (offset, id) = s.records[32 + 25 + 3 + 100];
+        let len = usize::from(TYPES[index_of(id)].length);
+        let mut data = s.bytes.clone();
+        data[offset + len - 1] ^= 0xFF;
+        let got = walk(&data, 64);
+        assert_eq!((got.bad_bytes, got.tail_bytes), (0, 0));
+        assert_eq!(got.records as usize, s.records.len());
+        assert_eq!(got.types, s.expected);
     }
 
     #[test]

@@ -1,5 +1,7 @@
 pub const MAX_LOG_NUMBER: u32 = 500;
 
+const _: () = assert!(MAX_LOG_NUMBER < 100_000_000);
+
 pub const FILE_NAME_LEN: usize = 12;
 
 pub const LOG_DIR: &str = "LOGS";
@@ -253,6 +255,11 @@ mod tests {
         assert_eq!(format_lastlog(7, &mut small[..3]), 3);
         assert_eq!(format_lastlog(7, &mut small[..2]), 0);
         assert_eq!(format_lastlog(7, &mut []), 0);
+    }
+
+    #[test]
+    fn lastlog_accepts_a_tab_after_the_number() {
+        assert_eq!(parse_lastlog(b"7\t"), Some(7));
     }
 
     #[test]

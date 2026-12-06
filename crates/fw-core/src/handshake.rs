@@ -206,6 +206,56 @@ mod tests {
     }
 
     #[test]
+    fn a_new_handshake_has_no_permit_and_arming_needs_it() {
+        let hs = Handshake::new();
+        assert!(!hs.armed());
+        assert!(!hs.permitted());
+        assert!(!hs.save_intent.load(SeqCst));
+        assert!(!hs.try_arm());
+        assert!(!hs.armed(), "ARMED withdrawn");
+        hs.set_permit(true);
+        assert!(hs.try_arm());
+        assert!(hs.armed());
+    }
+
+    #[test]
+    fn clearing_the_permit_while_armed_changes_nothing_until_the_next_arm() {
+        let hs = Handshake::new();
+        hs.set_permit(true);
+        assert!(hs.try_arm());
+        hs.set_permit(false);
+        assert!(hs.armed());
+        assert!(!hs.confirm_save(), "armed: no save");
+        hs.disarm();
+        assert!(!hs.try_arm(), "no permit: no arm");
+    }
+
+    #[test]
+    fn armed_reads_true_between_announce_arm_and_a_confirm_arm_that_backs_out() {
+        let hs = Handshake::new();
+        hs.set_permit(true);
+        hs.announce_save();
+        hs.announce_arm();
+        assert!(hs.armed());
+        assert!(!hs.confirm_arm());
+        assert!(!hs.armed());
+    }
+
+    #[test]
+    fn a_save_is_refused_while_armed_with_its_intent_withdrawn_and_end_save_clears_the_intent() {
+        let hs = Handshake::new();
+        hs.set_permit(true);
+        assert!(hs.begin_save());
+        assert!(hs.save_intent.load(SeqCst));
+        hs.end_save();
+        assert!(!hs.save_intent.load(SeqCst));
+        assert!(hs.try_arm());
+        assert!(!hs.begin_save());
+        assert!(!hs.save_intent.load(SeqCst));
+        assert!(hs.armed());
+    }
+
+    #[test]
     fn negative_control_load_before_store_both_win() {
         let hs = Handshake::new();
         let arm_saw_intent = hs.save_intent.load(SeqCst);

@@ -218,6 +218,14 @@ pub const HEADER_SEQUENCE_LEN: usize = TYPES.len() * FMT.length as usize;
 
 pub const FLIGHT_TYPES: [RecordDef; 6] = [NAV, SETP, DMD, MOT, PIDT, NTCH];
 
+const _: () = {
+    let mut rest = TYPES.as_slice();
+    while let [def, tail @ ..] = rest {
+        assert!(def.type_id != 156);
+        rest = tail;
+    }
+};
+
 struct Writer<'a> {
     buf: &'a mut [u8],
     pos: usize,
@@ -1682,6 +1690,25 @@ mod tests {
         assert_eq!(encode_fds(&mut f, 1, 1, 2), 0);
         assert_eq!(f, [0x55; 18]);
         assert_eq!(encode_esc(&mut [], 1, [0; 4], [0; 4], [0; 4], 0), 0);
+    }
+
+    #[test]
+    fn a_short_buffer_is_left_untouched_by_the_header_and_the_fmt_record() {
+        let mut header = [0x55u8; HEADER_SEQUENCE_LEN - 1];
+        assert_eq!(write_header(&mut header), 0);
+        assert!(header.iter().all(|&c| c == 0x55));
+        let mut fmt = [0x55u8; 88];
+        assert_eq!(fmt_record(&FMT, &mut fmt), 0);
+        assert!(fmt.iter().all(|&c| c == 0x55));
+    }
+
+    #[test]
+    fn baro_temperature_nan_is_zero_and_saturates_negative() {
+        let mut b = [0u8; 18];
+        encode_baro(&mut b, 4, 0, 0.0, f32::NAN);
+        assert_eq!(b[16..], [0x00, 0x00]);
+        encode_baro(&mut b, 4, 0, 0.0, -1000.0);
+        assert_eq!(b[16..], [0x00, 0x80]);
     }
 
     #[test]

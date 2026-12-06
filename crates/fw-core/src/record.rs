@@ -12,6 +12,9 @@ const TYPE_I32: u8 = 1;
 const TYPE_F32: u8 = 2;
 
 const _: () = assert!(HEADER_LEN + MAX_ENTRIES * ENTRY_LEN + CRC_LEN <= SECTOR_LEN);
+const _: () = assert!(HEADER_LEN + (MAX_ENTRIES + 1) * ENTRY_LEN + CRC_LEN > SECTOR_LEN);
+const _: () = assert!(MAX_ENTRIES <= u16::MAX as usize);
+const _: () = assert!(ParamName::MAX_LEN == 16 && ENTRY_LEN == ParamName::MAX_LEN + 1 + 3 + 4);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Entry {
@@ -655,7 +658,7 @@ mod tests {
             let crc = crc32(&buf[..len - 4]);
             buf[len - 4..len].copy_from_slice(&crc.to_le_bytes());
         };
-        for (pos, val) in [(0usize, b'X'), (4, 2), (6, 3), (12, 0x45), (13, 1)] {
+        for (pos, val) in [(0usize, b'X'), (4, 2), (6, 3), (12, 0x45), (12, 0x43), (13, 1)] {
             let mut b = good;
             b[pos] = val;
             refix(&mut b);

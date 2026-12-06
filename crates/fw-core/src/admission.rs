@@ -10,6 +10,11 @@ pub const DEVICE_MAX_MS: u64 = 5_000;
 pub const REBOOT_MAX_MS: u64 = 3_000;
 pub const PROGRESS_PERIOD_MS: u64 = 500;
 
+const _: () = assert!(
+    MAG_CALIBRATION_MAX_MS * 1_000 > crate::calib::MAG_DURATION_US,
+    "the compass calibration's time limit is not above the rotation it asks of the user"
+);
+
 const NOT_YET: &str = "not supported yet";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1009,6 +1014,65 @@ mod tests {
     const LRN_CLEAR: [f32; 7] = [3.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
 
     #[test]
+    fn every_action_has_its_class_and_maximum_duration() {
+        use Action::*;
+        use MarvDevice::*;
+        let table = [
+            (GyroCalibration, ActionClass::Calibration, CALIBRATION_MAX_MS),
+            (AccelCalibration, ActionClass::Calibration, CALIBRATION_MAX_MS),
+            (MagCalibration, ActionClass::Calibration, MAG_CALIBRATION_MAX_MS),
+            (StorageReload, ActionClass::Storage, STORAGE_MAX_MS),
+            (StorageSave, ActionClass::Storage, STORAGE_MAX_MS),
+            (StorageDefaultsAll, ActionClass::Storage, STORAGE_MAX_MS),
+            (StorageDefaultsCalibration, ActionClass::Storage, STORAGE_MAX_MS),
+            (LearnSave, ActionClass::Storage, STORAGE_MAX_MS),
+            (LearnClear, ActionClass::Storage, STORAGE_MAX_MS),
+            (Reboot, ActionClass::Reboot, REBOOT_MAX_MS),
+            (DeviceRestart(MARV_DEVICE_IMU1), ActionClass::Device, DEVICE_MAX_MS),
+            (DeviceSelfTest(MARV_DEVICE_MAG), ActionClass::Device, DEVICE_MAX_MS),
+        ];
+        for (action, class, max) in table {
+            assert_eq!((action.class(), action.max_duration_ms()), (class, max), "{action:?}");
+        }
+    }
+
+    #[test]
+    fn busy_holds_until_the_final_ack_is_delivered_and_a_lost_link_frees_an_ended_action_at_once() {
+        let mut b = ActionBook::new();
+        b.admit(&req(STO, SAVE, GCS), 1, false, false, 0);
+        assert!(b.busy(1));
+        assert!(b.finish(2, MavResult::MAV_RESULT_ACCEPTED));
+        assert_eq!(b.running(), None);
+        assert!(b.busy(3), "ended, final ACK owed");
+        assert!(b.next_ack(1, 4).is_some());
+        assert!(!b.busy(5), "delivered");
+        b.admit(&req(STO, SAVE, GCS), 1, false, false, 10);
+        assert!(b.finish(11, MavResult::MAV_RESULT_ACCEPTED));
+        b.link_lost(1);
+        assert!(b.slot.is_none(), "ended and its link lost: freed at once");
+        assert!(!b.busy(12));
+        b.admit(&req(STO, SAVE, GCS), 1, false, false, 20);
+        b.link_lost(1);
+        assert!(b.busy(21), "running: kept until it ends");
+        assert!(b.finish(22, MavResult::MAV_RESULT_ACCEPTED));
+        assert!(!b.busy(23));
+    }
+
+    #[test]
+    fn the_admission_number_wraps_and_changes_with_every_admission() {
+        let mut b = ActionBook::new();
+        b.generation = u32::MAX;
+        b.admit(&req(STO, SAVE, GCS), 0, false, false, 0);
+        let (_, wrapped) = b.saver_job(1).unwrap();
+        assert_eq!(wrapped, 0);
+        assert!(b.finish(2, MavResult::MAV_RESULT_ACCEPTED));
+        assert!(b.next_ack(0, 3).is_some());
+        b.admit(&req(STO, SAVE, GCS), 0, false, false, 10);
+        let (_, next) = b.saver_job(11).unwrap();
+        assert_eq!(next, 1);
+    }
+
+    #[test]
     fn admit_action_learn_armed_busy_retransmission() {
         assert_eq!(Action::LearnSave.class(), ActionClass::Storage);
         assert_eq!(Action::LearnClear.max_duration_ms(), STORAGE_MAX_MS);
@@ -1751,6 +1815,15 @@ mod tests {
                 "a stop ends the spin in core 0's record"
             );
         }
+    }
+
+    #[test]
+    fn motor_test_decision_names_the_motor_and_the_level_of_a_spin_and_zero_for_a_stop() {
+        let mut mt = MotorTest::new();
+        let d = mt.admit(&spin(3.0, 2.0, 1.0), false, false, 0);
+        assert_eq!((d.motor, d.level), (3, 40));
+        let d = mt.admit(&stop(4.0), false, false, 1);
+        assert_eq!((d.motor, d.level), (4, 0));
     }
 
     #[test]
