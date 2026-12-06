@@ -13,6 +13,27 @@ critical_section_callers = [
     "^<dshot::pio_dshot::PioDshot<embassy_rp::peripherals::PIO2> as core::ops::drop::Drop>::drop$",
 ]
 
+[core1.panic]
+handlers = ["^__rustc::rust_begin_unwind$"]
+
+[core1.panic.callers]
+"^core::panicking::panic$" = 16
+"^core::panicking::panic_fmt$" = 7
+"^core::panicking::panic_bounds_check$" = 8
+"^core::panicking::panic_const::panic_const_async_fn_resumed$" = 43
+"^core::panicking::panic_const::panic_const_div_by_zero$" = 2
+"^core::panicking::panic_const::panic_const_rem_by_zero$" = 0
+"^core::panicking::assert_failed" = 0
+"^core::option::unwrap_failed$" = 5
+"^core::option::expect_failed$" = 2
+"^core::result::unwrap_failed$" = 0
+"^core::(slice::index::slice_index_fail|slice::copy_from_slice_impl::len_mismatch_fail|str::slice_error_fail)" = 0
+"^core::cell::panic_already_(mutably_)?borrowed$" = 0
+"^arrayvec::arrayvec::extend_panic$" = 0
+"^__defmt_default_panic$" = 4
+"^defmt::export::acquire_(and_header|header_and_release)$" = 4
+"^embedded_hal_bus::spi::no_delay_panic$" = 1
+
 [core0]
 interrupts = ["TIMER0_IRQ_0", "DMA_IRQ_1", "USBCTRL_IRQ", "PIO0_IRQ_0", "PIO1_IRQ_0", "UART0_IRQ", "UART1_IRQ", "ADC_IRQ_FIFO", "I2C0_IRQ", "I2C1_IRQ", "SWI_IRQ_0", "SWI_IRQ_1"]
 shared = ["IO_IRQ_BANK0", "SIO_IRQ_FIFO"]

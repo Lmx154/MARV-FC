@@ -3,7 +3,7 @@
 `core1_main` starts, the flight core makes no XIP access. Checked from core 1's entry, embassy-rp's `core1_startup`
 (it runs `spawn_core1`'s closure, which calls `core1_main`), so the code before `core1_main` is held to it too.
 
-Usage: tools/check-ram-code.py <elf> [--by-archive [--map <map>]] [--entry-task REGEX] [--cores FILE]
+Usage: tools/check-ram-code.py <elf> [--by-archive [--map <map>]] [--entry-task REGEX] [--cores FILE] [--panic-ratchet]
 
 A static may-reach closure over the linked Thumb ELF, from the flight core's roots:
   roots      tools/cores.toml [core1]: `entry` (core1_startup), each of `interrupts`, and each of `optional` (the park
@@ -83,6 +83,15 @@ try:
             raise TypeError(f"[core0.executor.{_n}] must be a table")
         _typed(_e, f"core0.executor.{_n}", "irq", "str")
         _typed(_e, f"core0.executor.{_n}", "task", "str")
+    _pt = CORES["core1"]["panic"]
+    if not isinstance(_pt, dict):
+        raise TypeError("[core1.panic] must be a table")
+    _typed(_pt, "core1.panic", "handlers", "strs")
+    if not isinstance(_pt["callers"], dict) or not all(
+            isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in _pt["callers"].values()):
+        raise TypeError("[core1.panic.callers] must be a table of non-negative integers")
+    PANIC_HANDLERS = [re.compile(p) for p in _pt["handlers"]]
+    PANIC_ENTRIES = {re.compile(k): v for k, v in _pt["callers"].items()}
     ROOTS = ([(CORES["core1"]["entry"], True)] + [("^" + re.escape(n) + "$", True) for n in CORES["core1"]["interrupts"]]
              + [(p, False) for p in CORES["core1"]["optional"]])
     TIMER_QUEUE = re.compile("|".join(CORES["core1"]["timer_queue"]))
@@ -668,8 +677,90 @@ def cs_verdict(elf, calls, parent, terminals):
     return True
 
 
+PANIC_PATHS_SHOWN = 10
+
+
+def panic_verdict(elf, calls, parent, terminals, ratchet):
+    where = f"{CORES_SHOWN} [core1.panic] handlers, [core1.panic.callers]"
+    fails = []
+    handlers = {f for f, v in elf.funcs.items() if any(p.search(v[2]) for p in PANIC_HANDLERS)}
+    fails += [f"{p.pattern} | {where} | handler matches no function of the ELF" for p in PANIC_HANDLERS
+              if not any(p.search(v[2]) for v in elf.funcs.values())]
+    if not PANIC_HANDLERS:
+        fails.append(f"handlers | {where} | empty: the check would hold for any code")
+    if not PANIC_ENTRIES:
+        fails.append(f"callers | {where} | empty: the check would hold for any code")
+    entries = {}
+    owners = collections.defaultdict(list)
+    for p in PANIC_ENTRIES:
+        entries[p] = {f for f, v in elf.funcs.items() if p.search(v[2])}
+        if not entries[p]:
+            fails.append(f"{p.pattern} | {where} | entry matches no function of the ELF")
+        for f in entries[p]:
+            owners[f].append(p.pattern)
+    fails += [f"{elf.funcs[f][2][:120]} | {where} | matched by {len(pats)} entries ({', '.join(pats)}), one wanted"
+              for f, pats in sorted(owners.items()) if len(pats) > 1]
+    declared = set(owners) | handlers
+    direct = {f: {through(elf, calls, g) for g in calls[f]} for f in parent
+              if f not in declared and "Thunk_" not in elf.funcs[f][1]}
+    undeclared = sorted(f for f, c in direct.items() if c & handlers)
+    fails += [f"{elf.funcs[f][2][:120]} | {path_of(elf, parent, f)} | calls a panic handler directly and is no declared entry "
+              f"({where})" for f in undeclared[:PANIC_PATHS_SHOWN]]
+    if len(undeclared) > PANIC_PATHS_SHOWN:
+        fails.append(f"... | {where} | {len(undeclared) - PANIC_PATHS_SHOWN} more undeclared entries")
+    callers_of = collections.defaultdict(set)
+    for f, c in calls.items():
+        for g in c:
+            callers_of[g].add(f)
+    to_handler = set(handlers)
+    todo = list(handlers)
+    while todo:
+        for g in callers_of[todo.pop()]:
+            if g not in to_handler:
+                to_handler.add(g)
+                todo.append(g)
+    routes = {}
+    for f in sorted(direct):
+        for c in sorted(calls[f] & terminals):
+            t = through(elf, calls, c)
+            if t in to_handler and t not in declared:
+                routes.setdefault(t, f)
+    fails += [f"{elf.funcs[t][2][:120]} | {path_of(elf, parent, f)} -> {elf.funcs[t][2][:70]} | leads to a panic handler and is "
+              f"no declared entry ({where})" for t, f in sorted(routes.items())[:PANIC_PATHS_SHOWN]]
+    if len(routes) > PANIC_PATHS_SHOWN:
+        fails.append(f"... | {where} | {len(routes) - PANIC_PATHS_SHOWN} more undeclared entries")
+    callers = {p: sorted(f for f, c in direct.items() if c & entries[p]) for p in PANIC_ENTRIES}
+    if ratchet:
+        for p, want in PANIC_ENTRIES.items():
+            got = callers[p]
+            if len(got) > want:
+                fails.append(f"{p.pattern} | {where} | {len(got)} flight-core callers, {want} declared: the callers follow")
+                fails += [f"{elf.funcs[f][2][:120]} | {path_of(elf, parent, f)} | calls /{p.pattern}/, one of {len(got)} callers, "
+                          f"{want} declared ({where})" for f in got[:PANIC_PATHS_SHOWN]]
+                if len(got) > PANIC_PATHS_SHOWN:
+                    fails.append(f"... | {where} | {len(got) - PANIC_PATHS_SHOWN} more callers of /{p.pattern}/")
+            elif len(got) < want:
+                fails.append(f"{p.pattern} | {where} | {len(got)} flight-core callers, {want} declared: lower the figure to {len(got)}")
+    if not fails:
+        every = {f for c in callers.values() for f in c}
+        crates = collections.Counter(
+            (re.match(r"^[^A-Za-z_]*([A-Za-z_]\w*)::", elf.funcs[f][2]) or [None, "(no crate)"])[1] for f in every)
+        shown = ", ".join(f"{p.pattern} {len(c)}" for p, c in callers.items() if c)
+        print(f"  PASS: {len(every)} functions of the flight core's closure call a declared panic entry, none a panic handler "
+              f"({len(PANIC_ENTRIES)} entries, {'counts as declared' if ratchet else 'counts not compared: no --panic-ratchet'}, "
+              f"{where}): {shown or 'no callers'}")
+        print("    by crate: " + ", ".join(f"{c} {n}" for c, n in sorted(crates.items(), key=lambda x: (-x[1], x[0]))))
+        return False
+    print(f"  FAIL: panic paths: {len(fails)} mismatches between the flight core's closure and {CORES_SHOWN}")
+    for line in fails:
+        print(f"FAIL check-ram-code panic: {line}")
+    return True
+
+
 def main():
     args = sys.argv[1:]
+    ratchet = "--panic-ratchet" in args
+    args = [a for a in args if a != "--panic-ratchet"]
     archives = "--by-archive" in args
     args = [a for a in args if a != "--by-archive"]
     map_path = None
@@ -692,7 +783,7 @@ def main():
             fail("--cores needs a file")
         del args[i : i + 2]
     if len(args) != 1:
-        fail("usage: tools/check-ram-code.py <elf> [--by-archive [--map <map>]] [--entry-task REGEX] [--cores FILE]")
+        fail("usage: tools/check-ram-code.py <elf> [--by-archive [--map <map>]] [--entry-task REGEX] [--cores FILE] [--panic-ratchet]")
     path = args[0]
     elf = Elf(path)
     if entry_task:
@@ -744,6 +835,7 @@ def main():
     bad |= ownership_verdict(elf, path)
     bad |= log_verdict(elf, calls, parent, terminals)
     bad |= cs_verdict(elf, calls, parent, terminals)
+    bad |= panic_verdict(elf, calls, parent, terminals, ratchet)
 
     if archives:
         by_archive(elf, map_path or path + ".map", [

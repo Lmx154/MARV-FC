@@ -18,7 +18,7 @@ Every gate that needs no hardware, stopping at the first failing step:
   6. build        cargo clean --release -p marv-v2-firmware, then cargo build --release (no features)
   7. gates        tools/gates.sh on that ELF (the gates tools/run.sh applies before flashing)
 res: only steps 6 and 7, step 7 tools/res.sh (stack fit, SRAM budget); arch: only steps 5 to 7, step 7 tools/arch.sh
-(check-ram-code with its timer-queue, interrupt-ownership, logging and critical-section checks, place --check, the S4
+(check-ram-code with its timer-queue, interrupt-ownership, logging, critical-section and panic-path checks, place --check, the S4
 interrupt-save gate).
 --negative also requires each negative control of the selected checks to fail its tool for its reason:
   res, no extra build, on a copy of tools/mem-budget.toml:
@@ -31,6 +31,7 @@ interrupt-save gate).
   log-core0          the same root  tools/check-ram-code.py --entry-task exits 1 with a log FAIL line naming a path
   critical-section-core0  the same root  tools/check-ram-code.py --entry-task exits 1 with a critical-section FAIL line
                      naming a path
+  panic-core0        the same root, with --panic-ratchet  tools/check-ram-code.py exits 1 with a panic FAIL line naming a path
   interrupt-undeclared  tools/cores.toml with the first of [core0] interrupts removed  tools/check-ram-code.py --cores
                      exits 1 with an interrupts FAIL line naming it
   arch, each feature built alone:
@@ -189,6 +190,9 @@ if [ "$negative" -eq 1 ] && [ "$selector" != res ]; then
     echo "== negative control: critical-section-core0"
     negative_arch critical-section-core0 '^FAIL check-ram-code critical-section: .* | .* -> .* | .*no declared caller' \
         "critical-section FAIL line with a path" --entry-task "$boot_task"
+    echo "== negative control: panic-core0"
+    negative_arch panic-core0 '^FAIL check-ram-code panic: .* | .* -> .* | calls /.*/, one of [0-9]* callers' \
+        "panic FAIL line with a path" --entry-task "$boot_task" --panic-ratchet
     echo "== negative control: interrupt-undeclared"
     irq="$(python3 -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["core0"]["interrupts"][0])' tools/cores.toml)" \
         || fail "negative interrupt-undeclared: no [core0] interrupts in tools/cores.toml"
