@@ -47,7 +47,7 @@ static EXECUTOR_WDG: InterruptExecutor = InterruptExecutor::new();
 
 #[cortex_m_rt::interrupt]
 unsafe fn SWI_IRQ_1() {
-    // SAFETY: the one handler of the interrupt `EXECUTOR_WDG` was started on.
+    // SAFETY: MARV-S-001
     unsafe { EXECUTOR_WDG.on_interrupt() }
 }
 
@@ -318,8 +318,7 @@ pub fn paint_core0() {
     let hi = cortex_m::register::msp::read().saturating_sub(256) & !3;
     let mut p = lo;
     while p < hi {
-        // SAFETY: `[_stack_end, hi)` is core 0's stack below the stack pointer, which nothing uses
-        // yet (no interrupt enabled, the only code running is this function, whose frame is above).
+        // SAFETY: MARV-S-019
         unsafe { (p as *mut u32).write_volatile(STACK_PAINT) };
         p += 4;
     }
@@ -339,7 +338,7 @@ fn repaint_core0() {
     let hi = cortex_m::register::msp::read().saturating_sub(256) & !3;
     let mut p = lo;
     while p < hi {
-        // SAFETY: `[_stack_end, hi)` is core 0's dead stack below the stack pointer (see above).
+        // SAFETY: MARV-S-020
         unsafe { (p as *mut u32).write_volatile(STACK_PAINT) };
         p += 4;
     }
@@ -358,8 +357,7 @@ pub fn paint_core1(mem: &mut [u8]) {
 /// (used, free) bytes of the stack `[lo, hi)`: free = the painted words from `lo` up.
 fn stack_use((lo, hi): (u32, u32)) -> (u32, u32) {
     let mut p = lo;
-    // SAFETY: word reads of a stack's own memory (core 1's is a static it runs on: a word read
-    // races its writes harmlessly, the value only feeds a count); `lo` and `hi` are word aligned.
+    // SAFETY: MARV-S-021
     while p < hi && unsafe { (p as *const u32).read_volatile() } == STACK_PAINT {
         p += 4;
     }

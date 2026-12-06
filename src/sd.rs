@@ -1648,8 +1648,7 @@ fn register_checks() {
 
 #[cfg(feature = "sd-irq-negative")]
 fn alias_write(reg: pac::common::Reg<u32, pac::common::RW>, bits: u32, alias: usize) {
-    // SAFETY: RP2350 datasheet 2.1.3 "Atomic register access": the DMA block has the SET alias at +0x2000 and the CLR alias at +0x3000;
-    // `reg` comes from the PAC, so its alias is a register too.
+    // SAFETY: MARV-S-008
     unsafe {
         pac::common::Reg::<u32, pac::common::RW>::from_ptr(
             reg.as_ptr().cast::<u8>().wrapping_add(alias).cast(),

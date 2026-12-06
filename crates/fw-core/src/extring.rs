@@ -60,10 +60,7 @@ use crate::xcore::{LogStats, PUSH_WITH_MAX, Seqlock, SeqlockWriter};
 #[repr(C, align(4))]
 pub struct PsramBuf<const N: usize>(UnsafeCell<MaybeUninit<[u8; N]>>);
 
-// SAFETY: the buffer has no operations of its own; its bytes are reached only through the one
-// `ExtLogRing` it is bound to (`bind` takes it by `&'static mut`, so nothing else holds it), under
-// the ring protocol, which gives each byte to one side at a time. A bare `&PsramBuf` can do
-// nothing with the bytes, so sharing it between threads is sound.
+// SAFETY: MARV-S-022
 unsafe impl<const N: usize> Sync for PsramBuf<N> {}
 
 impl<const N: usize> PsramBuf<N> {
@@ -85,12 +82,8 @@ pub struct PsramReady(());
 
 impl PsramReady {
     /// A token.
-    ///
-    /// # Safety
-    ///
-    /// Call only after the PSRAM is initialised and verified (init, then a canary write and
-    /// read-back), and only on core 0; a ring bound without it reads and writes memory that is
-    /// not there.
+    // SAFETY: MARV-S-023
+    #[expect(clippy::missing_safety_doc, reason = "the caller's contract is MARV-S-023 in tools/safety.toml")]
     pub const unsafe fn new() -> Self {
         Self(())
     }
@@ -203,8 +196,7 @@ impl<const N: usize> ExtLogRing<N> {
             return Err(BindError::AlreadyBound);
         }
         let base = buf.0.get().cast::<u8>();
-        // SAFETY: `buf` is a `&'static mut`, so nothing else accesses its `N` bytes; `base` is
-        // valid for `N` writes of `u8`.
+        // SAFETY: MARV-S-024
         unsafe { base.write_bytes(0, N) };
         match self
             .buf
@@ -401,12 +393,7 @@ impl<const N: usize> Grant<'_, N> {
         let len = self.len as usize;
         let first = len.min(N - start);
         let base = self.ring.base();
-        // SAFETY: the ring is bound (a producer exists only after the bind), so `base` points at
-        // the `N` bytes of the `PsramBuf` that `bind` took by `&'static mut`, which nothing else
-        // accesses. `start < N` and `first <= N - start`, so the first slice lies inside the
-        // buffer; the second starts at its beginning and has `len - first <= start` bytes, so the
-        // two do not overlap each other, and both lie in the free area, which only this grant (it
-        // borrows the unique producer) may access until `commit` publishes it.
+        // SAFETY: MARV-S-025
         unsafe {
             (
                 core::slice::from_raw_parts_mut(base.add(start), first),
@@ -477,14 +464,7 @@ impl<const N: usize> LogConsumer<'_, N> {
         let start = tail as usize & (N - 1);
         let first = n.min(N - start);
         let base = self.ring.base();
-        // SAFETY: the ring is bound (a consumer exists only after the bind), so `base` points at
-        // the `N` bytes of the bound `PsramBuf`. `n` is at most the committed bytes
-        // `[tail, head)`, which the `Acquire` load of `head` made visible and which the producer
-        // does not write until `consume` releases them (and `consume` needs `&mut self`, so not
-        // while these slices live): only bytes the producer wrote are read, never the buffer's
-        // undefined contents. `start < N` and `first <= N - start`; the second slice starts at
-        // the beginning of the buffer and has `n - first <= start` bytes: the two slices lie
-        // inside the buffer and do not overlap.
+        // SAFETY: MARV-S-026
         unsafe {
             (
                 core::slice::from_raw_parts(base.add(start), first),
@@ -550,7 +530,7 @@ mod tests {
     use std::vec::Vec;
 
     fn ready() -> PsramReady {
-        // SAFETY: a host test, there is no PSRAM to wait for.
+        // SAFETY: MARV-S-027
         unsafe { PsramReady::new() }
     }
 
@@ -562,7 +542,7 @@ mod tests {
     fn filled<const N: usize>(fill: u8) -> (&'static mut PsramBuf<N>, *const u8) {
         let buf = leaked::<N>();
         let p = buf.0.get().cast::<u8>();
-        // SAFETY: `p` points at the `N` bytes of `buf`, which nothing else uses yet.
+        // SAFETY: MARV-S-024
         unsafe { p.write_bytes(fill, N) };
         (buf, p.cast_const())
     }
@@ -597,7 +577,7 @@ mod tests {
         assert_eq!(ring.bind(second, &ready()), Err(BindError::AlreadyBound));
         assert!(producer.push(&[1, 2, 3]));
         assert_eq!(consumer.peek(), (&[1, 2, 3][..], &[][..]));
-        // SAFETY: both pointers are to leaked buffers; reading while no handle writes.
+        // SAFETY: MARV-S-028
         unsafe {
             assert_eq!(*first_ptr, 1, "the first buffer is the ring's");
             assert_eq!(*second_ptr, 0x5A, "the second was never written");
@@ -642,7 +622,7 @@ mod tests {
         let (second, second_ptr) = filled::<N>(0x5A);
         assert_eq!(ring.bind(first, &ready()), Ok(()));
         assert_eq!(ring.bind(second, &ready()), Err(BindError::AlreadyBound));
-        // SAFETY: both pointers are to leaked buffers of `N` bytes; no handle exists to write.
+        // SAFETY: MARV-S-028
         unsafe {
             assert!(
                 core::slice::from_raw_parts(first_ptr, N)
@@ -667,7 +647,7 @@ mod tests {
         let ring = ExtLogRing::<N>::new();
         let (buf, base) = filled::<N>(SENTINEL);
         ring.bind(buf, &ready()).unwrap();
-        // SAFETY: `base` is the bound buffer's first byte, `N` bytes; no handle exists yet.
+        // SAFETY: MARV-S-024
         unsafe { base.cast_mut().write_bytes(SENTINEL, N) };
         let mut producer = ring.take_producer().unwrap();
         let mut consumer = ring.take_consumer().unwrap();
@@ -679,7 +659,7 @@ mod tests {
 
         let first: Vec<u8> = (1..=10).collect();
         assert!(producer.push(&first));
-        // SAFETY: `base` is the bound buffer; only a read while no handle is writing.
+        // SAFETY: MARV-S-028
         let outside = unsafe { core::slice::from_raw_parts(base.add(10), N - 10) };
         assert!(
             outside.iter().all(|&b| b == SENTINEL),

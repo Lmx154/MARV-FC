@@ -101,8 +101,7 @@ fn pattern(k: usize) -> u32 {
 fn canary_write() {
     let base = canary_base().cast::<u32>();
     for k in 0..CANARY_WORDS {
-        // SAFETY: `base` is 4-aligned (`PsramBuf`), `k` is inside the 64 bytes; the caller has just started the
-        // memory and nothing else uses the canary.
+        // SAFETY: MARV-S-002
         unsafe { base.add(k).write_volatile(pattern(k)) };
     }
 }
@@ -112,7 +111,7 @@ fn canary_mismatches() -> u32 {
     let base = canary_base().cast::<u32>();
     let mut bad = 0;
     for k in 0..CANARY_WORDS {
-        // SAFETY: as in `canary_write`; read-only.
+        // SAFETY: MARV-S-002
         if unsafe { base.add(k).read_volatile() } != pattern(k) {
             bad += 1;
         }
@@ -198,9 +197,7 @@ pub fn init(qmi_cs1: Peri<'static, QMI_CS1>, pin0: Peri<'static, PIN_0>) {
         );
         return;
     }
-    // SAFETY: QMI CS1 and GPIO0 are owned (the two peripherals were consumed above); core 1 has not been
-    // started, so nothing else executes from flash or touches the XIP window while the driver works, and no
-    // DMA channel reads either.
+    // SAFETY: MARV-S-003
     let qmi = unsafe { Rp2350Qmi::new(Cs1Pin::Gpio0) };
     let mut psram = Psram::new(qmi);
     let clk_sys_hz = embassy_rp::clocks::clk_sys_freq();
@@ -269,13 +266,12 @@ pub fn init(qmi_cs1: Peri<'static, QMI_CS1>, pin0: Peri<'static, PIN_0>) {
 
 /// Binds the log rings to their storage, once, from [`init`] only. `false` if a ring was already bound.
 fn bind_rings() -> bool {
-    // SAFETY: called after the chip started and the canary read back right, on core 0 (the only caller, `init`).
+    // SAFETY: MARV-S-004
     let ready = unsafe { PsramReady::new() };
-    // SAFETY: each `&'static mut` below is made exactly once, here: `init` runs once (it consumes `QMI_CS1`, a
-    // singleton), nothing else names these statics, and no ring is bound yet, so no other reference exists.
+    // SAFETY: MARV-S-005
     #[expect(clippy::deref_addrof, reason = "`&mut *(&raw mut STATIC)` is the one way to make the `&'static mut` of a static mut")]
     let log = crate::logger::RING.bind(unsafe { &mut *(&raw mut LOG_BUF) }, &ready);
-    // SAFETY: as above.
+    // SAFETY: MARV-S-005
     #[expect(clippy::deref_addrof, reason = "`&mut *(&raw mut STATIC)` is the one way to make the `&'static mut` of a static mut")]
     let handover = crate::logdl::HANDOVER.bind(unsafe { &mut *(&raw mut HANDOVER_BUF) }, &ready);
     log.is_ok() && handover.is_ok()
@@ -415,7 +411,6 @@ pub fn quiesced() -> bool {
 #[cfg(feature = "psram-negative")]
 #[inline(never)]
 pub fn negative_touch() -> u8 {
-    // SAFETY: a volatile byte read of the canary's first byte; this feature builds a binary that is only
-    // checked, never run.
+    // SAFETY: MARV-S-006
     unsafe { canary_base().read_volatile() }
 }

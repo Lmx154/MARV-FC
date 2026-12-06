@@ -645,7 +645,7 @@ static EXECUTOR_RC: InterruptExecutor = InterruptExecutor::new();
 
 #[cortex_m_rt::interrupt]
 unsafe fn SWI_IRQ_0() {
-    // SAFETY: the one handler of the interrupt `EXECUTOR_RC` was started on.
+    // SAFETY: MARV-S-001
     unsafe { EXECUTOR_RC.on_interrupt() }
 }
 

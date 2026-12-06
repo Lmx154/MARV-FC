@@ -228,7 +228,7 @@ mod tests {
         let dst_ring: ExtLogRing<64> = ExtLogRing::new();
         let buf: &'static mut PsramBuf<64> =
             std::boxed::Box::leak(std::boxed::Box::new(PsramBuf::new()));
-        // SAFETY: a host test, there is no PSRAM to wait for.
+        // SAFETY: MARV-S-027
         let ready = unsafe { PsramReady::new() };
         dst_ring.bind(buf, &ready).unwrap();
         let (mut sp, mut sc) = (

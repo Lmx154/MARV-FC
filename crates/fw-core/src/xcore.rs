@@ -89,10 +89,7 @@ pub struct Seqlock<T> {
     writer_taken: AtomicBool,
 }
 
-// SAFETY: `data` is stored only by the one `SeqlockWriter` (unique: `take_writer` hands it out
-// once, and `write` takes `&mut self`), and readers copy it into a `MaybeUninit<T>` that becomes a
-// `T` only when the sequence shows that no write overlapped the copy. `T: Send` because a reader
-// on another core receives a copy of a value written on the writer's core.
+// SAFETY: MARV-S-029
 unsafe impl<T: Copy + Send> Sync for Seqlock<T> {}
 
 impl<T: Copy> Seqlock<T> {
@@ -152,16 +149,12 @@ impl<T: Copy> Seqlock<T> {
         if before & 1 != 0 {
             return None;
         }
-        // SAFETY: `data.get()` is valid and aligned for the life of `self`. The copy is read as a
-        // `MaybeUninit<T>` (same layout as `T`), so bytes torn by a concurrent write are never
-        // a `T`; the volatile read is one access the compiler can neither drop nor merge.
+        // SAFETY: MARV-S-030
         let copy = unsafe { ptr::read_volatile(self.data.get().cast::<MaybeUninit<T>>()) };
         fence(Ordering::Acquire);
         let after = self.seq.load(Ordering::Relaxed);
         if before == after {
-            // SAFETY: the sequence was even before the copy and unchanged after it (the acquire
-            // fence orders the copy before the second load), so no write overlapped the copy: it
-            // holds the bytes of one complete `T` stored by `new` or `SeqlockWriter::write`.
+            // SAFETY: MARV-S-031
             Some(unsafe { copy.assume_init() })
         } else {
             None
@@ -181,9 +174,7 @@ impl<T: Copy> SeqlockWriter<'_, T> {
         let seq = cell.seq.load(Ordering::Relaxed);
         cell.seq.store(seq.wrapping_add(1), Ordering::Relaxed);
         fence(Ordering::Release);
-        // SAFETY: `data.get()` is valid and aligned for the life of `cell`. This handle is the
-        // only writer (`take_writer` hands out one, `write` takes `&mut self`); readers may copy
-        // concurrently, and the odd sequence written above makes them discard such a copy.
+        // SAFETY: MARV-S-032
         unsafe { ptr::write_volatile(cell.data.get(), value) };
         cell.seq.store(seq.wrapping_add(2), Ordering::Release);
     }
@@ -219,10 +210,7 @@ pub struct TripleBuffer<T> {
     reader_taken: AtomicBool,
 }
 
-// SAFETY: each slot is owned by exactly one of the writer handle, the reader handle and the
-// middle word, and changes owner only through an `AcqRel` swap of `middle`; each handle is unique
-// (taken once, methods take `&mut self`), so no slot is ever accessed by two cores at once.
-// `T: Send` because values written on one core are read on the other.
+// SAFETY: MARV-S-033
 unsafe impl<T: Copy + Send> Sync for TripleBuffer<T> {}
 
 impl<T: Copy> TripleBuffer<T> {
@@ -277,8 +265,7 @@ pub struct TripleWriter<'a, T> {
 impl<T: Copy> TripleWriter<'_, T> {
     /// Publishes `value`. Wait-free: one slot write and one swap.
     pub fn write(&mut self, value: T) {
-        // SAFETY: `self.slot` is owned by this writer (see the `Sync` impl), so nothing else
-        // accesses it until the swap below hands it over; the pointer is valid and aligned.
+        // SAFETY: MARV-S-034
         unsafe { self.buf.slot(self.slot).write(value) };
         let previous = self.buf.middle.swap(self.slot | FRESH, Ordering::AcqRel);
         self.slot = previous & SLOT_MASK;
@@ -299,8 +286,7 @@ impl<T: Copy> TripleReader<'_, T> {
             let previous = self.buf.middle.swap(self.slot, Ordering::AcqRel);
             self.slot = previous & SLOT_MASK;
         }
-        // SAFETY: `self.slot` is owned by this reader (see the `Sync` impl): the writer never
-        // writes it while the reader holds it; the pointer is valid and aligned.
+        // SAFETY: MARV-S-034
         let value = unsafe { self.buf.slot(self.slot).read() };
         (value, fresh)
     }
@@ -462,12 +448,7 @@ pub struct LogRing<const N: usize> {
     consumer_taken: AtomicBool,
 }
 
-// SAFETY: the bytes of `storage` are accessed under the ring protocol: the producer writes only
-// the free area `[head, tail + N)` and the consumer reads only the committed area `[tail, head)`;
-// the two areas are disjoint, each index is stored by one side only (each handle is unique:
-// taken once, methods that move an index take `&mut self`), and the `Release` stores of an
-// index and `Acquire` loads of it on the other side order every access to a byte before the byte
-// changes owner. All other fields are atomics or a `Seqlock`, which is `Sync` itself.
+// SAFETY: MARV-S-035
 unsafe impl<const N: usize> Sync for LogRing<N> {}
 
 impl<const N: usize> LogRing<N> {
@@ -671,10 +652,7 @@ impl<const N: usize> Grant<'_, N> {
         let len = self.len as usize;
         let first = len.min(N - start);
         let base = self.ring.base();
-        // SAFETY: `start < N` and `first <= N - start`, so the first slice lies inside the
-        // storage; the second starts at its beginning and has `len - first <= start` bytes, so
-        // the two do not overlap each other, and both lie in the free area, which only this grant
-        // (it borrows the unique producer) may access until `commit` publishes it.
+        // SAFETY: MARV-S-036
         unsafe {
             (
                 core::slice::from_raw_parts_mut(base.add(start), first),
@@ -745,12 +723,7 @@ impl<const N: usize> LogConsumer<'_, N> {
         let start = tail as usize & (N - 1);
         let first = n.min(N - start);
         let base = self.ring.base();
-        // SAFETY: `n` is at most the committed bytes `[tail, head)`, which the `Acquire` load of
-        // `head` made visible and which the producer does not write until `consume` releases
-        // them (and `consume` needs `&mut self`, so not while these slices live). `start < N`
-        // and `first <= N - start`; the second slice starts at the beginning of the storage and
-        // has `n - first <= start` bytes: the two slices lie inside the storage and do not
-        // overlap.
+        // SAFETY: MARV-S-037
         unsafe {
             (
                 core::slice::from_raw_parts(base.add(start), first),
@@ -867,8 +840,7 @@ mod tests {
     fn read_without_second_check(cell: &Seqlock<Payload>) -> Payload {
         loop {
             if cell.seq.load(Ordering::Acquire) & 1 == 0 {
-                // SAFETY: valid, aligned pointer; any bit pattern is a valid `[u32; 16]`, so a
-                // torn copy is still a value (the point of this control is to count them).
+                // SAFETY: MARV-S-038
                 return unsafe { ptr::read_volatile(cell.data.get()) };
             }
             core::hint::spin_loop();
@@ -1022,8 +994,7 @@ mod tests {
         RawWakerVTable::new(kick_on_clone, ignore_waker, ignore_waker, ignore_waker);
 
     fn kick_on_clone(data: *const ()) -> RawWaker {
-        // SAFETY: `data` comes from the `&KickOnClone` the test built the waker from, which
-        // outlives the waker and every clone of it.
+        // SAFETY: MARV-S-039
         let hook = unsafe { &*data.cast::<KickOnClone>() };
         if !hook.fired.swap(true, Ordering::SeqCst) {
             hook.kick.kick(hook.bits);
@@ -1041,8 +1012,7 @@ mod tests {
             fired: AtomicBool::new(false),
         };
         let raw = RawWaker::new(ptr::from_ref(&hook).cast(), &KICK_ON_CLONE);
-        // SAFETY: the vtable keeps the `RawWaker` contract: `clone` returns the same data and
-        // vtable, `wake`, `wake_by_ref` and `drop` free nothing, and `hook` outlives the waker.
+        // SAFETY: MARV-S-040
         let waker = unsafe { Waker::from_raw(raw) };
         let mut cx = Context::from_waker(&waker);
         let mut fut = pin!(hook.kick.wait());

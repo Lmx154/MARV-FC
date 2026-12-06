@@ -596,7 +596,7 @@ macro_rules! setup_extring {
         {
             let buf =
                 std::boxed::Box::leak(std::boxed::Box::new(crate::extring::PsramBuf::<$n>::new()));
-            // SAFETY: a host test, there is no PSRAM to wait for.
+            // SAFETY: MARV-S-027
             let ready = unsafe { crate::extring::PsramReady::new() };
             $ring.bind(buf, &ready).unwrap();
         }

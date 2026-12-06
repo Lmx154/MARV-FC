@@ -9,7 +9,8 @@ Usage: tools/check.sh [res|arch] [--negative]
        tools/check.sh query <name> [--refs] [-n N]   tools/query.py on the release ELF already built (no build)
 Every gate that needs no hardware, stopping at the first failing step:
   0. docs         README.md is the only tracked Markdown, at most 60 lines, and links only to tracked files
-  1. comments     tools/comments.py: no comment token in a crate that declares [package.metadata.marv] comment-free
+  1. comments     tools/comments.py: no comment token in a crate that declares [package.metadata.marv] comment-free; every
+                  `// SAFETY: MARV-S-<n>` in a tracked .rs file is a table of tools/safety.toml and every table is used
   2. host-clippy  cargo host-clippy -p fw-core -p fw-flight -p fw-settings -- -D warnings
   3. firmware-clippy  cargo clippy --release --bin marv-v2-firmware -- -D warnings
   4. host-test    cargo host-test -p fw-core -p fw-flight -p fw-settings
@@ -39,7 +40,8 @@ interrupt-save gate).
   comments           tools/comments.py --file on a temporary file of a line, a block, an outer and an inner doc comment, the doc
                      attributes #[doc = ..], #![doc = ..] and #[cfg_attr(.., doc = ..)], and two strings holding `//`: exits 1 with
                      a FAIL line for each of the seven and none for the strings; a file holding only `// SAFETY: MARV-S-001` exits 0;
-                     a file with a syntax error exits 2
+                     a file with a syntax error exits 2; a file holding `// SAFETY: MARV-S-999999` exits 1 with a FAIL line naming it;
+                     --register a copy of tools/safety.toml with one extra unused table exits 1 with a FAIL line naming it
   lint-contracts     cargo clippy --release --example lint_negative exits 101 naming allow_attributes_without_reason and
                      disallowed_methods (a suppression without a reason, a flash erase and program outside the guard)
   then (also on failure) the default ELF is built again, so the release ELF is never left a negative-control build
@@ -228,12 +230,22 @@ if [ "$negative" -eq 1 ] && [ -z "$selector" ]; then
     printf '// SAFETY: MARV-S-001\n' >"$work/comments-safety.rs"
     python3 tools/comments.py --file "$work/comments-safety.rs" >"$work/check-comments-safety.log" 2>&1
     safety=$?
+    printf '// SAFETY: MARV-S-999999\n' >"$work/comments-unknown.rs"
+    python3 tools/comments.py --file "$work/comments-unknown.rs" >"$work/check-comments-unknown.log" 2>&1
+    unknown=$?
+    grep '^FAIL comments: ' "$work/check-comments-unknown.log"
+    unknown_named="$(grep -c '^FAIL comments: .*MARV-S-999999' "$work/check-comments-unknown.log")"
+    { cat tools/safety.toml; printf '\n[MARV-S-999998]\nclaim = "unused"\n'; } >"$work/safety-unused.toml"
+    python3 tools/comments.py --register "$work/safety-unused.toml" >"$work/check-comments-unused.log" 2>&1
+    unused=$?
+    grep '^FAIL comments: ' "$work/check-comments-unused.log"
+    unused_named="$(grep -c '^FAIL comments: MARV-S-999998 ' "$work/check-comments-unused.log")"
     printf 'fn f() {\n    let x = ;\n' >"$work/comments-broken.rs"
     python3 tools/comments.py --file "$work/comments-broken.rs" >"$work/check-comments-broken.log" 2>&1
     broken=$?
     cat "$work/check-comments-broken.log"
-    echo "negative comments: comments.py --file exit $status (1 required), FAIL lines $failing (7 required), naming a string $strings (0 required); only a safety identifier: exit $safety (0 required); a syntax error: exit $broken (2 required)"
-    { [ "$status" -eq 1 ] && [ "$failing" -eq 7 ] && [ "$strings" -eq 0 ] && [ "$safety" -eq 0 ] && [ "$broken" -eq 2 ]; } || fail "negative control comments"
+    echo "negative comments: comments.py --file exit $status (1 required), FAIL lines $failing (7 required), naming a string $strings (0 required); only a safety identifier: exit $safety (0 required); a syntax error: exit $broken (2 required); an unknown id: exit $unknown (1 required), FAIL lines naming it $unknown_named (1 required); an unused id: exit $unused (1 required), FAIL lines naming it $unused_named (1 required)"
+    { [ "$status" -eq 1 ] && [ "$failing" -eq 7 ] && [ "$strings" -eq 0 ] && [ "$safety" -eq 0 ] && [ "$broken" -eq 2 ] && [ "$unknown" -eq 1 ] && [ "$unknown_named" -eq 1 ] && [ "$unused" -eq 1 ] && [ "$unused_named" -eq 1 ]; } || fail "negative control comments"
     echo "== negative control: lint-contracts"
     cargo clippy --release --example lint_negative -- -D warnings >"$work/check-lint-contracts.log" 2>&1
     status=$?

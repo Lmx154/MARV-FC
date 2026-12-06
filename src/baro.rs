@@ -90,9 +90,7 @@ impl Bmp581Adapter {
         cfg.frequency = I2C_HZ;
         cfg.sda_pullup = false;
         cfg.scl_pullup = false;
-        // SAFETY: the adapter owns these three peripherals for the whole run and builds a bus from
-        // them only while no other bus or pin object made from them exists: in `new`, and in
-        // `restart` after the old bus was dropped and the bus clear's pins went out of scope.
+        // SAFETY: MARV-S-007
         let (i2c, scl, sda) = unsafe {
             (
                 self.i2c.clone_unchecked(),

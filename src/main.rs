@@ -138,7 +138,7 @@ static CORE1_VTOR: AtomicU32 = AtomicU32::new(0);
 const CORE1_VECTORS: usize = 128;
 #[repr(C, align(512))]
 struct Core1Vectors(UnsafeCell<[u32; CORE1_VECTORS]>);
-// SAFETY: written only by core 0 in `main` before `spawn_core1`, read-only afterwards.
+// SAFETY: MARV-S-012
 unsafe impl Sync for Core1Vectors {}
 static CORE1_VECTOR_TABLE: Core1Vectors = Core1Vectors(UnsafeCell::new([0; CORE1_VECTORS]));
 
@@ -209,13 +209,13 @@ fn now_us() -> u64 {
     // The feature `rodata-negative`: core 1 reads a constant of `rp_binary_info`, an archive no closure needs, so its
     // constants are in flash (R3'): tools/check-ram-code.py must FAIL naming it.
     #[cfg(feature = "rodata-negative")]
-    // SAFETY: a volatile read of the first word of an initialised `static`; no side effect.
+    // SAFETY: MARV-S-013
     let _ = unsafe { core::ptr::addr_of!(embassy_rp::binary_info::MAPPING_TABLE).cast::<u32>().read_volatile() };
     Instant::now().as_micros()
 }
 
 fn read_actlr() -> u32 {
-    // SAFETY: a read of the executing core's own ACTLR in the System Control Space; no side effect.
+    // SAFETY: MARV-S-014
     unsafe { (*cortex_m::peripheral::ICB::PTR).actlr.read() }
 }
 
@@ -250,7 +250,7 @@ fn core1_main(
     learner: Option<&'static mut fw_flight::motor_learn::Learner>,
 ) -> ! {
     let table = CORE1_VECTOR_TABLE.0.get() as u32;
-    // SAFETY: the executing core's own VTOR; the table is 512-aligned and core 0 filled it before this core started.
+    // SAFETY: MARV-S-015
     let vtor = unsafe {
         let scb = &*cortex_m::peripheral::SCB::PTR;
         scb.vtor.write(table);
@@ -1088,7 +1088,7 @@ async fn stall() {
 fn stack_dive(limit: u32, depth: u32) -> u32 {
     let mut frame = [0u32; 64];
     for (i, w) in frame.iter_mut().enumerate() {
-        // SAFETY: a write to a local.
+        // SAFETY: MARV-S-016
         unsafe { core::ptr::write_volatile(w, 0x5AC0_0000 | i as u32) };
     }
     let below = if cortex_m::register::msp::read() > limit {
@@ -1114,7 +1114,7 @@ async fn stack_negative() {
     }
     let end = core::ptr::addr_of!(_stack_end) as u32;
     let probe = (end - 1024) as *const u32;
-    // SAFETY: a word of the statics just below the stack, read and never written here.
+    // SAFETY: MARV-S-017
     let before = unsafe { core::ptr::read_volatile(probe) };
     defmt::info!(
         "[INFO] stack-negative: _stack_end {=u32:#010x}, MSP {=u32:#010x}, MSPLIM {=u32:#010x}; diving to {=u32:#010x}",
@@ -1124,7 +1124,7 @@ async fn stack_negative() {
         end - 2048
     );
     let depth = stack_dive(end - 2048, 0);
-    // SAFETY: as above.
+    // SAFETY: MARV-S-017
     let after = unsafe { core::ptr::read_volatile(probe) };
     defmt::error!(
         "[FAIL] stack-negative: recursed {=u32} frames to 2 KiB below _stack_end and no fault; word at _stack_end-1024 {=u32:#010x} -> {=u32:#010x}",
@@ -1289,8 +1289,7 @@ async fn main(spawner: Spawner) {
     let vectors = &raw const __vector_table;
     let words = (&raw const __vector_table_end as usize - vectors as usize) / 4;
     defmt::assert!(words <= CORE1_VECTORS);
-    // SAFETY: `words` words of core 0's vector table in flash (bounds from the linker script) into
-    // core 1's table, which nothing else touches before core 1 starts below.
+    // SAFETY: MARV-S-018
     unsafe {
         core::ptr::copy_nonoverlapping(vectors, CORE1_VECTOR_TABLE.0.get().cast::<u32>(), words);
     }

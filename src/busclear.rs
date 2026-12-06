@@ -43,8 +43,7 @@ fn clear<SCL: Pin, SDA: Pin>(
     scl: &mut Peri<'static, SCL>,
     sda: &mut Peri<'static, SDA>,
 ) -> (bool, bool, u8, bool, bool) {
-    // SAFETY: the bus was dropped before this call and these pins are released again when this
-    // function returns, before the next bus is built (the caller's contract).
+    // SAFETY: MARV-S-009
     let (scl, sda) = unsafe { (scl.clone_unchecked(), sda.clone_unchecked()) };
     let mut scl = Flex::new(scl);
     let mut sda = Flex::new(sda);

@@ -24,7 +24,7 @@ const UNPARKED_MIN: u32 = 100_000;
 #[inline(never)]
 #[unsafe(link_section = ".data.xip_park")]
 fn park_core0() -> (u32, u32, u32) {
-    // SAFETY: masks this core's interrupts until the `cpsie` below; nothing in between waits for one.
+    // SAFETY: MARV-S-010
     unsafe { asm!("cpsid i", options(nomem, nostack, preserves_flags)) };
     XIP_CTRL.ctr_hit().write_value(0);
     XIP_CTRL.ctr_acc().write_value(0);
@@ -35,7 +35,7 @@ fn park_core0() -> (u32, u32, u32) {
     }
     let acc = XIP_CTRL.ctr_acc().read();
     let hit = XIP_CTRL.ctr_hit().read();
-    // SAFETY: unmasks the interrupts masked above.
+    // SAFETY: MARV-S-011
     unsafe { asm!("cpsie i", options(nomem, nostack, preserves_flags)) };
     (acc, hit, now.wrapping_sub(begun))
 }
