@@ -1,6 +1,8 @@
 use fw_core::mission::{ALT_MAX_DEFAULT, ALT_MIN_DEFAULT};
 use fw_core::params::{Apply, ParamDef};
+use fw_flight::step::MISSION_OFF;
 use fw_flight::tuning::{GAIN_COUNT, GAIN_NAMES, Gains, PILOT_SPEED_XY_MAX_MS, PILOT_SPEED_XY_MIN_MS, Tuning};
+use mavlink_device::ParamValue;
 
 pub const SPEED_XY: &str = "PILOT_SPEED_XY";
 
@@ -32,6 +34,8 @@ pub static TABLE: [ParamDef; COUNT] = [
     ParamDef::f32(GDN_ALT_MIN, 0, ALT_MIN_DEFAULT, 3.0, 120.0, Apply::Live),
     ParamDef::f32(GDN_ALT_MAX, 0, ALT_MAX_DEFAULT, 3.0, 120.0, Apply::Live),
 ];
+
+const _: () = assert!(matches!(TABLE[1].default, ParamValue::F32(v) if v == MISSION_OFF.radius_m));
 
 #[allow(clippy::indexing_slicing, reason = "`i` is a literal below `GAIN_COUNT`; the table's length is checked by its type")]
 const fn gain(i: usize) -> ParamDef {

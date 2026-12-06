@@ -123,6 +123,20 @@ fn classify_storage(params: &[f32; 7]) -> Result<Classified, Refusal> {
     }
 }
 
+const _: () = assert!(
+    MarvDevice::MARV_DEVICE_IMU1 as u32 == 1
+        && MarvDevice::MARV_DEVICE_IMU2 as u32 == 2
+        && MarvDevice::MARV_DEVICE_BARO as u32 == 3
+        && MarvDevice::MARV_DEVICE_MAG as u32 == 4
+        && MarvDevice::MARV_DEVICE_GNSS as u32 == 5
+        && MarvDevice::MARV_DEVICE_BATT as u32 == 6
+        && MarvDevice::MARV_DEVICE_RC as u32 == 7
+        && MarvDevice::MARV_DEVICE_SD as u32 == 9
+        && MarvDevice::MARV_DEVICE_PSRAM as u32 == 10
+        && MarvDevice::MARV_DEVICE_LED as u32 == 11
+        && MarvDevice::MARV_DEVICE_ESC as u32 == 12
+);
+
 fn classify_device(params: &[f32; 7]) -> Result<Classified, Refusal> {
     let [p1, p2, ..] = *params;
     let restart = match int(p2) {
@@ -443,7 +457,7 @@ impl ActionBook {
 
 pub const MOTOR_TEST_PERCENT_MAX: f32 = 5.0;
 pub const MOTOR_TEST_SECONDS_MAX: f32 = 3.0;
-const LEVELS_PER_PERCENT: f32 = 20.0;
+pub const LEVELS_PER_PERCENT: f32 = 20.0;
 
 const _: () = assert!(
     (MOTOR_TEST_PERCENT_MAX * LEVELS_PER_PERCENT + 0.5) as u16 <= TEST_CAP,

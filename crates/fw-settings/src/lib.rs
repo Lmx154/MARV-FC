@@ -52,6 +52,8 @@ pub const COUNT: usize = baro::COUNT
 
 const _: () = assert!(COUNT <= fw_core::record::MAX_ENTRIES);
 
+const _: () = assert!(mavlink_device::marv::MarvDevice::MARV_DEVICE_ESC as u32 <= fw_core::params::MAX_DEVICE as u32);
+
 pub static TABLE: [ParamDef; COUNT] = concat();
 
 pub fn reset_device_settings<const N: usize>(params: &mut Params<N>, device: u8) -> usize {
@@ -426,5 +428,53 @@ mod tests {
         assert!(
             imu::imu2_setup(get("IMU2_ACC_FS"), get("IMU2_GYR_FS"), get("IMU2_ODR_HZ")).is_ok()
         );
+    }
+
+    #[test]
+    fn the_accepted_answer_byte_is_the_code_of_no_deny_reason() {
+        use fw_flight::hands_off::DenyReason::{self, *};
+        let all = [
+            NotRadioLink,
+            HandsOffDisabled,
+            NotInThisState,
+            NotT3,
+            BatteryCritical,
+            LinkLost,
+            StationAbsent,
+            NoWaypoints,
+            HeightOutsideLimits,
+            NoHome,
+            VehicleBeyondRange,
+            WaypointDistanceUnknown,
+            WaypointBeyondRange,
+            HeadingNotOk,
+            BatteryNotOk,
+            ArmSwitchOff,
+            SwitchNotHigh,
+            MissionSwitchOff,
+        ];
+        for reason in all {
+            match reason {
+                DenyReason::NotRadioLink
+                | DenyReason::HandsOffDisabled
+                | DenyReason::NotInThisState
+                | DenyReason::NotT3
+                | DenyReason::BatteryCritical
+                | DenyReason::LinkLost
+                | DenyReason::StationAbsent
+                | DenyReason::NoWaypoints
+                | DenyReason::HeightOutsideLimits
+                | DenyReason::NoHome
+                | DenyReason::VehicleBeyondRange
+                | DenyReason::WaypointDistanceUnknown
+                | DenyReason::WaypointBeyondRange
+                | DenyReason::HeadingNotOk
+                | DenyReason::BatteryNotOk
+                | DenyReason::ArmSwitchOff
+                | DenyReason::SwitchNotHigh
+                | DenyReason::MissionSwitchOff => {}
+            }
+            assert_ne!(reason.code(), fw_core::flight_cmd::ACCEPTED, "{reason:?}");
+        }
     }
 }

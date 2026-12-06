@@ -64,9 +64,9 @@ const _: () = assert!(
         && BattDescent::NoHeight as u8 == 3
 );
 
-const NOTCH_POLES_DEFAULT: i32 = 14;
+pub const NOTCH_POLES_DEFAULT: i32 = 14;
 
-const NOTCH_POLES_RANGE: core::ops::RangeInclusive<i32> = 2..=64;
+pub const NOTCH_POLES_RANGE: core::ops::RangeInclusive<i32> = 2..=64;
 
 const THROTTLE_CENTRE: f32 = 0.5;
 
@@ -178,7 +178,7 @@ impl CrashStatus {
     }
 }
 
-const MISSION_OFF: GdnTargets = GdnTargets {
+pub const MISSION_OFF: GdnTargets = GdnTargets {
     count: 0,
     radius_m: 2.0,
     targets: [(0, 0); GDN_TARGETS],

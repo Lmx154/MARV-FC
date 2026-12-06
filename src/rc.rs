@@ -592,7 +592,7 @@ impl Telemetry for RadioBoard {
     }
 }
 
-const RADIO_NODE: NodeConfig = match NodeConfig::new(1, 1).with_accept_list(&crate::mission::ACCEPT) {
+const RADIO_NODE: NodeConfig = match NodeConfig::new(fw_core::mission::VEHICLE_SYSTEM, fw_core::mission::VEHICLE_COMPONENT).with_accept_list(&crate::mission::ACCEPT) {
     Ok(config) => config,
     Err(_) => panic!("accept list too long"),
 };

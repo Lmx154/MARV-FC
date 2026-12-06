@@ -347,7 +347,7 @@ pub fn push_speed(why: &str) {
 
 pub static FLIGHT_NOTCH: TripleBuffer<i32> = TripleBuffer::new(NOTCH_POLES_DEFAULT);
 
-const NOTCH_POLES_DEFAULT: i32 = 14;
+const NOTCH_POLES_DEFAULT: i32 = fw_flight::step::NOTCH_POLES_DEFAULT;
 
 static NOTCH_WRITER: Mutex<CriticalSectionRawMutex, RefCell<Option<TripleWriter<'static, i32>>>> =
     Mutex::new(RefCell::new(None));
@@ -434,6 +434,8 @@ const GDN_OFF: GdnSet = GdnTargets {
     heights_ok: false,
     alt_max_m: fw_core::mission::ALT_MAX_DEFAULT,
 };
+
+const _: () = assert!(GDN_OFF.radius_m == fw_flight::step::MISSION_OFF.radius_m);
 
 pub static FLIGHT_GDN: TripleBuffer<GdnSet> = TripleBuffer::new(GDN_OFF);
 

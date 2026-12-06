@@ -38,7 +38,13 @@ pub fn test_writer() -> fw_core::xcore::TripleWriter<'static, TestCmd> {
 
 const READ_ATTEMPTS: u32 = 64;
 
-const DEFAULT_POLES: i32 = 14;
+const DEFAULT_POLES: i32 = fw_flight::step::NOTCH_POLES_DEFAULT;
+
+const _: () = assert!(
+    fw_core::admission::LEVELS_PER_PERCENT * 100.0 == dshot::Throttle::MAX_LEVEL as f32
+        && fw_core::esc::TEST_CAP >= dshot::Throttle::MIN_LEVEL
+        && fw_core::esc::TEST_CAP <= dshot::Throttle::MAX_LEVEL
+);
 
 pub struct Parts {
     pub pio: Peri<'static, PIO2>,

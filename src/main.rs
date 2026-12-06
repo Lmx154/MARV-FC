@@ -768,7 +768,7 @@ async fn link_loop(
     let mut params = store::Store;
     let mut board = Board {
         cursor: 0,
-        logs: logdl::Usb::new(1, 1),
+        logs: logdl::Usb::new(fw_core::mission::VEHICLE_SYSTEM, fw_core::mission::VEHICLE_COMPONENT),
     };
     loop {
         LINK_STATE.store(LINK_DOWN, Ordering::Relaxed);
@@ -814,7 +814,7 @@ const USB_ACCEPT: [(u32, u8); logdl::ACCEPT.len() + mission::ACCEPT.len()] = {
     list
 };
 
-const USB_NODE: NodeConfig = match NodeConfig::new(1, 1)
+const USB_NODE: NodeConfig = match NodeConfig::new(fw_core::mission::VEHICLE_SYSTEM, fw_core::mission::VEHICLE_COMPONENT)
     .with_gcs_timeout_us(logdl::GCS_TIMEOUT_US)
     .with_accept_list(&USB_ACCEPT)
 {

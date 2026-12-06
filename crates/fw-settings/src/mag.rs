@@ -1,4 +1,5 @@
 use bmm350::{Averaging, Config, ConfigError, OutputDataRate};
+use fw_core::calib::MAG_OFFSET_MAX_UT;
 use fw_core::params::{Apply, Candidate, ParamDef};
 use fw_core::rotation::{self, Rotation};
 use fw_core::sample::MagExpected;
@@ -20,9 +21,9 @@ pub const COUNT: usize = 5;
 pub static TABLE: [ParamDef; COUNT] = [
     ParamDef::f32(ODR_HZ, DEVICE, 100.0, 1.5625, 400.0, Apply::Configure),
     ParamDef::i32(AVG, DEVICE, 2, 1, 8, Apply::Configure),
-    ParamDef::f32(OFF_X, DEVICE, 0.0, -200.0, 200.0, Apply::Live).with_calibration(),
-    ParamDef::f32(OFF_Y, DEVICE, 0.0, -200.0, 200.0, Apply::Live).with_calibration(),
-    ParamDef::f32(OFF_Z, DEVICE, 0.0, -200.0, 200.0, Apply::Live).with_calibration(),
+    ParamDef::f32(OFF_X, DEVICE, 0.0, -MAG_OFFSET_MAX_UT, MAG_OFFSET_MAX_UT, Apply::Live).with_calibration(),
+    ParamDef::f32(OFF_Y, DEVICE, 0.0, -MAG_OFFSET_MAX_UT, MAG_OFFSET_MAX_UT, Apply::Live).with_calibration(),
+    ParamDef::f32(OFF_Z, DEVICE, 0.0, -MAG_OFFSET_MAX_UT, MAG_OFFSET_MAX_UT, Apply::Live).with_calibration(),
 ];
 
 pub const ORIENT_COUNT: usize = 1;

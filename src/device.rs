@@ -424,6 +424,14 @@ impl Device {
 
 pub const DEVICE_COUNT: usize = 7;
 const IMU_BOOT_PERIOD_US: u32 = 1250;
+const _: () = assert!(
+    matches!(fw_settings::imu::SETTINGS[2].default, mavlink_device::ParamValue::I32(hz) if hz > 0 && 1_000_000 / hz as u32 == IMU_BOOT_PERIOD_US)
+        && matches!(fw_settings::imu::SETTINGS[5].default, mavlink_device::ParamValue::I32(hz) if hz > 0 && 1_000_000 / hz as u32 == IMU_BOOT_PERIOD_US)
+);
+const _: () = assert!(
+    fw_flight::mahony::DT_MAX_US == 4 * IMU_BOOT_PERIOD_US as u64
+        && fw_flight::esc::MOTOR_HOLD_MAX_US == 8 * IMU_BOOT_PERIOD_US as u64
+);
 pub static IMU1: Device = Device::flight(
     MarvDevice::MARV_DEVICE_IMU1,
     "IMU1",
