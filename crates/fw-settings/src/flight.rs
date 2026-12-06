@@ -40,7 +40,7 @@ const _: () = assert!(matches!(TABLE[1].default, ParamValue::F32(v) if v == MISS
 #[allow(clippy::indexing_slicing, reason = "`i` is a literal below `GAIN_COUNT`; the table's length is checked by its type")]
 const fn gain(i: usize) -> ParamDef {
     const DEFAULT: Gains = Gains::of(&Tuning::DEFAULT);
-    ParamDef::f32(GAIN_NAMES[i], 0, DEFAULT.0[i], Gains::MIN.0[i], Gains::MAX.0[i], Apply::Live)
+    ParamDef::f32(GAIN_NAMES[i], 0, DEFAULT.values_any[i], Gains::MIN.values_any[i], Gains::MAX.values_any[i], Apply::Live)
 }
 
 #[cfg(test)]
@@ -79,8 +79,8 @@ mod tests {
             let ParamValue::F32(d) = def.default else { panic!("{name}") };
             assert_eq!(d.to_bits(), field.to_bits(), "{name}");
             let (ParamValue::F32(lo), ParamValue::F32(hi)) = (def.min, def.max) else { panic!("{name}") };
-            assert_eq!(lo.to_bits(), Gains::MIN.0[k].to_bits(), "{name}");
-            assert_eq!(hi.to_bits(), Gains::MAX.0[k].to_bits(), "{name}");
+            assert_eq!(lo.to_bits(), Gains::MIN.values_any[k].to_bits(), "{name}");
+            assert_eq!(hi.to_bits(), Gains::MAX.values_any[k].to_bits(), "{name}");
         }
     }
 
@@ -90,7 +90,7 @@ mod tests {
             let name = GAIN_NAMES[k];
             let mut p = Params::<{ crate::COUNT }>::new(&crate::TABLE).unwrap();
             let i = index_in_the_firmware_table(name);
-            let (lo, hi) = (Gains::MIN.0[k], Gains::MAX.0[k]);
+            let (lo, hi) = (Gains::MIN.values_any[k], Gains::MAX.values_any[k]);
             assert_eq!(p.set(i, ParamValue::F32(lo)), Ok(ParamValue::F32(lo)), "{name}");
             assert_eq!(p.set(i, ParamValue::F32(hi)), Ok(ParamValue::F32(hi)), "{name}");
             let below = f32::from_bits(lo.to_bits() - 1);

@@ -399,7 +399,7 @@ pub fn push_gains(why: &str) {
     let defaults = Gains::of(&Tuning::DEFAULT);
     let value = crate::store::with(|p| {
         let mut g = defaults;
-        for (v, name) in g.0.iter_mut().zip(GAIN_NAMES) {
+        for (v, name) in g.values_any.iter_mut().zip(GAIN_NAMES) {
             if let Some(mavlink_device::ParamValue::F32(x)) = p.get_named(name) {
                 *v = x;
             }
@@ -412,7 +412,7 @@ pub fn push_gains(why: &str) {
             writer.write(value);
         }
     });
-    let changed = value.0.iter().zip(defaults.0.iter()).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+    let changed = value.values_any.iter().zip(defaults.values_any.iter()).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
     defmt::info!(
         "[INFO] ATC_* gains: {=usize} of {=usize} differ from the compiled defaults, pushed to the flight core ({=str}); they take effect at the next arming",
         changed,

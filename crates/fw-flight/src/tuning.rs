@@ -183,10 +183,12 @@ pub const GAIN_NAMES: [&str; GAIN_COUNT] = [
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Gains(pub [f32; GAIN_COUNT]);
+pub struct Gains {
+    pub values_any: [f32; GAIN_COUNT],
+}
 
 impl Gains {
-    pub const MIN: Gains = Gains([
+    pub const MIN: Gains = Gains { values_any: [
         1.5,
         0.45,
         0.0553,
@@ -201,9 +203,9 @@ impl Gains {
         0.0830,
         0.0118,
         6.66,
-    ]);
+    ] };
 
-    pub const MAX: Gains = Gains([
+    pub const MAX: Gains = Gains { values_any: [
         12.0,
         4.05,
         0.498,
@@ -218,14 +220,14 @@ impl Gains {
         0.747,
         0.107,
         60.0,
-    ]);
+    ] };
 
     pub const fn of(tuning: &Tuning) -> Gains {
         let [p0, p1, p2] = tuning.atc_rat_p_nm_per_rads;
         let [i0, i1, i2] = tuning.atc_rat_i_nm_per_rad;
         let [d0, d1, _] = tuning.atc_rat_d_nm_per_rads2;
         let [m0, m1, m2] = tuning.atc_rat_imax_nm;
-        Gains([
+        Gains { values_any: [
             tuning.atc_ang_rp_p_per_s,
             tuning.atc_ang_yaw_p_per_s,
             p0,
@@ -240,20 +242,20 @@ impl Gains {
             m1,
             m2,
             tuning.atc_rat_fltd_hz,
-        ])
+        ] }
     }
 
     pub fn in_range(&self) -> bool {
-        self.0
+        self.values_any
             .iter()
-            .zip(Self::MIN.0.iter().zip(Self::MAX.0.iter()))
+            .zip(Self::MIN.values_any.iter().zip(Self::MAX.values_any.iter()))
             .all(|(v, (lo, hi))| (*lo..=*hi).contains(v))
     }
 }
 
 impl Tuning {
     pub fn with_gains(self, gains: Gains) -> Tuning {
-        let Gains([rp, yaw, p0, p1, p2, i0, i1, i2, d0, d1, m0, m1, m2, fltd]) = gains;
+        let Gains { values_any: [rp, yaw, p0, p1, p2, i0, i1, i2, d0, d1, m0, m1, m2, fltd] } = gains;
         let [_, _, d2] = self.atc_rat_d_nm_per_rads2;
         Tuning {
             atc_ang_rp_p_per_s: rp,
@@ -284,7 +286,7 @@ const fn bounds_are_thirds_and_triples(default: &[f32], lower: &[f32], upper: &[
 }
 
 const _: () = assert!(
-    bounds_are_thirds_and_triples(&Gains::of(&Tuning::DEFAULT).0, &Gains::MIN.0, &Gains::MAX.0, true),
+    bounds_are_thirds_and_triples(&Gains::of(&Tuning::DEFAULT).values_any, &Gains::MIN.values_any, &Gains::MAX.values_any, true),
     "a gain's bounds are default / 3 and default x 3 rounded outward to 3 significant figures (ATC_ANG_RP_P's upper below)"
 );
 
@@ -377,7 +379,7 @@ mod tests {
         let mut other = d;
         other.atc_rat_d_nm_per_rads2[2] = 0.125;
         assert_eq!(other.with_gains(Gains::of(&d)).atc_rat_d_nm_per_rads2[2].to_bits(), 0.125f32.to_bits());
-        assert_eq!(Gains::of(&d).0.map(f32::to_bits), named(&d).map(f32::to_bits));
+        assert_eq!(Gains::of(&d).values_any.map(f32::to_bits), named(&d).map(f32::to_bits));
     }
 
     #[test]
@@ -387,7 +389,7 @@ mod tests {
         for i in 0..GAIN_COUNT {
             let marker = 1234.5 + i as f32;
             let mut g = base;
-            g.0[i] = marker;
+            g.values_any[i] = marker;
             let t = d.with_gains(g);
             let want = with_field(d, i, marker);
             assert_eq!(std::format!("{t:?}"), std::format!("{want:?}"), "{}", GAIN_NAMES[i]);
@@ -406,22 +408,22 @@ mod tests {
         assert!(Gains::MIN.in_range() && Gains::MAX.in_range());
         for i in 0..GAIN_COUNT {
             let name = GAIN_NAMES[i];
-            assert!(Gains::MIN.0[i] < d.0[i] && d.0[i] < Gains::MAX.0[i], "{name}");
-            let below = f32::from_bits(Gains::MIN.0[i].to_bits() - 1);
-            let above = f32::from_bits(Gains::MAX.0[i].to_bits() + 1);
+            assert!(Gains::MIN.values_any[i] < d.values_any[i] && d.values_any[i] < Gains::MAX.values_any[i], "{name}");
+            let below = f32::from_bits(Gains::MIN.values_any[i].to_bits() - 1);
+            let above = f32::from_bits(Gains::MAX.values_any[i].to_bits() + 1);
             for (v, ok) in [
-                (Gains::MIN.0[i], true),
-                (Gains::MAX.0[i], true),
+                (Gains::MIN.values_any[i], true),
+                (Gains::MAX.values_any[i], true),
                 (below, false),
                 (above, false),
                 (f32::NAN, false),
                 (f32::INFINITY, false),
                 (f32::NEG_INFINITY, false),
                 (0.0, false),
-                (-d.0[i], false),
+                (-d.values_any[i], false),
             ] {
                 let mut g = d;
-                g.0[i] = v;
+                g.values_any[i] = v;
                 assert_eq!(g.in_range(), ok, "{name} = {v}");
             }
         }
@@ -431,7 +433,7 @@ mod tests {
     fn the_defaults_and_the_bounds_survive_the_text_round_trip() {
         let sets = [("default", Gains::of(&Tuning::DEFAULT)), ("min", Gains::MIN), ("max", Gains::MAX)];
         for (which, g) in sets {
-            for (name, d) in GAIN_NAMES.iter().zip(g.0) {
+            for (name, d) in GAIN_NAMES.iter().zip(g.values_any) {
                 let back = d.to_string().parse::<f64>().unwrap() as f32;
                 assert_eq!(back.to_bits(), d.to_bits(), "{which} {name}: {d}");
             }

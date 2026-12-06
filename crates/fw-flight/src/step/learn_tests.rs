@@ -93,7 +93,7 @@ fn saved_map() -> crate::learn_store::Saved {
     let mut s = Saved { version: VERSION, card: card_hash(), kf_n_per_rads2: 0.0, ..Saved::NONE };
     for m in 0..4 {
         for k in 2..9 {
-            s.set_knot(m, k, half(1.08 * prior.0[k], 4000.0, prior.0[k]));
+            s.set_knot(m, k, half(1.08 * prior.theta_rads_per_v[k], 4000.0, prior.theta_rads_per_v[k]));
         }
     }
     s

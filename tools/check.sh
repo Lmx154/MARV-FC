@@ -12,9 +12,11 @@ Every gate that needs no hardware, stopping at the first failing step:
   1. comments     tools/comments.py: no comment token in a crate that declares [package.metadata.marv] comment-free; every
                   `// SAFETY: MARV-S-<n>` in a tracked .rs file is a table of tools/safety.toml and every table is used;
                   then tools/units.py: in a crate that declares unit-names, every pub float field, const and static, every
-                  pub fn returning a float and every float parameter of a pub fn ends in a unit suffix of tools/units.toml,
-                  no pub fn returns a tuple holding a float, and no float field, const, static, fn result, parameter or
-                  typed let ends in _ms, _mss or _ms2
+                  pub fn returning a float and every float parameter of a pub fn (destructured, generic or typed by a type
+                  alias of a float included) ends in a unit suffix of tools/units.toml, no pub fn returns a tuple holding a
+                  float, no float parameter of a pub fn and no float field of a tuple struct or enum variant of a pub type
+                  is unnamed, no macro_rules! body and no item-level macro invocation mentions a float, and no float field,
+                  const, static, fn result, parameter or typed let ends in _ms, _mss or _ms2
   2. host-clippy  cargo host-clippy -p fw-core -p fw-flight -p fw-settings -- -D warnings
   3. firmware-clippy  cargo clippy --release --bin marv-v2-firmware -- -D warnings; then the examples that must not compile,
                   each failing cargo check --release --example with its error: motor_command_negative E0451 (a motor
@@ -51,11 +53,19 @@ interrupt-save gate).
                      --register a copy of tools/safety.toml with one extra unused table exits 1 with a FAIL line naming it
   units              tools/units.py --file on a temporary file of a pub f32 field without a suffix, a private f32 field
                      ending in _ms, a pub fn returning f32 without a suffix, an f32 parameter ending in _ms, an f32
-                     parameter of a pub fn without a suffix, a pub fn range_m returning (f32, f32), a pub f32 field ending
-                     in _m, a pub u32 field ending in _ms, a private fn returning f32 without a suffix, a pub fn x_mps
-                     returning f32 and a parameter timeout_ms: u64: exits 1 with a FAIL line for each of the first six
-                     and none for the others; a file with a syntax error exits 2; --vocabulary a file with an empty
-                     meaning exits 2
+                     parameter of a pub fn without a suffix, a pub fn range_m returning (f32, f32), a destructured
+                     (f32, f32) parameter with one name without a suffix, a wildcard f32 parameter, a parameter typed by
+                     an alias of a float array, a fn returning an alias of a float tuple, a generic parameter bounded by
+                     Into<f32>, a macro_rules! body with an f32, an item-level macro invocation with f32, a pub tuple
+                     struct field and a pub enum tuple variant field of f32, a pub trait const of f32 and a pub trait
+                     method returning f32 through an associated type, a generic bounded by a trait with an Into<f32> supertrait, a
+                     parameter typed by `use core::primitive::f32 as Real`, and, next to them, a pub f32 field ending in _m, a
+                     pub u32 field ending in _ms, a private fn returning f32 without a suffix, a pub fn x_mps returning
+                     f32, a parameter timeout_ms: u64, a destructured (a_m, b_m) pair, a parameter _speed_mps: f32, an
+                     alias of u32, a generic bounded by Into<u32>, a macro_rules! without a float, a u8 tuple struct,
+                     a u32 trait const, a generic bounded by a trait with an Into<u32> supertrait and `use core::primitive::u32
+                     as Count`: exits 1 with a FAIL line for each of the first nineteen and none for the others;
+                     a file with a syntax error exits 2; --vocabulary a file with an empty meaning exits 2
   lint-contracts    cargo clippy --release --example lint_negative exits 101 naming allow_attributes_without_reason and
                      disallowed_methods (a suppression without a reason, a flash erase and program outside the guard)
   then (also on failure) the default ELF is built again, so the release ELF is never left a negative-control build
@@ -278,7 +288,7 @@ if [ "$negative" -eq 1 ] && [ -z "$selector" ]; then
     echo "negative comments: comments.py --file exit $status (1 required), FAIL lines $failing (7 required), naming a string $strings (0 required); only a safety identifier: exit $safety (0 required); a syntax error: exit $broken (2 required); an unknown id: exit $unknown (1 required), FAIL lines naming it $unknown_named (1 required); an unused id: exit $unused (1 required), FAIL lines naming it $unused_named (1 required)"
     { [ "$status" -eq 1 ] && [ "$failing" -eq 7 ] && [ "$strings" -eq 0 ] && [ "$safety" -eq 0 ] && [ "$broken" -eq 2 ] && [ "$unknown" -eq 1 ] && [ "$unknown_named" -eq 1 ] && [ "$unused" -eq 1 ] && [ "$unused_named" -eq 1 ]; } || fail "negative control comments"
     echo "== negative control: units"
-    printf 'pub struct S {\n    pub speed: f32,\n    v_ms: f32,\n    pub alt_m: f32,\n    pub timeout_ms: u32,\n}\npub fn climb() -> f32 {\n    0.0\n}\nfn wait(delay_ms: f32) {}\npub fn hold(level: f32) {}\npub fn range_m() -> (f32, f32) {\n    (0.0, 0.0)\n}\nfn gain() -> f32 {\n    1.0\n}\npub fn x_mps() -> f32 {\n    0.0\n}\npub fn arm_after(timeout_ms: u64) {}\n' >"$work/units-negative.rs"
+    printf 'pub struct S {\n    pub speed: f32,\n    v_ms: f32,\n    pub alt_m: f32,\n    pub timeout_ms: u32,\n}\npub fn climb() -> f32 {\n    0.0\n}\nfn wait(delay_ms: f32) {}\npub fn hold(level: f32) {}\npub fn range_m() -> (f32, f32) {\n    (0.0, 0.0)\n}\nfn gain() -> f32 {\n    1.0\n}\npub fn x_mps() -> f32 {\n    0.0\n}\npub fn arm_after(timeout_ms: u64) {}\npub type Grid = [[f32; 3]; 3];\npub type Pair = (f32, f32);\npub type Slot = u32;\npub fn tuple((a, b_m): (f32, f32)) {}\npub fn tuple_ok((a_m, b_m): (f32, f32)) {}\npub fn skip(_: f32) {}\npub fn skip_ok(_speed_mps: f32) {}\npub fn matrix(p: &mut Grid) {}\npub fn slot(s: Slot) {}\npub fn span_m() -> Pair {\n    (0.0, 0.0)\n}\npub fn scale<T: Into<f32>>(v: T) {}\npub fn count<T: Into<u32>>(v: T) {}\nmacro_rules! make {\n    () => {\n        1.0f32\n    };\n}\nmacro_rules! plain {\n    () => {\n        1u8\n    };\n}\nmake_all!(f32);\npub struct Meters(pub f32);\npub struct Id(pub u8);\npub enum Reading {\n    Raw(f32),\n}\npub trait Limit {\n    const MAX: f32;\n    const SLOTS: u32;\n}\npub trait Source {\n    type Out;\n    fn read(&self) -> Self::Out;\n}\nimpl Source for Meters {\n    type Out = f32;\n    fn read(&self) -> Self::Out {\n        self.0\n    }\n}\nuse core::primitive::f32 as Real;\nuse core::primitive::u32 as Count;\npub trait Sup: Into<f32> {}\npub trait Whole: Into<u32> {}\npub fn bound<T: Sup>(v: T) {}\npub fn bound_ok<T: Whole>(v: T) {}\npub fn renamed(x: Real) {}\npub fn renamed_ok(x: Count) {}\n' >"$work/units-negative.rs"
     python3 tools/units.py --file "$work/units-negative.rs" >"$work/check-units.log" 2>&1
     status=$?
     grep '^FAIL units: ' "$work/check-units.log"
@@ -289,14 +299,27 @@ if [ "$negative" -eq 1 ] && [ -z "$selector" ]; then
     param_forbidden="$(grep -c '^FAIL units: wait::delay_ms: f32 | ' "$work/check-units.log")"
     param_no_suffix="$(grep -c '^FAIL units: hold::level: f32 | ' "$work/check-units.log")"
     fn_tuple="$(grep -c '^FAIL units: range_m: () -> (f32, f32) | ' "$work/check-units.log")"
+    destructured="$(grep -c '^FAIL units: tuple::a: (f32, f32) | ' "$work/check-units.log")"
+    wildcard="$(grep -c '^FAIL units: skip::_: f32 | ' "$work/check-units.log")"
+    alias_param="$(grep -c '^FAIL units: matrix::p: &mut Grid | ' "$work/check-units.log")"
+    alias_tuple="$(grep -c '^FAIL units: span_m: () -> Pair | ' "$work/check-units.log")"
+    generic="$(grep -c '^FAIL units: scale::v: T | ' "$work/check-units.log")"
+    macro_body="$(grep -c '^FAIL units: make: macro_rules! | ' "$work/check-units.log")"
+    macro_call="$(grep -c '^FAIL units: make_all: macro invocation | ' "$work/check-units.log")"
+    tuple_field="$(grep -c '^FAIL units: Meters.0: f32 | ' "$work/check-units.log")"
+    variant="$(grep -c '^FAIL units: Raw.0: f32 | ' "$work/check-units.log")"
+    trait_const="$(grep -c '^FAIL units: MAX: f32 | ' "$work/check-units.log")"
+    assoc_type="$(grep -c '^FAIL units: read: (&self) -> Self::Out | ' "$work/check-units.log")"
+    super_bound="$(grep -c '^FAIL units: bound::v: T | ' "$work/check-units.log")"
+    use_rename="$(grep -c '^FAIL units: renamed::x: Real | ' "$work/check-units.log")"
     printf 'pub struct S {\n    pub speed: f32\n' >"$work/units-broken.rs"
     python3 tools/units.py --file "$work/units-broken.rs" >"$work/check-units-broken.log" 2>&1
     broken=$?
     printf '[suffix]\nm = ""\n' >"$work/units-empty.toml"
     python3 tools/units.py --file "$work/units-negative.rs" --vocabulary "$work/units-empty.toml" >"$work/check-units-vocabulary.log" 2>&1
     vocabulary=$?
-    echo "negative units: units.py --file exit $status (1 required), FAIL lines $failing (6 required), naming the field without a suffix $no_suffix, the float _ms $forbidden, the pub fn without a suffix $fn_no_suffix, the float parameter _ms $param_forbidden, the pub fn's parameter without a suffix $param_no_suffix and the pub fn returning a tuple $fn_tuple (1 each required); a syntax error: exit $broken (2 required); an empty meaning: exit $vocabulary (2 required)"
-    { [ "$status" -eq 1 ] && [ "$failing" -eq 6 ] && [ "$no_suffix" -eq 1 ] && [ "$forbidden" -eq 1 ] && [ "$fn_no_suffix" -eq 1 ] && [ "$param_forbidden" -eq 1 ] && [ "$param_no_suffix" -eq 1 ] && [ "$fn_tuple" -eq 1 ] && [ "$broken" -eq 2 ] && [ "$vocabulary" -eq 2 ]; } || fail "negative control units"
+    echo "negative units: units.py --file exit $status (1 required), FAIL lines $failing (19 required), naming the field without a suffix $no_suffix, the float _ms $forbidden, the pub fn without a suffix $fn_no_suffix, the float parameter _ms $param_forbidden, the pub fn's parameter without a suffix $param_no_suffix and the pub fn returning a tuple $fn_tuple, a destructured parameter without a suffix $destructured, a wildcard parameter $wildcard, a parameter typed by an alias of a float $alias_param, a fn returning an alias of a float tuple $alias_tuple, a generic parameter bounded by Into<f32> $generic, a macro_rules! body with a float $macro_body, an item-level macro invocation with a float $macro_call, a tuple struct field $tuple_field, an enum tuple variant field $variant, a trait const $trait_const a trait method returning a float through an associated type $assoc_type, a generic bounded by a trait with an Into<f32> supertrait $super_bound and a parameter typed by a use-rename of f32 $use_rename (1 each required); a syntax error: exit $broken (2 required); an empty meaning: exit $vocabulary (2 required)"
+    { [ "$status" -eq 1 ] && [ "$failing" -eq 19 ] && [ "$no_suffix" -eq 1 ] && [ "$forbidden" -eq 1 ] && [ "$fn_no_suffix" -eq 1 ] && [ "$param_forbidden" -eq 1 ] && [ "$param_no_suffix" -eq 1 ] && [ "$fn_tuple" -eq 1 ] && [ "$destructured" -eq 1 ] && [ "$wildcard" -eq 1 ] && [ "$alias_param" -eq 1 ] && [ "$alias_tuple" -eq 1 ] && [ "$generic" -eq 1 ] && [ "$macro_body" -eq 1 ] && [ "$macro_call" -eq 1 ] && [ "$tuple_field" -eq 1 ] && [ "$variant" -eq 1 ] && [ "$trait_const" -eq 1 ] && [ "$assoc_type" -eq 1 ] && [ "$super_bound" -eq 1 ] && [ "$use_rename" -eq 1 ] && [ "$broken" -eq 2 ] && [ "$vocabulary" -eq 2 ]; } || fail "negative control units"
     echo "== negative control: lint-contracts"
     cargo clippy --release --example lint_negative -- -D warnings >"$work/check-lint-contracts.log" 2>&1
     status=$?

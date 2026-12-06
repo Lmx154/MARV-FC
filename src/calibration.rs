@@ -276,7 +276,7 @@ pub fn step() -> Step {
                 MavResult::MAV_RESULT_FAILED
             })
         }
-        Outcome::Done(offsets) => {
+        Outcome::Done { offsets_any: offsets } => {
             CORE0.lock(|c| {
                 if let Some(core) = c.borrow_mut().as_mut() {
                     core.run = None;

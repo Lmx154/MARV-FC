@@ -74,7 +74,7 @@ fn defaults() -> Gains {
 
 fn rll_p(factor: f32) -> Gains {
     let mut g = defaults();
-    g.0[2] *= factor;
+    g.values_any[2] *= factor;
     g
 }
 
@@ -136,23 +136,23 @@ fn a_refused_set_returns_false_keeps_the_previous_set_and_changes_nothing() {
     let mut bad = std::vec![
         ("NaN", {
             let mut g = defaults();
-            g.0[2] = f32::NAN;
+            g.values_any[2] = f32::NAN;
             g
         }),
         ("negative", rll_p(-1.0)),
         ("x3.01", rll_p(3.01)),
         ("infinite", {
             let mut g = defaults();
-            g.0[13] = f32::INFINITY;
+            g.values_any[13] = f32::INFINITY;
             g
         }),
         ("zero", rll_p(0.0)),
     ];
     for i in 0..GAIN_COUNT {
         let mut lo = defaults();
-        lo.0[i] = f32::from_bits(Gains::MIN.0[i].to_bits() - 1);
+        lo.values_any[i] = f32::from_bits(Gains::MIN.values_any[i].to_bits() - 1);
         let mut hi = defaults();
-        hi.0[i] = f32::from_bits(Gains::MAX.0[i].to_bits() + 1);
+        hi.values_any[i] = f32::from_bits(Gains::MAX.values_any[i].to_bits() + 1);
         bad.push((GAIN_NAMES[i], lo));
         bad.push((GAIN_NAMES[i], hi));
     }
@@ -214,7 +214,7 @@ fn drive(pid: &mut CascadedPid, steps: usize, mut hook: impl FnMut(usize, &mut C
 
 fn tuned_set(i: Option<usize>) -> Gains {
     let mut g = defaults();
-    for (j, v) in g.0.iter_mut().enumerate() {
+    for (j, v) in g.values_any.iter_mut().enumerate() {
         if i.is_none_or(|i| i == j) {
             *v *= 1.4;
         }

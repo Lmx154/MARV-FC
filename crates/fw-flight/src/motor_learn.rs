@@ -36,7 +36,9 @@ pub struct LiveMap {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Prior(pub [f32; KNOTS]);
+pub struct Prior {
+    pub theta_rads_per_v: [f32; KNOTS],
+}
 
 impl Prior {
     pub fn from_line(a_rads: f32, b_rads: f32) -> Prior {
@@ -50,7 +52,7 @@ impl Prior {
                 line.min(VENDOR_SPEED_RADS / VENDOR_V)
             };
         }
-        Prior(k)
+        Prior { theta_rads_per_v: k }
     }
 
     pub fn card() -> Prior {
@@ -130,7 +132,7 @@ pub struct Learner {
 impl Learner {
     pub fn new(prior: Prior, kf_card_n_per_rads2: f32, mg_n: f32) -> Learner {
         let m = Motor {
-            theta: prior.0,
+            theta: prior.theta_rads_per_v,
             w: [0.0; KNOTS],
             short_since: None,
             plateau: false,
@@ -238,7 +240,7 @@ impl Learner {
     }
 
     pub fn adopted_rads_per_v(&self, m: usize) -> [f32; KNOTS] {
-        if self.fault(m) { self.prior.0 } else { self.m[m].theta }
+        if self.fault(m) { self.prior.theta_rads_per_v } else { self.m[m].theta }
     }
 
     fn steady(&self, m: usize, now: u64) -> bool {
@@ -328,7 +330,7 @@ impl Learner {
                 continue;
             }
             let i = k + j;
-            let mut v = mo.theta[i].max(CLAMP_LO_RATIO * self.prior.0[i]).min(CLAMP_HI_RATIO * self.prior.0[i]);
+            let mut v = mo.theta[i].max(CLAMP_LO_RATIO * self.prior.theta_rads_per_v[i]).min(CLAMP_HI_RATIO * self.prior.theta_rads_per_v[i]);
             if i > 0 {
                 v = v.max(mo.theta[i - 1]);
             }
@@ -398,7 +400,7 @@ mod tests {
 
     #[test]
     fn prior_shape() {
-        let p = prior().0;
+        let p = prior().theta_rads_per_v;
         assert!((p[4] - (A + B * 500.0) / 15.4).abs() < 1e-4);
         assert!((p[16] - 2126.0 / 16.8).abs() < 1e-3);
         assert!((p[5] - (A + B * 625.0) / 15.4).abs() < 1e-4);
@@ -407,7 +409,7 @@ mod tests {
 
     #[test]
     fn prior_above_615_is_the_line_capped_by_the_vendor_figure_without_derate() {
-        let p = prior().0;
+        let p = prior().theta_rads_per_v;
         let cap = 2126.0 / 16.8;
         for (i, &v) in p.iter().enumerate() {
             let level = i as f32 * 125.0;
@@ -435,7 +437,7 @@ mod tests {
         let mut l = learner();
         let t = run(&mut l, 0, 100, |t| inp(t, 500, 1.1, 15.0));
         run(&mut l, t, 400, |t| inp(t, 500, 1.1, 16.0));
-        let want = 1.1 * prior().0[4];
+        let want = 1.1 * prior().theta_rads_per_v[4];
         assert!((l.theta_rads_per_v(0)[4] - want).abs() < 0.01 * want, "{} vs {want}", l.theta_rads_per_v(0)[4]);
         assert!(l.covered(0, 4));
         assert_eq!(l.highest_covered_level(0), Some(500));
@@ -460,7 +462,7 @@ mod tests {
         let w = l.weights_count(0)[4];
         assert!(w <= W_CAP_COUNT + 1.0 && w > 0.95 * W_CAP_COUNT, "{w}");
         run(&mut l, t, 20000, |t| inp(t, 500, 1.0, 15.0));
-        let want = prior().0[4];
+        let want = prior().theta_rads_per_v[4];
         assert!((l.theta_rads_per_v(0)[4] - want).abs() < 0.02 * want, "{} vs {want}", l.theta_rads_per_v(0)[4]);
     }
 
@@ -531,10 +533,10 @@ mod tests {
     fn theta_is_clamped_to_the_prior_band() {
         let mut l = learner();
         run(&mut l, 0, 2000, |t| inp(t, 250, 1.4, 15.0));
-        assert!((l.theta_rads_per_v(0)[2] - 1.15 * prior().0[2]).abs() < 1e-3);
+        assert!((l.theta_rads_per_v(0)[2] - 1.15 * prior().theta_rads_per_v[2]).abs() < 1e-3);
         let mut l = learner();
         run(&mut l, 0, 2000, |t| inp(t, 250, 0.6, 15.0));
-        assert!((l.theta_rads_per_v(0)[2] - 0.7 * prior().0[2]).abs() < 1e-3);
+        assert!((l.theta_rads_per_v(0)[2] - 0.7 * prior().theta_rads_per_v[2]).abs() < 1e-3);
     }
 
     #[test]
@@ -561,7 +563,7 @@ mod tests {
         }
         assert!(l.fault(3));
         assert!(!l.fault(0));
-        assert_eq!(l.adopted_rads_per_v(3), l.prior().0);
+        assert_eq!(l.adopted_rads_per_v(3), l.prior().theta_rads_per_v);
         assert_eq!(l.adopted_rads_per_v(0), *l.theta_rads_per_v(0));
         let mut l = learner();
         run(&mut l, 0, 1000, |t| inp(t, 500, 1.05, 15.0));
@@ -672,7 +674,7 @@ mod tests {
         assert_eq!(l.last_sample(0), LearnSample { predicted_rads: 0.0, measured_rads: 0.0 });
         run(&mut l, 0, 40, |t| inp(t, 500, 1.1, 15.0));
         let LearnSample { predicted_rads: pred, measured_rads: meas } = l.last_sample(0);
-        let w = 1.1 * 15.0 * prior().0[4];
+        let w = 1.1 * 15.0 * prior().theta_rads_per_v[4];
         assert!((meas - w).abs() < 1e-3, "{meas} vs {w}");
         assert!((pred - w).abs() < 1e-2, "{pred}");
         let mut l = learner();
@@ -681,7 +683,7 @@ mod tests {
             l.update(&inp(t, 500, 1.1, 15.0));
             t += 5_000;
         }
-        assert!((l.last_sample(0).predicted_rads - 15.0 * prior().0[4]).abs() < 1e-3, "{:?}", l.last_sample(0));
+        assert!((l.last_sample(0).predicted_rads - 15.0 * prior().theta_rads_per_v[4]).abs() < 1e-3, "{:?}", l.last_sample(0));
     }
 
     #[test]
@@ -772,7 +774,7 @@ mod tests {
 
     #[test]
     fn card_prior_matches_the_line() {
-        let p = Prior::card().0;
+        let p = Prior::card().theta_rads_per_v;
         assert!((p[4] - (93.6 + 1.2064 * 500.0) / 15.4).abs() < 0.05, "{}", p[4]);
     }
 
@@ -790,7 +792,7 @@ mod tests {
     #[test]
     fn the_card_prior_is_the_allocators_speed_line_over_the_line_voltage_capped_above_the_knee() {
         use marv_card::{LEVEL_MAX, LEVEL_MIN, MAX_ROTOR_SPEED, SPEED_AT_LEVEL_MIN};
-        let p = Prior::card().0;
+        let p = Prior::card().theta_rads_per_v;
         for (k, &v) in p.iter().enumerate() {
             let level = k as u16 * KNOT_STEP;
             let span = (f32::from(level) - f32::from(LEVEL_MIN)) / (f32::from(LEVEL_MAX) - f32::from(LEVEL_MIN));

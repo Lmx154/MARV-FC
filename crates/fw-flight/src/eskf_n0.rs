@@ -115,23 +115,23 @@ fn add_q(p: &mut Cov, dt: f32, noise: &Noise) {
 }
 
 #[inline(never)]
-pub fn covariance_predict(p: &mut Cov, q_quat: &[f32; 4], dvel_mps: &[f32; 3], dt_s: f32, noise: &Noise) {
+pub fn covariance_predict(p_cov: &mut Cov, q_quat: &[f32; 4], dvel_mps: &[f32; 3], dt_s: f32, noise: &Noise) {
     let (rdt, skew) = blocks(q_quat, dvel_mps, dt_s);
     for c in 0..N {
         for i in 0..3 {
-            p[POS + i][c] += dt_s * p[VEL + i][c];
+            p_cov[POS + i][c] += dt_s * p_cov[VEL + i][c];
         }
-        let th = [p[ATT][c], p[ATT + 1][c], p[ATT + 2][c]];
-        let bg = [p[GYRO_BIAS][c], p[GYRO_BIAS + 1][c], p[GYRO_BIAS + 2][c]];
-        let ba = [p[ACCEL_BIAS][c], p[ACCEL_BIAS + 1][c], p[ACCEL_BIAS + 2][c]];
+        let th = [p_cov[ATT][c], p_cov[ATT + 1][c], p_cov[ATT + 2][c]];
+        let bg = [p_cov[GYRO_BIAS][c], p_cov[GYRO_BIAS + 1][c], p_cov[GYRO_BIAS + 2][c]];
+        let ba = [p_cov[ACCEL_BIAS][c], p_cov[ACCEL_BIAS + 1][c], p_cov[ACCEL_BIAS + 2][c]];
         for i in 0..3 {
-            p[VEL + i][c] += dot3(&skew[i], &th) + dot3(&rdt[i], &ba);
+            p_cov[VEL + i][c] += dot3(&skew[i], &th) + dot3(&rdt[i], &ba);
         }
         for i in 0..3 {
-            p[ATT + i][c] += dot3(&rdt[i], &bg);
+            p_cov[ATT + i][c] += dot3(&rdt[i], &bg);
         }
     }
-    for row in p.iter_mut().take(GYRO_BIAS) {
+    for row in p_cov.iter_mut().take(GYRO_BIAS) {
         for i in 0..3 {
             row[POS + i] += dt_s * row[VEL + i];
         }
@@ -147,14 +147,14 @@ pub fn covariance_predict(p: &mut Cov, q_quat: &[f32; 4], dvel_mps: &[f32; 3], d
     }
     for i in 0..N {
         for j in i + 1..N {
-            p[j][i] = p[i][j];
+            p_cov[j][i] = p_cov[i][j];
         }
     }
-    add_q(p, dt_s, noise);
+    add_q(p_cov, dt_s, noise);
 }
 
 #[inline(never)]
-pub fn covariance_predict_dense(p: &mut Cov, q_quat: &[f32; 4], dvel_mps: &[f32; 3], dt_s: f32, noise: &Noise) {
+pub fn covariance_predict_dense(p_cov: &mut Cov, q_quat: &[f32; 4], dvel_mps: &[f32; 3], dt_s: f32, noise: &Noise) {
     let (rdt, skew) = blocks(q_quat, dvel_mps, dt_s);
     let mut f = [[0.0f32; N]; N];
     for (i, row) in f.iter_mut().enumerate() {
@@ -173,7 +173,7 @@ pub fn covariance_predict_dense(p: &mut Cov, q_quat: &[f32; 4], dvel_mps: &[f32;
         for j in 0..N {
             let mut s = 0.0;
             for k in 0..N {
-                s += f[i][k] * p[k][j];
+                s += f[i][k] * p_cov[k][j];
             }
             t[i][j] = s;
         }
@@ -184,10 +184,10 @@ pub fn covariance_predict_dense(p: &mut Cov, q_quat: &[f32; 4], dvel_mps: &[f32;
             for k in 0..N {
                 s += t[i][k] * f[j][k];
             }
-            p[i][j] = s;
+            p_cov[i][j] = s;
         }
     }
-    add_q(p, dt_s, noise);
+    add_q(p_cov, dt_s, noise);
 }
 
 #[inline(always)]
@@ -229,12 +229,12 @@ fn finish(n: &mut Nominal, p: &mut Cov, ph: &[f32; N], s: f32, innov: f32, gate:
 }
 
 #[inline(never)]
-pub fn fuse(n: &mut Nominal, p: &mut Cov, h_any: &[f32; N], innov_meas: f32, var_meas2: f32, gate_ratio: f32) -> bool {
+pub fn fuse(n: &mut Nominal, p_cov: &mut Cov, h_any: &[f32; N], innov_meas: f32, var_meas2: f32, gate_ratio: f32) -> bool {
     let mut ph = [0.0f32; N];
     for i in 0..N {
         let mut s = 0.0;
         for j in 0..N {
-            s += p[i][j] * h_any[j];
+            s += p_cov[i][j] * h_any[j];
         }
         ph[i] = s;
     }
@@ -242,15 +242,15 @@ pub fn fuse(n: &mut Nominal, p: &mut Cov, h_any: &[f32; N], innov_meas: f32, var
     for i in 0..N {
         s += h_any[i] * ph[i];
     }
-    finish(n, p, &ph, s, innov_meas, gate_ratio)
+    finish(n, p_cov, &ph, s, innov_meas, gate_ratio)
 }
 
 #[inline(never)]
-pub fn fuse_position(n: &mut Nominal, p: &mut Cov, axis: usize, innov_meas: f32, var_meas2: f32, gate_ratio: f32) -> bool {
+pub fn fuse_position(n: &mut Nominal, p_cov: &mut Cov, axis: usize, innov_meas: f32, var_meas2: f32, gate_ratio: f32) -> bool {
     let k = POS + (axis % 3);
-    let ph = p[k];
+    let ph = p_cov[k];
     let s = ph[k] + var_meas2;
-    finish(n, p, &ph, s, innov_meas, gate_ratio)
+    finish(n, p_cov, &ph, s, innov_meas, gate_ratio)
 }
 
 #[cfg(test)]

@@ -452,7 +452,9 @@ impl Imu {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Outcome {
     Running,
-    Done([Option<[f32; 3]>; IMUS]),
+    Done {
+        offsets_any: [Option<[f32; 3]>; IMUS],
+    },
     Failed(Failure, Option<usize>),
 }
 
@@ -530,7 +532,7 @@ impl Run {
         if running {
             Outcome::Running
         } else {
-            Outcome::Done(offsets)
+            Outcome::Done { offsets_any: offsets }
         }
     }
 }
@@ -576,7 +578,7 @@ mod tests {
             let n = if seq % 2 == 0 { 0.001 } else { -0.001 };
             (BIAS.map(|b| b + n), BODY_GRAVITY_MPS2)
         });
-        let Outcome::Done([Some(a), Some(b)]) = out else {
+        let Outcome::Done { offsets_any: [Some(a), Some(b)] } = out else {
             panic!("{out:?}");
         };
         assert!(close(a, BIAS, 2e-5), "{a:?}");
@@ -600,7 +602,7 @@ mod tests {
                 assert_eq!(out, Outcome::Failed(Failure::Moving, Some(0)), "{scale}");
             } else {
                 assert!(
-                    matches!(out, Outcome::Done([Some(_), None])),
+                    matches!(out, Outcome::Done { offsets_any: [Some(_), None] }),
                     "{scale} {out:?}"
                 );
             }
@@ -611,7 +613,7 @@ mod tests {
     fn a_large_still_gyro_mean_is_the_offset_there_is_no_limit_but_the_stores() {
         let mut run = Run::start(Kind::Gyro, [true, true], Rotation::None).unwrap();
         let out = feed(&mut run, |_| ([0.0, 20.0, -20.0], [0.0; 3]));
-        let Outcome::Done([Some(a), Some(_)]) = out else {
+        let Outcome::Done { offsets_any: [Some(a), Some(_)] } = out else {
             panic!("{out:?}");
         };
         assert!(close(a, [0.0, 20.0, -20.0], 1e-4));
@@ -650,7 +652,7 @@ mod tests {
             let n = if seq % 2 == 0 { 0.01 } else { -0.01 };
             ([0.0; 3], mean.map(|m| m + n))
         });
-        let Outcome::Done([Some(a), Some(b)]) = out else {
+        let Outcome::Done { offsets_any: [Some(a), Some(b)] } = out else {
             panic!("{out:?}");
         };
         assert!(close(a, [0.15, -0.21, 0.08], 1e-4), "{a:?}");
@@ -687,7 +689,7 @@ mod tests {
             let mut run = Run::start(Kind::Accel, [true, false], Rotation::None).unwrap();
             let out = feed(&mut run, |_| ([0.0; 3], [0.0, 0.0, z]));
             if ok {
-                assert!(matches!(out, Outcome::Done([Some(_), None])), "{z} {out:?}");
+                assert!(matches!(out, Outcome::Done { offsets_any: [Some(_), None] }), "{z} {out:?}");
             } else {
                 assert_eq!(
                     out,
@@ -726,7 +728,7 @@ mod tests {
         let mut run = Run::start(Kind::Gyro, [false, true], Rotation::None).unwrap();
         assert!(!run.includes(0) && run.includes(1));
         let out = feed(&mut run, |_| (BIAS, [0.0; 3]));
-        let Outcome::Done([None, Some(b)]) = out else {
+        let Outcome::Done { offsets_any: [None, Some(b)] } = out else {
             panic!("{out:?}");
         };
         assert!(close(b, BIAS, 1e-6));
@@ -800,13 +802,13 @@ mod tests {
         } = ImuOffsets::ZERO.unpublish(board, pg, pa);
         let mut run = Run::start(Kind::Gyro, [true, true], board).unwrap();
         let out = feed(&mut run, |_| (g, a));
-        let Outcome::Done([Some(og), Some(_)]) = out else {
+        let Outcome::Done { offsets_any: [Some(og), Some(_)] } = out else {
             panic!("{out:?}");
         };
         assert!(close(og, GYRO_OFF, 1e-5), "{og:?}");
         let mut run = Run::start(Kind::Accel, [true, true], board).unwrap();
         let out = feed(&mut run, |_| (g, a));
-        let Outcome::Done([Some(oa), Some(ob)]) = out else {
+        let Outcome::Done { offsets_any: [Some(oa), Some(ob)] } = out else {
             panic!("{out:?}");
         };
         assert!(close(oa, ACCEL_OFF, 1e-4), "{oa:?}");

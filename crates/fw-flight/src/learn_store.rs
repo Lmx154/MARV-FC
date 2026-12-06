@@ -158,7 +158,7 @@ pub fn start(l: &mut Learner, s: &Saved) -> Start {
             let prior = *l.prior();
             let mut n = 0;
             for m in 0..4 {
-                for (k, &p) in prior.0.iter().enumerate() {
+                for (k, &p) in prior.theta_rads_per_v.iter().enumerate() {
                     if let Some(Knot { theta_rads_per_v: theta, w_count: w }) = unhalf(s.knot(m, k), p) {
                         l.start_knot(m, k, theta, w);
                         n += 1;
@@ -178,7 +178,7 @@ pub fn merge(stored: &Saved, live: &LiveMap, prior: &Prior, kf_card_n_per_rads2:
     let mut out = Saved { version: VERSION, card: card_hash(), kf_n_per_rads2: live.kf_n_per_rads2, pairs: base };
     let mut n = 0;
     for (m, (thetas, ws)) in live.theta_rads_per_v.iter().zip(live.w_count.iter()).enumerate() {
-        for (k, ((&theta, &w), &p)) in thetas.iter().zip(ws.iter()).zip(prior.0.iter()).enumerate() {
+        for (k, ((&theta, &w), &p)) in thetas.iter().zip(ws.iter()).zip(prior.theta_rads_per_v.iter()).enumerate() {
             if w >= W_COVERED_COUNT {
                 out.set_knot(m, k, half(theta, w, p));
                 n += 1;
@@ -189,7 +189,7 @@ pub fn merge(stored: &Saved, live: &LiveMap, prior: &Prior, kf_card_n_per_rads2:
 }
 
 pub fn saved_knot(s: &Saved, prior: &Prior, m: usize, k: usize) -> i32 {
-    prior.0.get(k).and_then(|&p| unhalf(s.knot(m, k), p)).map_or(0, |Knot { theta_rads_per_v: theta, w_count: w }| pack(theta, w))
+    prior.theta_rads_per_v.get(k).and_then(|&p| unhalf(s.knot(m, k), p)).map_or(0, |Knot { theta_rads_per_v: theta, w_count: w }| pack(theta, w))
 }
 
 pub fn live_knot(live: &LiveMap, m: usize, k: usize) -> i32 {
@@ -200,7 +200,7 @@ pub fn live_knot(live: &LiveMap, m: usize, k: usize) -> i32 {
 }
 
 pub fn prior_knot(prior: &Prior, k: usize) -> i32 {
-    prior.0.get(k).map_or(0, |&p| pack(p, 0.0))
+    prior.theta_rads_per_v.get(k).map_or(0, |&p| pack(p, 0.0))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -361,7 +361,7 @@ mod tests {
             assert!(b.covered(m, 6), "coverage from the saved count");
             assert!((b.theta_rads_per_v(m)[6] / a.theta_rads_per_v(m)[6] - 1.0).abs() < 1e-4);
             assert_eq!(b.weights_count(m)[6], (a.weights_count(m)[6] / 200.0).floor() * 200.0, "count of 200 samples");
-            assert_eq!(b.theta_rads_per_v(m)[3], b.prior().0[3], "unsaved knots stay at the prior");
+            assert_eq!(b.theta_rads_per_v(m)[3], b.prior().theta_rads_per_v[3], "unsaved knots stay at the prior");
             assert!(!b.covered(m, 3));
         }
         assert_eq!(b.kf_hat_n_per_rads2(), a.kf_hat_n_per_rads2());
@@ -411,11 +411,11 @@ mod tests {
         fly(&mut b, t, 1000, 1.1, 52);
         let live = b.live_map();
         let prior = *b.prior();
-        assert!(live.w_count[0][8] > 0.0 && live.w_count[0][8] < W_COVERED_COUNT && live.theta_rads_per_v[0][8] != prior.0[8]);
+        assert!(live.w_count[0][8] > 0.0 && live.w_count[0][8] < W_COVERED_COUNT && live.theta_rads_per_v[0][8] != prior.theta_rads_per_v[8]);
         let (new, n) = merge(&stored, &live, &prior, KF);
         assert_eq!(n, 8, "knots 4 and 6 of four motors");
         for m in 0..4 {
-            let Knot { theta_rads_per_v: t4, w_count: w4 } = unhalf(new.knot(m, 4), prior.0[4]).unwrap();
+            let Knot { theta_rads_per_v: t4, w_count: w4 } = unhalf(new.knot(m, 4), prior.theta_rads_per_v[4]).unwrap();
             assert!((t4 / b.theta_rads_per_v(m)[4] - 1.0).abs() < 1e-4, "newly covered: replaced");
             assert_eq!(w4, (b.weights_count(m)[4] / 200.0).floor() * 200.0);
             assert_eq!(new.knot(m, 6), stored.knot(m, 6), "kept: covered from the saved count, re-encoded exactly");
@@ -481,7 +481,7 @@ mod tests {
         let p = Prior::card();
         let v = prior_knot(&p, 4);
         assert_eq!(v >> 16, 0);
-        assert!((unpack(v).unwrap().theta_rads_per_v - p.0[4]).abs() <= 0.005 + 1e-4);
+        assert!((unpack(v).unwrap().theta_rads_per_v - p.theta_rads_per_v[4]).abs() <= 0.005 + 1e-4);
         assert_eq!(prior_knot(&p, KNOTS), 0);
     }
 
