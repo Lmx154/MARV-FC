@@ -12,7 +12,9 @@ Every gate that needs no hardware, stopping at the first failing step:
   1. comments     tools/comments.py: no comment token in a crate that declares [package.metadata.marv] comment-free; every
                   `// SAFETY: MARV-S-<n>` in a tracked .rs file is a table of tools/safety.toml and every table is used
   2. host-clippy  cargo host-clippy -p fw-core -p fw-flight -p fw-settings -- -D warnings
-  3. firmware-clippy  cargo clippy --release --bin marv-v2-firmware -- -D warnings
+  3. firmware-clippy  cargo clippy --release --bin marv-v2-firmware -- -D warnings; then the examples that must not compile,
+                  each failing cargo check --release --example with its error: motor_command_negative E0451 (a motor
+                  command built outside the gate), sim_hook_negative E0599 (the simulator's heading override in the board image)
   4. host-test    cargo host-test -p fw-core -p fw-flight -p fw-settings
   5. deps         tools/deps.py: each crate's [package.metadata.marv] forbidden-deps, against cargo tree (no ELF needed)
   6. build        cargo clean --release -p marv-v2-firmware, then cargo build --release (no features)
@@ -139,6 +141,18 @@ if [ -z "$selector" ]; then
     cargo host-clippy -p fw-core -p fw-flight -p fw-settings -- -D warnings || fail "host-clippy"
     echo "== step 3: firmware-clippy"
     cargo clippy --release --bin "$bin" -- -D warnings || fail "firmware-clippy"
+    for pair in motor_command_negative:E0451 sim_hook_negative:E0599; do
+        example="${pair%%:*}"
+        code="${pair##*:}"
+        compile_log="$(mktemp)"
+        cargo check --release --example "$example" >"$compile_log" 2>&1
+        status=$?
+        errors="$(grep -c '^error\[' "$compile_log")"
+        named="$(grep -c "^error\[$code\]" "$compile_log")"
+        echo "must not compile: examples/$example.rs exit $status (101 required), errors $errors, of them $code $named (1 and 1 required)"
+        rm -f "$compile_log"
+        { [ "$status" -eq 101 ] && [ "$errors" -eq 1 ] && [ "$named" -eq 1 ]; } || fail "firmware-clippy: examples/$example.rs must fail to compile with $code alone"
+    done
     echo "== step 4: host-test"
     cargo host-test -p fw-core -p fw-flight -p fw-settings || fail "host-test"
 fi
