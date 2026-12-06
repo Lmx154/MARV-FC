@@ -53,7 +53,7 @@ impl Rotation {
         self as i32
     }
 
-    pub const fn matrix(self) -> [[f32; 3]; 3] {
+    pub const fn matrix_norm(self) -> [[f32; 3]; 3] {
         match self {
             Self::None => [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
             Self::Yaw45 => [[H, -H, 0.0], [H, H, 0.0], [0.0, 0.0, 1.0]],
@@ -74,9 +74,9 @@ impl Rotation {
         }
     }
 
-    pub fn rotate(self, v: [f32; 3]) -> [f32; 3] {
-        let [[a, b, c], [d, e, f], [g, h, i]] = self.matrix();
-        let [x, y, z] = v;
+    pub fn rotate(self, v_any: [f32; 3]) -> [f32; 3] {
+        let [[a, b, c], [d, e, f], [g, h, i]] = self.matrix_norm();
+        let [x, y, z] = v_any;
         [
             a * x + b * y + c * z,
             d * x + e * y + f * z,
@@ -84,9 +84,9 @@ impl Rotation {
         ]
     }
 
-    pub fn rotate_inverse(self, v: [f32; 3]) -> [f32; 3] {
-        let [[a, b, c], [d, e, f], [g, h, i]] = self.matrix();
-        let [x, y, z] = v;
+    pub fn rotate_inverse_any(self, v_any: [f32; 3]) -> [f32; 3] {
+        let [[a, b, c], [d, e, f], [g, h, i]] = self.matrix_norm();
+        let [x, y, z] = v_any;
         [
             a * x + d * y + g * z,
             b * x + e * y + h * z,
@@ -204,10 +204,10 @@ mod tests {
             assert_eq!(rot.as_i32(), r);
             for v in [[1.0, 2.0, 3.0], [0.3, -1.7, 2.9]] {
                 assert!(close(rot.rotate(v), ardupilot(r, v)), "{r} {v:?}");
-                assert!(close(rot.rotate_inverse(rot.rotate(v)), v), "{r} {v:?}");
-                assert!(close(rot.rotate(rot.rotate_inverse(v)), v), "{r} {v:?}");
+                assert!(close(rot.rotate_inverse_any(rot.rotate(v)), v), "{r} {v:?}");
+                assert!(close(rot.rotate(rot.rotate_inverse_any(v)), v), "{r} {v:?}");
             }
-            let m = rot.matrix();
+            let m = rot.matrix_norm();
             for i in 0..3 {
                 for j in 0..3 {
                     let dot: f32 = (0..3).map(|k| m[k][i] * m[k][j]).sum();

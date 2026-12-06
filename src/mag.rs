@@ -180,7 +180,7 @@ impl DeviceAdapter for Bmm350Adapter {
         let raw_ut = orientation.rotate([field.x, field.y, field.z]);
         Ok(Reading::Mag {
             reading: MagReading {
-                field_ut: settings::apply(raw_ut, &calibration),
+                field_ut: settings::apply_ut(raw_ut, &calibration),
                 temperature_c: field.temperature,
             },
             raw_ut,

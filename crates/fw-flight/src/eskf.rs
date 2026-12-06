@@ -1,12 +1,12 @@
 #![allow(clippy::indexing_slicing, clippy::needless_range_loop, reason = "fixed-size filter arrays indexed by constants and bounded loops")]
 
 use crate::eskf_n0::{
-    self as n0, ACCEL_BIAS, ATT, Cov, GYRO_BIAS, N, Noise, Nominal, POS, VEL, rotation,
+    self as n0, ACCEL_BIAS, ATT, Cov, GYRO_BIAS, N, Noise, Nominal, POS, VEL, rotation_norm,
 };
 use crate::gnc::{Estimator, GeoPoint, NavSigma, NavState, Sensors, Valid};
 use crate::mahony::{ACCEL_MAX_G, ACCEL_MIN_G, DT_MAX_US};
 use crate::mahony_baro::isa_height_m;
-use crate::quat::pt1;
+use crate::quat::pt1_any;
 use crate::tuning::Tuning;
 use core::f32::consts::PI;
 use fw_core::calib::GRAVITY_MPS2;
@@ -25,7 +25,7 @@ pub const MAG_WAIT: usize = (Tuning::DEFAULT.nav_buffer_us * MAG_RATE_HZ).div_ce
 pub const VD_RING: usize = (Tuning::DEFAULT.nav_buffer_us / Tuning::DEFAULT.nav_predict_us + 1) as usize;
 const E7_TURN: i64 = 3_600_000_000;
 
-pub fn ned_from_geo(origin: &GeoPoint, point: &GeoPoint) -> [f32; 3] {
+pub fn ned_from_geo_m(origin: &GeoPoint, point: &GeoPoint) -> [f32; 3] {
     let e2 = WGS84_FLATTENING_RATIO * (2.0 - WGS84_FLATTENING_RATIO);
     let lat0 = origin.lat_e7 as f32 * 1e-7 * PI / 180.0;
     let s = sinf(lat0);
@@ -38,19 +38,19 @@ pub fn ned_from_geo(origin: &GeoPoint, point: &GeoPoint) -> [f32; 3] {
     [rad(dlat) * rm, rad(dlon) * rn * cosf(lat0), -(dalt as f32) * 1e-3]
 }
 
-pub fn geo_from_ned(origin: &GeoPoint, ned: [f32; 3]) -> GeoPoint {
+pub fn geo_from_ned(origin: &GeoPoint, ned_m: [f32; 3]) -> GeoPoint {
     let e2 = WGS84_FLATTENING_RATIO * (2.0 - WGS84_FLATTENING_RATIO);
     let lat0 = origin.lat_e7 as f32 * 1e-7 * PI / 180.0;
     let s = sinf(lat0);
     let w = 1.0 - e2 * s * s;
     let (rm, rn) = (WGS84_A_M * (1.0 - e2) / (w * sqrtf(w)), WGS84_A_M / sqrtf(w));
     let e7 = |rad: f32| libm::roundf(rad * 180.0 / PI * 1e7) as i64;
-    let lat = i64::from(origin.lat_e7) + e7(ned[0] / rm);
-    let lon = i64::from(origin.lon_e7) + e7(ned[1] / (rn * cosf(lat0)));
+    let lat = i64::from(origin.lat_e7) + e7(ned_m[0] / rm);
+    let lon = i64::from(origin.lon_e7) + e7(ned_m[1] / (rn * cosf(lat0)));
     GeoPoint {
         lat_e7: lat as i32,
         lon_e7: ((lon + E7_TURN / 2).rem_euclid(E7_TURN) - E7_TURN / 2) as i32,
-        alt_mm: (i64::from(origin.alt_mm) - libm::roundf(ned[2] * 1e3) as i64) as i32,
+        alt_mm: (i64::from(origin.alt_mm) - libm::roundf(ned_m[2] * 1e3) as i64) as i32,
     }
 }
 
@@ -327,26 +327,26 @@ fn wrap(a: f32) -> f32 {
     }
 }
 
-pub fn healthy(m_ned: &[f32; 3], e: &MagExpected) -> bool {
-    let norm = sqrtf(m_ned[0] * m_ned[0] + m_ned[1] * m_ned[1] + m_ned[2] * m_ned[2]);
-    let inc = atan2f(m_ned[2], sqrtf(m_ned[0] * m_ned[0] + m_ned[1] * m_ned[1]));
+pub fn healthy(m_ned_ut: &[f32; 3], e: &MagExpected) -> bool {
+    let norm = sqrtf(m_ned_ut[0] * m_ned_ut[0] + m_ned_ut[1] * m_ned_ut[1] + m_ned_ut[2] * m_ned_ut[2]);
+    let inc = atan2f(m_ned_ut[2], sqrtf(m_ned_ut[0] * m_ned_ut[0] + m_ned_ut[1] * m_ned_ut[1]));
     e.strength_ut > 0.0
         && fabsf(norm / e.strength_ut - 1.0) <= e.tol_strength_frac
         && fabsf(inc - e.inclination_rad) <= e.tol_inclination_rad
 }
 
 fn mag_ned(q: &[f32; 4], m_b: &[f32; 3]) -> [f32; 3] {
-    let r = rotation(q);
+    let r = rotation_norm(q);
     core::array::from_fn(|i| r[i][0] * m_b[0] + r[i][1] * m_b[1] + r[i][2] * m_b[2])
 }
 
-pub fn yaw_innov(q: &[f32; 4], m_b: &[f32; 3], dec: f32) -> f32 {
-    let m = mag_ned(q, m_b);
-    wrap(dec - atan2f(m[1], m[0]))
+pub fn yaw_innov_rad(q_quat: &[f32; 4], m_b_ut: &[f32; 3], dec_rad: f32) -> f32 {
+    let m = mag_ned(q_quat, m_b_ut);
+    wrap(dec_rad - atan2f(m[1], m[0]))
 }
 
-pub fn yaw_h(q: &[f32; 4], m_b: &[f32; 3]) -> Option<[f32; 3]> {
-    let m = mag_ned(q, m_b);
+pub fn yaw_h(q_quat: &[f32; 4], m_b_ut: &[f32; 3]) -> Option<[f32; 3]> {
+    let m = mag_ned(q_quat, m_b_ut);
     let c = m[0] * m[0] + m[1] * m[1];
     let norm2 = c + m[2] * m[2];
     if !norm2.is_finite() || c <= f32::EPSILON * norm2 {
@@ -572,7 +572,7 @@ impl<const R: usize> EskfN<R> {
             self.rates_lpf = if self.horizon_us.is_some() {
                 let dt = dt_us as f32 * 1e-6;
                 let [r0, r1, r2] = self.rates_lpf;
-                [pt1(r0, s.gyro[0], dt, hz), pt1(r1, s.gyro[1], dt, hz), pt1(r2, s.gyro[2], dt, hz)]
+                [pt1_any(r0, s.gyro[0], dt, hz), pt1_any(r1, s.gyro[1], dt, hz), pt1_any(r2, s.gyro[2], dt, hz)]
             } else {
                 s.gyro
             };
@@ -682,7 +682,7 @@ impl<const R: usize> EskfN<R> {
         }
         let roll = atan2f(-f[1], -f[2]);
         let pitch = atan2f(f[0], sqrtf(f[1] * f[1] + f[2] * f[2]));
-        let r = rotation(q_pre);
+        let r = rotation_norm(q_pre);
         let yaw = atan2f(r[1][0], r[0][0]);
         let (cr, sr, cp, sp) = (cosf(0.5 * roll), sinf(0.5 * roll), cosf(0.5 * pitch), sinf(0.5 * pitch));
         let qrp = [cr * cp, sr * cp, cr * sp, -sr * sp];
@@ -895,7 +895,7 @@ impl<const R: usize> EskfN<R> {
             self.mag_refuse(self.horizon());
             return;
         };
-        let y = yaw_innov(&q, &m_b, self.t.nav_mag_declination_rad);
+        let y = yaw_innov_rad(&q, &m_b, self.t.nav_mag_declination_rad);
         if !y.is_finite() {
             return;
         }
@@ -964,7 +964,7 @@ impl<const R: usize> EskfN<R> {
         let Some(e) = self.mag_expected.filter(|_| w.expected) else {
             return;
         };
-        let r = rotation(&self.nom.q_quat);
+        let r = rotation_norm(&self.nom.q_quat);
         let m_b = w.field_ut;
         let m: [f32; 3] = core::array::from_fn(|i| r[i][0] * m_b[0] + r[i][1] * m_b[1] + r[i][2] * m_b[2]);
         if !healthy(&m, &e) || yaw_h(&self.nom.q_quat, &m_b).is_none() {
@@ -1003,7 +1003,7 @@ impl<const R: usize> EskfN<R> {
         let d_mm = (self.nom.p_m[2] * 1000.0) as i32;
         let origin = *self.origin.get_or_insert(GeoPoint { lat_e7: lat, lon_e7: lon, alt_mm: alt.saturating_add(d_mm) });
         let here = GeoPoint { lat_e7: lat, lon_e7: lon, alt_mm: origin.alt_mm };
-        let ne3 = ned_from_geo(&origin, &here);
+        let ne3 = ned_from_geo_m(&origin, &here);
         let ne = [ne3[0], ne3[1]];
         let repeat = prev.is_some_and(|(_, la, lo)| la == lat && lo == lon);
         let pd_speed = (0..self.fix_hist.len)
@@ -1011,7 +1011,7 @@ impl<const R: usize> EskfN<R> {
             .map(|i| self.fix_hist.get(i))
             .find(|&(t0, _, _)| g.t_us.saturating_sub(t0) >= SPD_SPAN_US)
             .map(|(t0, la, lo)| {
-                let d = ned_from_geo(&GeoPoint { lat_e7: la, lon_e7: lo, alt_mm: origin.alt_mm }, &here);
+                let d = ned_from_geo_m(&GeoPoint { lat_e7: la, lon_e7: lo, alt_mm: origin.alt_mm }, &here);
                 sqrtf(d[0] * d[0] + d[1] * d[1]) / (g.t_us.saturating_sub(t0) as f32 * 1e-6)
             });
         self.fix_hist.push((g.t_us, lat, lon));
@@ -1429,8 +1429,8 @@ impl<const R: usize> Estimator for EskfN<R> {
 
 #[cfg(feature = "sim-fault")]
 impl<const R: usize> EskfN<R> {
-    pub fn sim_rotate_yaw(&mut self, dpsi: f32) {
-        let turn = [cosf(0.5 * dpsi), 0.0, 0.0, sinf(0.5 * dpsi)];
+    pub fn sim_rotate_yaw(&mut self, dpsi_rad: f32) {
+        let turn = [cosf(0.5 * dpsi_rad), 0.0, 0.0, sinf(0.5 * dpsi_rad)];
         self.nom.q_quat = normalized(qmul(&turn, &self.nom.q_quat));
     }
 }
@@ -1643,7 +1643,7 @@ pub(crate) mod tests {
     }
 
     fn yaw_of(q: &[f32; 4]) -> f64 {
-        let r = rotation(q);
+        let r = rotation_norm(q);
         f64::from(r[1][0]).atan2(f64::from(r[0][0]))
     }
 
@@ -1673,7 +1673,7 @@ pub(crate) mod tests {
     fn o1_ned_from_geo_across_the_wrap_and_by_hand() {
         let o = GeoPoint { lat_e7: 0, lon_e7: 1_799_999_000, alt_mm: 0 };
         let p = GeoPoint { lat_e7: 10_000, lon_e7: -1_799_999_000, alt_mm: -2_500 };
-        let ned = ned_from_geo(&o, &p);
+        let ned = ned_from_geo_m(&o, &p);
         let a = 6_378_137.0_f64;
         let e2 = (1.0 / 298.257_223_563) * (2.0 - 1.0 / 298.257_223_563);
         let east = a * 0.0002_f64.to_radians();
@@ -1681,7 +1681,7 @@ pub(crate) mod tests {
         println!("o1: ned {ned:?}, by hand [{north:.4}, {east:.4}, 2.5]");
         assert!((f64::from(ned[0]) - north).abs() < 0.01 && (f64::from(ned[1]) - east).abs() < 0.01);
         assert_eq!(ned[2], 2.5);
-        let back = ned_from_geo(&p, &o);
+        let back = ned_from_geo_m(&p, &o);
         assert!((back[1] + ned[1]).abs() < 0.01, "{back:?}");
     }
 
@@ -1692,7 +1692,7 @@ pub(crate) mod tests {
             assert_eq!(geo_from_ned(&o, [0.0; 3]), o);
             for (dn, de, dalt) in [(1, 1, 1), (180_000, -150_000, 30_000), (-170_000, 160_000, -2_500), (5, -300_000, 0)] {
                 let p = GeoPoint { lat_e7: o.lat_e7 + dn, lon_e7: ((i64::from(o.lon_e7) + de + E7_TURN / 2).rem_euclid(E7_TURN) - E7_TURN / 2) as i32, alt_mm: o.alt_mm + dalt };
-                let back = geo_from_ned(&o, ned_from_geo(&o, &p));
+                let back = geo_from_ned(&o, ned_from_geo_m(&o, &p));
                 let dlon = (i64::from(back.lon_e7) - i64::from(p.lon_e7) + E7_TURN / 2).rem_euclid(E7_TURN) - E7_TURN / 2;
                 assert!((back.lat_e7 - p.lat_e7).abs() <= 1 && dlon.abs() <= 1 && (back.alt_mm - p.alt_mm).abs() <= 1, "{o:?} {p:?} {back:?}");
             }
@@ -1726,7 +1726,7 @@ pub(crate) mod tests {
                 for k in 0..8 {
                     let yaw = (k as f32 * 45.0 + 10.0).to_radians();
                     let q_true = qmul(&qmul(&axis_q(2, yaw), &axis_q(1, pitch.to_radians())), &axis_q(0, roll.to_radians()));
-                    let r = rotation(&q_true);
+                    let r = rotation_norm(&q_true);
                     let m_b: [f32; 3] = core::array::from_fn(|i| (0..3).map(|j| r[j][i] * m_ned[j]).sum());
                     let err = 3.0f32.to_radians();
                     let q = normalized(qmul(&[cosf(0.5 * err), 0.6 * sinf(0.5 * err), -0.48 * sinf(0.5 * err), 0.64 * sinf(0.5 * err)], &q_true));
@@ -1738,9 +1738,9 @@ pub(crate) mod tests {
                         let eps = 1e-3f32;
                         let mut dq = [1.0, 0.0, 0.0, 0.0];
                         dq[j + 1] = 0.5 * eps;
-                        let up = yaw_innov(&normalized(qmul(&dq, &q)), &m_b, dec);
+                        let up = yaw_innov_rad(&normalized(qmul(&dq, &q)), &m_b, dec);
                         dq[j + 1] = -0.5 * eps;
-                        let dn = yaw_innov(&normalized(qmul(&dq, &q)), &m_b, dec);
+                        let dn = yaw_innov_rad(&normalized(qmul(&dq, &q)), &m_b, dec);
                         let fd = -wrap(up - dn) / (2.0 * eps);
                         worst = worst.max(fabsf(fd - h[j]) / fabsf(h[j]).max(1.0));
                         n += 1;
@@ -2905,9 +2905,9 @@ pub(crate) mod tests {
         let (mut f, _) = flying(&t, 10.0, [0.0; 3]);
         f.p[ATT + 2][ATT] = 0.01;
         f.p[ATT][ATT + 2] = 0.01;
-        let (down_row, y0) = (rotation(&f.nom.q_quat)[2], yaw_of(&f.nom.q_quat));
+        let (down_row, y0) = (rotation_norm(&f.nom.q_quat)[2], yaw_of(&f.nom.q_quat));
         f.yaw_set(0.4);
-        let after = rotation(&f.nom.q_quat)[2];
+        let after = rotation_norm(&f.nom.q_quat)[2];
         assert!(down_row.iter().zip(after).all(|(a, b)| (a - b).abs() < 1e-6), "{down_row:?} {after:?}");
         assert!(wrap((yaw_of(&f.nom.q_quat) - y0) as f32 - 0.4).abs() < 1e-5);
         let sm = t.nav_mag_heading_sigma_rad;
@@ -3103,7 +3103,7 @@ pub(crate) mod tests {
             }
             let nav = nav.unwrap();
             assert!(nav.valid.tilt);
-            let r = rotation(&nav.attitude_quat);
+            let r = rotation_norm(&nav.attitude_quat);
             let dot = f64::from(r[2][1]) * roll.sin() + f64::from(r[2][2]) * roll.cos();
             let err_deg = dot.clamp(-1.0, 1.0).acos().to_degrees();
             println!("p21: {aiding:?} tilted start, down-axis error {err_deg:e} deg");
@@ -3114,11 +3114,11 @@ pub(crate) mod tests {
     use crate::mahony::Mahony;
 
     fn tilt_err_deg(q: &[f32; 4]) -> f64 {
-        f64::from(rotation(q)[2][2]).clamp(-1.0, 1.0).acos().to_degrees()
+        f64::from(rotation_norm(q)[2][2]).clamp(-1.0, 1.0).acos().to_degrees()
     }
 
     fn roll_pitch(q: &[f32; 4]) -> (f64, f64) {
-        let r = rotation(q);
+        let r = rotation_norm(q);
         (f64::from(r[2][1]).atan2(f64::from(r[2][2])), -f64::from(r[2][0]).asin())
     }
 
@@ -3532,7 +3532,7 @@ pub(crate) mod tests {
     }
 
     fn down_err_rad(q: &[f32; 4], d: [f64; 3]) -> f64 {
-        let r = rotation(q);
+        let r = rotation_norm(q);
         let e = [f64::from(r[2][0]), f64::from(r[2][1]), f64::from(r[2][2])];
         let c = [e[1] * d[2] - e[2] * d[1], e[2] * d[0] - e[0] * d[2], e[0] * d[1] - e[1] * d[0]];
         (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt().atan2(e[0] * d[0] + e[1] * d[1] + e[2] * d[2])

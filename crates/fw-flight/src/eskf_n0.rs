@@ -49,8 +49,8 @@ fn normalized(q: [f32; 4]) -> [f32; 4] {
 }
 
 #[inline(always)]
-pub fn rotation(q: &[f32; 4]) -> [[f32; 3]; 3] {
-    let [w, x, y, z] = *q;
+pub fn rotation_norm(q_quat: &[f32; 4]) -> [[f32; 3]; 3] {
+    let [w, x, y, z] = *q_quat;
     [
         [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - w * z), 2.0 * (x * z + w * y)],
         [2.0 * (x * y + w * z), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - w * x)],
@@ -64,11 +64,11 @@ fn dot3(a: &[f32; 3], b: &[f32; 3]) -> f32 {
 }
 
 #[inline(never)]
-pub fn nominal_step(n: &mut Nominal, gyro: &[f32; 3], accel: &[f32; 3], dt: f32) {
+pub fn nominal_step(n: &mut Nominal, gyro_rads: &[f32; 3], accel_mps2: &[f32; 3], dt_s: f32) {
     let da = [
-        (gyro[0] - n.bg_rads[0]) * dt,
-        (gyro[1] - n.bg_rads[1]) * dt,
-        (gyro[2] - n.bg_rads[2]) * dt,
+        (gyro_rads[0] - n.bg_rads[0]) * dt_s,
+        (gyro_rads[1] - n.bg_rads[1]) * dt_s,
+        (gyro_rads[2] - n.bg_rads[2]) * dt_s,
     ];
     let angle = sqrtf(dot3(&da, &da));
     let (s, c) = if angle > 1e-6 {
@@ -78,21 +78,21 @@ pub fn nominal_step(n: &mut Nominal, gyro: &[f32; 3], accel: &[f32; 3], dt: f32)
         (0.5, 1.0)
     };
     n.q_quat = normalized(qmul(&n.q_quat, &[c, da[0] * s, da[1] * s, da[2] * s]));
-    let f = [accel[0] - n.ba_mps2[0], accel[1] - n.ba_mps2[1], accel[2] - n.ba_mps2[2]];
-    let r = rotation(&n.q_quat);
+    let f = [accel_mps2[0] - n.ba_mps2[0], accel_mps2[1] - n.ba_mps2[1], accel_mps2[2] - n.ba_mps2[2]];
+    let r = rotation_norm(&n.q_quat);
     let a = [dot3(&r[0], &f), dot3(&r[1], &f), dot3(&r[2], &f) + GRAVITY_MPS2];
     for i in 0..3 {
         let v0 = n.v_mps[i];
-        n.v_mps[i] = v0 + a[i] * dt;
-        n.p_m[i] += 0.5 * (v0 + n.v_mps[i]) * dt;
-        n.dvel_mps[i] += f[i] * dt;
+        n.v_mps[i] = v0 + a[i] * dt_s;
+        n.p_m[i] += 0.5 * (v0 + n.v_mps[i]) * dt_s;
+        n.dvel_mps[i] += f[i] * dt_s;
     }
-    n.dt_sum_s += dt;
+    n.dt_sum_s += dt_s;
 }
 
 #[inline(always)]
 fn blocks(q: &[f32; 4], dvel: &[f32; 3], dt: f32) -> ([[f32; 3]; 3], [[f32; 3]; 3]) {
-    let r = rotation(q);
+    let r = rotation_norm(q);
     let a = [dot3(&r[0], dvel), dot3(&r[1], dvel), dot3(&r[2], dvel)];
     let mut rdt = [[0.0; 3]; 3];
     for i in 0..3 {
@@ -115,11 +115,11 @@ fn add_q(p: &mut Cov, dt: f32, noise: &Noise) {
 }
 
 #[inline(never)]
-pub fn covariance_predict(p: &mut Cov, q: &[f32; 4], dvel: &[f32; 3], dt: f32, noise: &Noise) {
-    let (rdt, skew) = blocks(q, dvel, dt);
+pub fn covariance_predict(p: &mut Cov, q_quat: &[f32; 4], dvel_mps: &[f32; 3], dt_s: f32, noise: &Noise) {
+    let (rdt, skew) = blocks(q_quat, dvel_mps, dt_s);
     for c in 0..N {
         for i in 0..3 {
-            p[POS + i][c] += dt * p[VEL + i][c];
+            p[POS + i][c] += dt_s * p[VEL + i][c];
         }
         let th = [p[ATT][c], p[ATT + 1][c], p[ATT + 2][c]];
         let bg = [p[GYRO_BIAS][c], p[GYRO_BIAS + 1][c], p[GYRO_BIAS + 2][c]];
@@ -133,7 +133,7 @@ pub fn covariance_predict(p: &mut Cov, q: &[f32; 4], dvel: &[f32; 3], dt: f32, n
     }
     for row in p.iter_mut().take(GYRO_BIAS) {
         for i in 0..3 {
-            row[POS + i] += dt * row[VEL + i];
+            row[POS + i] += dt_s * row[VEL + i];
         }
         let th = [row[ATT], row[ATT + 1], row[ATT + 2]];
         let bg = [row[GYRO_BIAS], row[GYRO_BIAS + 1], row[GYRO_BIAS + 2]];
@@ -150,12 +150,12 @@ pub fn covariance_predict(p: &mut Cov, q: &[f32; 4], dvel: &[f32; 3], dt: f32, n
             p[j][i] = p[i][j];
         }
     }
-    add_q(p, dt, noise);
+    add_q(p, dt_s, noise);
 }
 
 #[inline(never)]
-pub fn covariance_predict_dense(p: &mut Cov, q: &[f32; 4], dvel: &[f32; 3], dt: f32, noise: &Noise) {
-    let (rdt, skew) = blocks(q, dvel, dt);
+pub fn covariance_predict_dense(p: &mut Cov, q_quat: &[f32; 4], dvel_mps: &[f32; 3], dt_s: f32, noise: &Noise) {
+    let (rdt, skew) = blocks(q_quat, dvel_mps, dt_s);
     let mut f = [[0.0f32; N]; N];
     for (i, row) in f.iter_mut().enumerate() {
         row[i] = 1.0;
@@ -166,7 +166,7 @@ pub fn covariance_predict_dense(p: &mut Cov, q: &[f32; 4], dvel: &[f32; 3], dt: 
             f[VEL + i][ATT + j] = skew[i][j];
             f[VEL + i][ACCEL_BIAS + j] = rdt[i][j];
         }
-        f[POS + i][VEL + i] = dt;
+        f[POS + i][VEL + i] = dt_s;
     }
     let mut t = [[0.0f32; N]; N];
     for i in 0..N {
@@ -187,7 +187,7 @@ pub fn covariance_predict_dense(p: &mut Cov, q: &[f32; 4], dvel: &[f32; 3], dt: 
             p[i][j] = s;
         }
     }
-    add_q(p, dt, noise);
+    add_q(p, dt_s, noise);
 }
 
 #[inline(always)]
@@ -229,28 +229,28 @@ fn finish(n: &mut Nominal, p: &mut Cov, ph: &[f32; N], s: f32, innov: f32, gate:
 }
 
 #[inline(never)]
-pub fn fuse(n: &mut Nominal, p: &mut Cov, h: &[f32; N], innov: f32, var: f32, gate: f32) -> bool {
+pub fn fuse(n: &mut Nominal, p: &mut Cov, h_any: &[f32; N], innov_meas: f32, var_meas2: f32, gate_ratio: f32) -> bool {
     let mut ph = [0.0f32; N];
     for i in 0..N {
         let mut s = 0.0;
         for j in 0..N {
-            s += p[i][j] * h[j];
+            s += p[i][j] * h_any[j];
         }
         ph[i] = s;
     }
-    let mut s = var;
+    let mut s = var_meas2;
     for i in 0..N {
-        s += h[i] * ph[i];
+        s += h_any[i] * ph[i];
     }
-    finish(n, p, &ph, s, innov, gate)
+    finish(n, p, &ph, s, innov_meas, gate_ratio)
 }
 
 #[inline(never)]
-pub fn fuse_position(n: &mut Nominal, p: &mut Cov, axis: usize, innov: f32, var: f32, gate: f32) -> bool {
+pub fn fuse_position(n: &mut Nominal, p: &mut Cov, axis: usize, innov_meas: f32, var_meas2: f32, gate_ratio: f32) -> bool {
     let k = POS + (axis % 3);
     let ph = p[k];
-    let s = ph[k] + var;
-    finish(n, p, &ph, s, innov, gate)
+    let s = ph[k] + var_meas2;
+    finish(n, p, &ph, s, innov_meas, gate_ratio)
 }
 
 #[cfg(test)]

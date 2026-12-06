@@ -44,10 +44,10 @@ impl Stats3 {
         }
     }
 
-    pub fn push(&mut self, x: [f32; 3]) {
+    pub fn push(&mut self, x_any: [f32; 3]) {
         self.n = self.n.saturating_add(1);
         let n = self.n as f32;
-        for ((mean, m2), x) in self.mean.iter_mut().zip(self.m2.iter_mut()).zip(x) {
+        for ((mean, m2), x) in self.mean.iter_mut().zip(self.m2.iter_mut()).zip(x_any) {
             let old = *mean;
             *mean = old + (x - old) / n;
             *m2 += (x - old) * (x - *mean);
@@ -58,11 +58,11 @@ impl Stats3 {
         self.n
     }
 
-    pub const fn mean(&self) -> [f32; 3] {
+    pub const fn mean_any(&self) -> [f32; 3] {
         self.mean
     }
 
-    pub fn variance(&self) -> [f32; 3] {
+    pub fn variance_any(&self) -> [f32; 3] {
         if self.n < 2 {
             return [0.0; 3];
         }
@@ -71,19 +71,19 @@ impl Stats3 {
     }
 }
 
-pub fn sqrt(s: f32) -> f32 {
-    if s.is_nan() || s <= 0.0 {
+pub fn sqrt_any(s_any: f32) -> f32 {
+    if s_any.is_nan() || s_any <= 0.0 {
         return 0.0;
     }
-    let mut x = s.max(1.0);
+    let mut x = s_any.max(1.0);
     for _ in 0..40 {
-        x = 0.5 * (x + s / x);
+        x = 0.5 * (x + s_any / x);
     }
     x
 }
 
-pub fn norm3(v: [f32; 3]) -> f32 {
-    sqrt(v.iter().map(|x| x * x).sum::<f32>())
+pub fn norm3_any(v_any: [f32; 3]) -> f32 {
+    sqrt_any(v_any.iter().map(|x| x * x).sum::<f32>())
 }
 
 fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
@@ -110,10 +110,10 @@ impl ImuOffsets {
         accel_mps2: [0.0; 3],
     };
 
-    pub fn remove(&self, gyro_rads: [f32; 3], accel_ms2: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+    pub fn remove(&self, gyro_rads: [f32; 3], accel_mps2: [f32; 3]) -> ([f32; 3], [f32; 3]) {
         (
             sub(gyro_rads, self.gyro_rads),
-            sub(accel_ms2, self.accel_mps2),
+            sub(accel_mps2, self.accel_mps2),
         )
     }
 
@@ -123,9 +123,9 @@ impl ImuOffsets {
         mount: Rotation,
         board: Rotation,
         gyro_rads: [f32; 3],
-        accel_ms2: [f32; 3],
+        accel_mps2: [f32; 3],
     ) -> ([f32; 3], [f32; 3]) {
-        let (gyro, accel) = self.remove(mount.rotate(gyro_rads), mount.rotate(accel_ms2));
+        let (gyro, accel) = self.remove(mount.rotate(gyro_rads), mount.rotate(accel_mps2));
         (board.rotate(gyro), board.rotate(accel))
     }
 
@@ -133,18 +133,18 @@ impl ImuOffsets {
         &self,
         board: Rotation,
         gyro_rads: [f32; 3],
-        accel_ms2: [f32; 3],
+        accel_mps2: [f32; 3],
     ) -> ([f32; 3], [f32; 3]) {
         self.restore(
-            board.rotate_inverse(gyro_rads),
-            board.rotate_inverse(accel_ms2),
+            board.rotate_inverse_any(gyro_rads),
+            board.rotate_inverse_any(accel_mps2),
         )
     }
 
-    pub fn restore(&self, gyro_rads: [f32; 3], accel_ms2: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+    pub fn restore(&self, gyro_rads: [f32; 3], accel_mps2: [f32; 3]) -> ([f32; 3], [f32; 3]) {
         (
             add(gyro_rads, self.gyro_rads),
-            add(accel_ms2, self.accel_mps2),
+            add(accel_mps2, self.accel_mps2),
         )
     }
 }
@@ -211,23 +211,23 @@ impl GyroCal {
         (self.stats.count().min(GYRO_SAMPLES) * 100 / GYRO_SAMPLES) as u8
     }
 
-    pub fn result(&self) -> Option<Result<[f32; 3], Failure>> {
+    pub fn result_rads(&self) -> Option<Result<[f32; 3], Failure>> {
         if self.stats.count() < GYRO_SAMPLES {
             return None;
         }
         let limit = GYRO_MOVING_SD_RADS * GYRO_MOVING_SD_RADS;
-        Some(if self.stats.variance().iter().any(|v| *v > limit) {
+        Some(if self.stats.variance_any().iter().any(|v| *v > limit) {
             Err(Failure::Moving)
         } else {
-            Ok(self.stats.mean())
+            Ok(self.stats.mean_any())
         })
     }
 }
 
 pub const BODY_GRAVITY_MPS2: [f32; 3] = [0.0, 0.0, -GRAVITY_MPS2];
 
-pub fn board_gravity(board: Rotation) -> [f32; 3] {
-    board.rotate_inverse(BODY_GRAVITY_MPS2)
+pub fn board_gravity_mps2(board: Rotation) -> [f32; 3] {
+    board.rotate_inverse_any(BODY_GRAVITY_MPS2)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -242,9 +242,9 @@ pub struct AccelCal {
 }
 
 impl AccelCal {
-    pub const fn new(expected_ms2: [f32; 3]) -> Self {
+    pub const fn new(expected_mps2: [f32; 3]) -> Self {
         Self {
-            expected: expected_ms2,
+            expected: expected_mps2,
             fresh: Fresh(None),
             sum: [0.0; 3],
             in_window: 0,
@@ -254,11 +254,11 @@ impl AccelCal {
         }
     }
 
-    pub fn push(&mut self, seq: u32, accel_ms2: [f32; 3]) {
+    pub fn push(&mut self, seq: u32, accel_mps2: [f32; 3]) {
         if !self.fresh.take(seq) || self.done.is_some() {
             return;
         }
-        self.sum = add(self.sum, accel_ms2);
+        self.sum = add(self.sum, accel_mps2);
         self.in_window += 1;
         if self.in_window < ACCEL_WINDOW {
             return;
@@ -297,7 +297,7 @@ impl AccelCal {
         }
     }
 
-    pub const fn result(&self) -> Option<Result<[f32; 3], Failure>> {
+    pub const fn result_mps2(&self) -> Option<Result<[f32; 3], Failure>> {
         self.done
     }
 }
@@ -308,7 +308,7 @@ pub struct MagFit {
     pub radius_ut: [f32; 3],
 }
 
-pub fn mag_raw(published_ut: [f32; 3], offsets_ut: [f32; 3]) -> [f32; 3] {
+pub fn mag_raw_ut(published_ut: [f32; 3], offsets_ut: [f32; 3]) -> [f32; 3] {
     add(published_ut, offsets_ut)
 }
 
@@ -424,8 +424,8 @@ enum Imu {
 impl Imu {
     fn result(&self) -> Option<Result<[f32; 3], Failure>> {
         match self {
-            Self::Gyro(g) => g.result(),
-            Self::Accel(a) => a.result(),
+            Self::Gyro(g) => g.result_rads(),
+            Self::Accel(a) => a.result_mps2(),
         }
     }
 
@@ -459,7 +459,7 @@ impl Run {
         let imus = ok.map(|o| {
             o.then_some(match kind {
                 Kind::Gyro => Imu::Gyro(GyroCal::new()),
-                Kind::Accel => Imu::Accel(AccelCal::new(board_gravity(board))),
+                Kind::Accel => Imu::Accel(AccelCal::new(board_gravity_mps2(board))),
             })
         });
         Ok(Self {
@@ -477,13 +477,13 @@ impl Run {
         matches!(self.imus.get(imu), Some(Some(_)))
     }
 
-    pub fn push(&mut self, imu: usize, seq: u32, gyro_rads: [f32; 3], accel_ms2: [f32; 3]) {
+    pub fn push(&mut self, imu: usize, seq: u32, gyro_rads: [f32; 3], accel_mps2: [f32; 3]) {
         if self.cancelled {
             return;
         }
         match self.imus.get_mut(imu) {
             Some(Some(Imu::Gyro(g))) => g.push(seq, gyro_rads),
-            Some(Some(Imu::Accel(a))) => a.push(seq, accel_ms2),
+            Some(Some(Imu::Accel(a))) => a.push(seq, accel_mps2),
             _ => {}
         }
     }
@@ -647,7 +647,7 @@ mod tests {
         for seq in 0..(2 * ACCEL_WINDOW) {
             cal.push(seq, mean);
         }
-        assert!(matches!(cal.result(), Some(Ok(_))));
+        assert!(matches!(cal.result_mps2(), Some(Ok(_))));
         assert_eq!(cal.windows(), 2);
     }
 
@@ -660,10 +660,10 @@ mod tests {
                 cal.push(seq, [w * step, 0.0, -GRAVITY_MPS2]);
             }
             if converges {
-                assert!(matches!(cal.result(), Some(Ok(_))), "{step}");
+                assert!(matches!(cal.result_mps2(), Some(Ok(_))), "{step}");
                 assert_eq!(cal.windows(), 2);
             } else {
-                assert_eq!(cal.result(), Some(Err(Failure::Moving)), "{step}");
+                assert_eq!(cal.result_mps2(), Some(Err(Failure::Moving)), "{step}");
                 assert_eq!(cal.windows(), ACCEL_WINDOWS);
             }
         }
@@ -732,15 +732,15 @@ mod tests {
     const ACCEL_OFF: [f32; 3] = [0.15, -0.21, 0.08];
 
     fn chip_sample(board: Rotation) -> ([f32; 3], [f32; 3]) {
-        let accel_board = board_gravity(board);
+        let accel_board = board_gravity_mps2(board);
         let accel_board = [
             accel_board[0] + ACCEL_OFF[0],
             accel_board[1] + ACCEL_OFF[1],
             accel_board[2] + ACCEL_OFF[2],
         ];
         (
-            MOUNT.rotate_inverse(GYRO_OFF),
-            MOUNT.rotate_inverse(accel_board),
+            MOUNT.rotate_inverse_any(GYRO_OFF),
+            MOUNT.rotate_inverse_any(accel_board),
         )
     }
 
@@ -791,15 +791,15 @@ mod tests {
 
     #[test]
     fn the_accel_reference_is_the_body_gravity_in_the_board_frame() {
-        assert_eq!(board_gravity(Rotation::None), [0.0, 0.0, -GRAVITY_MPS2]);
-        assert_eq!(board_gravity(Rotation::Roll180), [0.0, 0.0, GRAVITY_MPS2]);
+        assert_eq!(board_gravity_mps2(Rotation::None), [0.0, 0.0, -GRAVITY_MPS2]);
+        assert_eq!(board_gravity_mps2(Rotation::Roll180), [0.0, 0.0, GRAVITY_MPS2]);
         assert!(close(
-            board_gravity(Rotation::Yaw90),
+            board_gravity_mps2(Rotation::Yaw90),
             [0.0, 0.0, -GRAVITY_MPS2],
             1e-6
         ));
         assert_eq!(
-            Rotation::Yaw90.rotate_inverse([1.0, 0.0, 0.0]),
+            Rotation::Yaw90.rotate_inverse_any([1.0, 0.0, 0.0]),
             [0.0, -1.0, 0.0]
         );
     }
@@ -821,17 +821,17 @@ mod tests {
     #[test]
     fn stats_and_norm() {
         let mut s = Stats3::new();
-        assert_eq!(s.variance(), [0.0; 3]);
+        assert_eq!(s.variance_any(), [0.0; 3]);
         for x in [1.0f32, 2.0, 3.0, 4.0] {
             s.push([x, -x, 0.0]);
         }
-        assert!(close(s.mean(), [2.5, -2.5, 0.0], 1e-6));
-        assert!(close(s.variance(), [5.0 / 3.0, 5.0 / 3.0, 0.0], 1e-6));
-        assert!((norm3([3.0, 4.0, 0.0]) - 5.0).abs() < 1e-6);
-        assert!((norm3([0.003, 0.004, 0.0]) - 0.005).abs() < 1e-8);
-        assert_eq!(norm3([0.0; 3]), 0.0);
-        assert!((sqrt(2.5e-5) - 0.005).abs() < 1e-8);
-        assert_eq!(sqrt(-1.0), 0.0);
+        assert!(close(s.mean_any(), [2.5, -2.5, 0.0], 1e-6));
+        assert!(close(s.variance_any(), [5.0 / 3.0, 5.0 / 3.0, 0.0], 1e-6));
+        assert!((norm3_any([3.0, 4.0, 0.0]) - 5.0).abs() < 1e-6);
+        assert!((norm3_any([0.003, 0.004, 0.0]) - 0.005).abs() < 1e-8);
+        assert_eq!(norm3_any([0.0; 3]), 0.0);
+        assert!((sqrt_any(2.5e-5) - 0.005).abs() < 1e-8);
+        assert_eq!(sqrt_any(-1.0), 0.0);
     }
 
     const CENTRE: [f32; 3] = [10.0, -20.0, 30.0];
@@ -870,7 +870,7 @@ mod tests {
         let run = |off: [f32; 3]| {
             mag_run(|i| {
                 let raw = sphere(i, 3_000, 50.0, CENTRE);
-                mag_raw(sub(raw, off), off)
+                mag_raw_ut(sub(raw, off), off)
             })
         };
         let (MagOutcome::Done(none), MagOutcome::Done(some)) =
@@ -1000,12 +1000,12 @@ mod tests {
         };
         let near = drive([0.028, 0.028, 0.028]);
         assert_eq!(near.percent(), 100);
-        let Some(Ok(offset)) = near.result() else {
-            panic!("{:?}", near.result());
+        let Some(Ok(offset)) = near.result_mps2() else {
+            panic!("{:?}", near.result_mps2());
         };
         assert!(close(offset, [0.014; 3], 1e-4), "{offset:?}");
         let far = drive([0.03, 0.03, 0.03]);
-        assert_eq!(far.result(), None);
+        assert_eq!(far.result_mps2(), None);
         assert_eq!(far.windows(), 2);
         assert_eq!(far.percent(), 10);
     }
@@ -1017,7 +1017,7 @@ mod tests {
             for seq in 0..(2 * ACCEL_WINDOW) {
                 cal.push(seq, sample);
             }
-            cal.result()
+            cal.result_mps2()
         };
         assert_eq!(
             run([0.0, 0.0, 0.0]),
@@ -1049,13 +1049,13 @@ mod tests {
         for seq in 0..GYRO_SAMPLES {
             g.push(seq, BIAS);
         }
-        let done = g.result();
+        let done = g.result_rads();
         assert!(matches!(done, Some(Ok(_))));
         for seq in GYRO_SAMPLES..(GYRO_SAMPLES + 100) {
             g.push(seq, [1.0, 1.0, 1.0]);
         }
         assert_eq!(g.count(), GYRO_SAMPLES);
-        assert_eq!(g.result(), done);
+        assert_eq!(g.result_rads(), done);
         assert_eq!(g.percent(), 100);
     }
 
@@ -1063,11 +1063,11 @@ mod tests {
     fn stats_are_zero_without_samples_and_variance_is_zero_below_two() {
         let mut s = Stats3::new();
         assert_eq!(s.count(), 0);
-        assert_eq!(s.mean(), [0.0; 3]);
+        assert_eq!(s.mean_any(), [0.0; 3]);
         s.push([1.0, 2.0, 3.0]);
-        assert_eq!(s.variance(), [0.0; 3]);
-        assert_eq!(s.mean(), [1.0, 2.0, 3.0]);
-        assert_eq!(sqrt(0.0), 0.0);
+        assert_eq!(s.variance_any(), [0.0; 3]);
+        assert_eq!(s.mean_any(), [1.0, 2.0, 3.0]);
+        assert_eq!(sqrt_any(0.0), 0.0);
     }
 
     #[test]

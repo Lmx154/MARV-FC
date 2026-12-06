@@ -6,7 +6,7 @@ pub const HARMONICS: usize = 3;
 const _: () = assert!(HARMONICS >= 1);
 const _: () = assert!(HARMONICS <= 3);
 
-pub fn usable(f1_hz: Option<f32>) -> Option<f32> {
+pub fn usable_hz(f1_hz: Option<f32>) -> Option<f32> {
     f1_hz.filter(|f| f.is_finite() && *f > 0.0)
 }
 
@@ -18,14 +18,14 @@ pub(crate) struct Coef {
     pub(crate) w_frac: f32,
 }
 
-pub(crate) fn coef(sin_w: f32, cos_w: f32, q: f32, w: f32) -> Coef {
-    let alpha = sin_w / (2.0 * q);
+pub(crate) fn coef(sin_w_norm: f32, cos_w_norm: f32, q_ratio: f32, w_frac: f32) -> Coef {
+    let alpha = sin_w_norm / (2.0 * q_ratio);
     let inv = 1.0 / (1.0 + alpha);
     Coef {
         b0_norm: inv,
-        b1_norm: -2.0 * cos_w * inv,
+        b1_norm: -2.0 * cos_w_norm * inv,
         a2_norm: (1.0 - alpha) * inv,
-        w_frac: w,
+        w_frac,
     }
 }
 
@@ -144,7 +144,7 @@ impl Notch {
     pub fn set_rotor_hz(&mut self, f1_hz: [Option<f32>; LINES]) {
         let mut line = [(None, (0.0, 0.0)); LINES];
         for (l, f) in line.iter_mut().zip(f1_hz) {
-            if let Some(f) = usable(f) {
+            if let Some(f) = usable_hz(f) {
                 let angle = if f < self.max_hz {
                     (libm::sinf(self.rad_per_hz * f), libm::cosf(self.rad_per_hz * f))
                 } else {
@@ -329,12 +329,12 @@ mod tests {
 
     #[test]
     fn a_frequency_is_usable_when_finite_and_above_zero() {
-        assert_eq!(usable(Some(120.0)), Some(120.0));
-        assert_eq!(usable(Some(f32::MIN_POSITIVE)), Some(f32::MIN_POSITIVE));
+        assert_eq!(usable_hz(Some(120.0)), Some(120.0));
+        assert_eq!(usable_hz(Some(f32::MIN_POSITIVE)), Some(f32::MIN_POSITIVE));
         for f in [0.0, -0.0, -5.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-            assert_eq!(usable(Some(f)), None, "{f}");
+            assert_eq!(usable_hz(Some(f)), None, "{f}");
         }
-        assert_eq!(usable(None), None);
+        assert_eq!(usable_hz(None), None);
     }
 
     #[test]

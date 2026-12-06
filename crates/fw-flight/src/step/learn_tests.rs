@@ -59,7 +59,7 @@ fn fly(variant: Variant) -> (Trace, TestFlight<'static>) {
             let mut i = input(t, Some(report(t, arm, thr, sw)));
             i.erpm = core::array::from_fn(|m| {
                 let c = cmd[m];
-                (c > 0).then(|| (erpm_of(1.05 * prior.predict(m, c, 15.0)), t - 500))
+                (c > 0).then(|| (erpm_of(1.05 * prior.predict_rads(m, c, 15.0)), t - 500))
             });
             i.pack_v = match variant {
                 Variant::Volts | Variant::Off | Variant::Saved => Some(PackReading { pack_v: 15.0, t_us: t - 50_000 }),
@@ -132,9 +132,9 @@ fn stale_or_invalid_pack_voltage_pauses_the_learner() {
     assert_eq!(learned(Variant::Blank), [0; 4], "none");
     assert!(learned(Variant::At(15.0)).iter().all(|&n| n > 1000), "control");
     let (_, f) = fly(Variant::Aged(PACK_V_MAX_AGE_US + 1));
-    assert_eq!(f.learn_volts(), None);
+    assert_eq!(f.learn_v(), None);
     let (_, f) = fly(Variant::At(15.0));
-    assert_eq!(f.learn_volts(), Some(15.0));
+    assert_eq!(f.learn_v(), Some(15.0));
 }
 
 #[test]
@@ -285,7 +285,7 @@ fn ground_after_arm(throttle: f32) -> (usize, [u32; 4]) {
         for _ in 0..n {
             t += DT_US;
             let mut i = input(t, Some(report(t, arm, thr, Switch3::High)));
-            i.erpm = core::array::from_fn(|m| (cmd[m] > 0).then(|| (erpm_of(prior.predict(m, cmd[m], 15.0)), t - 500)));
+            i.erpm = core::array::from_fn(|m| (cmd[m] > 0).then(|| (erpm_of(prior.predict_rads(m, cmd[m], 15.0)), t - 500)));
             i.pack_v = Some(PackReading { pack_v: 15.0, t_us: t - 50_000 });
             if f.gate.armed() {
                 f.lifted = true;

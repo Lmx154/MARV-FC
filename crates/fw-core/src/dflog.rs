@@ -316,14 +316,14 @@ pub fn write_header(out: &mut [u8]) -> usize {
     at
 }
 
-pub fn encode_parm(out: &mut [u8], time_us: u64, name: &[u8], value: f32, default: f32) -> usize {
+pub fn encode_parm(out: &mut [u8], time_us: u64, name: &[u8], value_any: f32, default_any: f32) -> usize {
     let Some(mut w) = Writer::start(out, &PARM) else {
         return 0;
     };
     w.u64(time_us);
     w.text(name, 16);
-    w.f32(value);
-    w.f32(default);
+    w.f32(value_any);
+    w.f32(default_any);
     w.pos
 }
 
@@ -341,7 +341,7 @@ pub fn encode_imu(
     time_us: u64,
     inst: u8,
     gyro_rad_s: [f32; 3],
-    accel_m_s2: [f32; 3],
+    accel_mps2: [f32; 3],
     temp_c: f32,
 ) -> usize {
     let Some(mut w) = Writer::start(out, &IMU) else {
@@ -349,7 +349,7 @@ pub fn encode_imu(
     };
     w.u64(time_us);
     w.u8(inst);
-    for v in gyro_rad_s.into_iter().chain(accel_m_s2) {
+    for v in gyro_rad_s.into_iter().chain(accel_mps2) {
         w.f32(v);
     }
     w.f32(temp_c);
@@ -423,14 +423,14 @@ pub fn encode_gps(out: &mut [u8], time_us: u64, g: &Gps) -> usize {
     w.pos
 }
 
-pub fn encode_bat(out: &mut [u8], time_us: u64, inst: u8, volt: f32, curr: f32) -> usize {
+pub fn encode_bat(out: &mut [u8], time_us: u64, inst: u8, volt_v: f32, curr_a: f32) -> usize {
     let Some(mut w) = Writer::start(out, &BAT) else {
         return 0;
     };
     w.u64(time_us);
     w.u8(inst);
-    w.f32(volt);
-    w.f32(curr);
+    w.f32(volt_v);
+    w.f32(curr_a);
     w.pos
 }
 
@@ -502,7 +502,7 @@ pub fn encode_dsf(out: &mut [u8], time_us: u64, d: &Dsf) -> usize {
 pub fn encode_nav(
     out: &mut [u8],
     time_us: u64,
-    attitude: [f32; 4],
+    attitude_quat: [f32; 4],
     rates_rads: [f32; 3],
     valid: u8,
 ) -> usize {
@@ -510,7 +510,7 @@ pub fn encode_nav(
         return 0;
     };
     w.u64(time_us);
-    for v in attitude.into_iter().chain(rates_rads) {
+    for v in attitude_quat.into_iter().chain(rates_rads) {
         w.f32(v);
     }
     w.u8(valid);
@@ -521,7 +521,7 @@ pub fn encode_setp(
     out: &mut [u8],
     time_us: u64,
     kind: u8,
-    attitude: [f32; 4],
+    attitude_quat: [f32; 4],
     rates_rads: [f32; 3],
     thrust_n: f32,
 ) -> usize {
@@ -530,7 +530,7 @@ pub fn encode_setp(
     };
     w.u64(time_us);
     w.u8(kind);
-    for v in attitude.into_iter().chain(rates_rads) {
+    for v in attitude_quat.into_iter().chain(rates_rads) {
         w.f32(v);
     }
     w.f32(thrust_n);
@@ -641,12 +641,12 @@ pub fn encode_esc(
     w.pos
 }
 
-pub fn encode_rcs(out: &mut [u8], time_us: u64, sticks: [f32; 4], armed: bool) -> usize {
+pub fn encode_rcs(out: &mut [u8], time_us: u64, sticks_norm: [f32; 4], armed: bool) -> usize {
     let Some(mut w) = Writer::start(out, &RCS) else {
         return 0;
     };
     w.u64(time_us);
-    for v in sticks {
+    for v in sticks_norm {
         w.f32(v);
     }
     w.u8(u8::from(armed));
@@ -678,7 +678,7 @@ pub fn encode_gpa(
     let hacc_m = match (lat_std_mm, lon_std_mm) {
         (Some(lat), Some(lon)) => {
             let (lat, lon) = (lat as f32, lon as f32);
-            crate::calib::sqrt(lat * lat + lon * lon) / 1000.0
+            crate::calib::sqrt_any(lat * lat + lon * lon) / 1000.0
         }
         _ => f32::NAN,
     };
@@ -748,37 +748,37 @@ pub fn encode_rcl(out: &mut [u8], time_us: u64, d: &Rcl) -> usize {
 pub fn encode_lrn(
     out: &mut [u8],
     time_us: u64,
-    predicted: [f32; 4],
-    measured: [f32; 4],
+    predicted_rads: [f32; 4],
+    measured_rads: [f32; 4],
     top: [i16; 4],
     plateau: u8,
-    kf: f32,
-    volts: f32,
+    kf_n_per_rads2: f32,
+    volts_v: f32,
 ) -> usize {
     let Some(mut w) = Writer::start(out, &LRN) else {
         return 0;
     };
     w.u64(time_us);
-    for v in predicted.into_iter().chain(measured) {
+    for v in predicted_rads.into_iter().chain(measured_rads) {
         w.f32(v);
     }
     for v in top {
         w.i16(v);
     }
     w.u8(plateau);
-    w.f32(kf);
-    w.f32(volts);
+    w.f32(kf_n_per_rads2);
+    w.f32(volts_v);
     w.pos
 }
 
-pub fn encode_lrnm(out: &mut [u8], time_us: u64, motor: u8, knot: u8, theta: [f32; 6], weight: [u16; 6]) -> usize {
+pub fn encode_lrnm(out: &mut [u8], time_us: u64, motor: u8, knot: u8, theta_rads_per_v: [f32; 6], weight: [u16; 6]) -> usize {
     let Some(mut w) = Writer::start(out, &LRNM) else {
         return 0;
     };
     w.u64(time_us);
     w.u8(motor);
     w.u8(knot);
-    for (t, n) in theta.into_iter().zip(weight) {
+    for (t, n) in theta_rads_per_v.into_iter().zip(weight) {
         w.f32(t);
         w.u16(n);
     }
@@ -801,8 +801,8 @@ pub fn encode_nkf1(
     out: &mut [u8],
     time_us: u64,
     inst: u8,
-    attitude: [f32; 4],
-    velocity_ms: [f32; 3],
+    attitude_quat: [f32; 4],
+    velocity_mps: [f32; 3],
     position_m: [f32; 3],
     valid: u8,
 ) -> usize {
@@ -811,7 +811,7 @@ pub fn encode_nkf1(
     };
     w.u64(time_us);
     w.u8(inst);
-    for v in attitude.into_iter().chain(velocity_ms).chain(position_m) {
+    for v in attitude_quat.into_iter().chain(velocity_mps).chain(position_m) {
         w.f32(v);
     }
     w.u8(valid);
@@ -823,7 +823,7 @@ pub fn encode_nkf2(
     time_us: u64,
     inst: u8,
     gyro_bias_rads: [f32; 3],
-    accel_bias_ms2: [f32; 3],
+    accel_bias_mps2: [f32; 3],
     sigmas: [f32; 6],
 ) -> usize {
     let Some(mut w) = Writer::start(out, &NKF2) else {
@@ -831,7 +831,7 @@ pub fn encode_nkf2(
     };
     w.u64(time_us);
     w.u8(inst);
-    for v in gyro_bias_rads.into_iter().chain(accel_bias_ms2).chain(sigmas) {
+    for v in gyro_bias_rads.into_iter().chain(accel_bias_mps2).chain(sigmas) {
         w.f32(v);
     }
     w.pos
@@ -842,8 +842,8 @@ pub fn encode_nki(
     time_us: u64,
     inst: u8,
     src: u8,
-    inn: f32,
-    var: f32,
+    inn_meas: f32,
+    var_meas2: f32,
     ok: u8,
 ) -> usize {
     let Some(mut w) = Writer::start(out, &NKI) else {
@@ -852,8 +852,8 @@ pub fn encode_nki(
     w.u64(time_us);
     w.u8(inst);
     w.u8(src);
-    w.f32(inn);
-    w.f32(var);
+    w.f32(inn_meas);
+    w.f32(var_meas2);
     w.u8(ok);
     w.pos
 }
@@ -868,14 +868,14 @@ pub fn encode_mode(out: &mut [u8], time_us: u64, selected: u8, effective: u8) ->
     w.pos
 }
 
-pub fn encode_bfs(out: &mut [u8], time_us: u64, level: u8, action: u8, volts: f32, cells: u8) -> usize {
+pub fn encode_bfs(out: &mut [u8], time_us: u64, level: u8, action: u8, volts_v: f32, cells: u8) -> usize {
     let Some(mut w) = Writer::start(out, &BFS) else {
         return 0;
     };
     w.u64(time_us);
     w.u8(level);
     w.u8(action);
-    w.f32(volts);
+    w.f32(volts_v);
     w.u8(cells);
     w.pos
 }
@@ -884,14 +884,14 @@ pub fn encode_spn(
     out: &mut [u8],
     time_us: u64,
     position_m: [f32; 3],
-    velocity_ms: [f32; 3],
+    velocity_mps: [f32; 3],
     heading_rad: f32,
 ) -> usize {
     let Some(mut w) = Writer::start(out, &SPN) else {
         return 0;
     };
     w.u64(time_us);
-    for v in position_m.into_iter().chain(velocity_ms) {
+    for v in position_m.into_iter().chain(velocity_mps) {
         w.f32(v);
     }
     w.f32(heading_rad);

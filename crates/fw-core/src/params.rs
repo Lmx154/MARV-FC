@@ -50,17 +50,17 @@ impl ParamDef {
     pub const fn f32(
         name: &'static str,
         device: u8,
-        default: f32,
-        min: f32,
-        max: f32,
+        default_any: f32,
+        min_any: f32,
+        max_any: f32,
         apply: Apply,
     ) -> Self {
         Self {
             name,
             device,
-            default: ParamValue::F32(default),
-            min: ParamValue::F32(min),
-            max: ParamValue::F32(max),
+            default: ParamValue::F32(default_any),
+            min: ParamValue::F32(min_any),
+            max: ParamValue::F32(max_any),
             read_only: false,
             calibration: false,
             apply,
@@ -160,7 +160,7 @@ impl Candidate<'_> {
         }
     }
 
-    pub fn f32(&self, name: &str) -> Option<f32> {
+    pub fn f32_any(&self, name: &str) -> Option<f32> {
         match self.get(name)? {
             ParamValue::F32(v) => Some(v),
             ParamValue::I32(_) => None,
@@ -1006,9 +1006,9 @@ mod tests {
         fn probe(c: &Candidate<'_>) -> Result<(), &'static str> {
             assert_eq!(c.i32("IMU1_ODR"), Some(4000));
             assert_eq!(c.i32("IMU1_LPF"), Some(200));
-            assert_eq!(c.f32("IMU1_ODR"), None);
+            assert_eq!(c.f32_any("IMU1_ODR"), None);
             assert_eq!(c.i32("IMU1_GYR_OFFX"), None);
-            assert_eq!(c.f32("IMU1_GYR_OFFX"), Some(0.0));
+            assert_eq!(c.f32_any("IMU1_GYR_OFFX"), Some(0.0));
             assert_eq!(c.get("NOPE"), None);
             Err("probed")
         }

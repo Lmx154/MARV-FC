@@ -1,5 +1,5 @@
 
-use crate::eskf::ned_from_geo;
+use crate::eskf::ned_from_geo_m;
 use crate::gnc::GeoPoint;
 use crate::tuning::Tuning;
 use fw_core::mission::{GDN_TARGETS, GdnTargets};
@@ -128,7 +128,7 @@ impl LegGuidance {
         }
     }
 
-    pub fn enter(&mut self, position_m: [f32; 3], home: Home, origin: &GeoPoint, mission: &GdnTargets, start: u8, speed_ms: f32) -> bool {
+    pub fn enter(&mut self, position_m: [f32; 3], home: Home, origin: &GeoPoint, mission: &GdnTargets, start: u8, speed_mps: f32) -> bool {
         let [pn, pe, pd] = position_m;
         let count = usize::from(mission.count).min(GDN_TARGETS);
         let start = usize::from(start);
@@ -139,15 +139,15 @@ impl LegGuidance {
         }
         let mut d_prev = pd;
         for (dst, (&(lat_e7, lon_e7), &z)) in self.wp_ned_m.iter_mut().zip(mission.targets.iter().zip(mission.alts_m.iter())).take(count) {
-            let [n, e, _] = ned_from_geo(origin, &GeoPoint { lat_e7, lon_e7, alt_mm: origin.alt_mm });
+            let [n, e, _] = ned_from_geo_m(origin, &GeoPoint { lat_e7, lon_e7, alt_mm: origin.alt_mm });
             let d = home.d_m - z;
             let d = if d.is_finite() { d } else { d_prev };
             d_prev = d;
             *dst = [n, e, d];
         }
         self.count = count;
-        self.radius_m = Self::radius(mission.radius_m, speed_ms);
-        self.cruise_mps = Self::cruise(speed_ms);
+        self.radius_m = Self::radius(mission.radius_m, speed_mps);
+        self.cruise_mps = Self::cruise(speed_mps);
         self.home_ne = home.ne_m;
         self.idx = start;
         let [n, e, d] = self.waypoint(start);
@@ -157,7 +157,7 @@ impl LegGuidance {
         true
     }
 
-    pub fn enter_return(&mut self, position_m: [f32; 3], home: Home, return_m: f32, radius_m: f32, speed_ms: f32) -> bool {
+    pub fn enter_return(&mut self, position_m: [f32; 3], home: Home, return_m: f32, radius_m: f32, speed_mps: f32) -> bool {
         let [pn, pe, pd] = position_m;
         let finite = [pn, pe, pd, home.ne_m[0], home.ne_m[1], home.d_m].iter().all(|x| x.is_finite());
         if !finite {
@@ -166,8 +166,8 @@ impl LegGuidance {
         }
         let d_r = home.d_m - return_m;
         let d_r = if d_r.is_finite() { d_r.min(pd) } else { pd };
-        self.radius_m = Self::radius(radius_m, speed_ms);
-        self.cruise_mps = Self::cruise(speed_ms);
+        self.radius_m = Self::radius(radius_m, speed_mps);
+        self.cruise_mps = Self::cruise(speed_mps);
         self.home_ne = home.ne_m;
         self.line = Line::new([pn, pe], [pn, pe]);
         self.begin(pd, d_r);
@@ -333,14 +333,14 @@ impl LegGuidance {
         }
     }
 
-    fn radius(radius_m: f32, speed_ms: f32) -> f32 {
-        let cap = crate::hands_off::track_fault_m(speed_ms) - ARRIVAL_MARGIN_M;
+    fn radius(radius_m: f32, speed_mps: f32) -> f32 {
+        let cap = crate::hands_off::track_fault_m(speed_mps) - ARRIVAL_MARGIN_M;
         if radius_m.is_finite() { radius_m.min(cap).max(0.0) } else { 0.0 }
     }
 
     #[allow(clippy::manual_clamp, reason = "not `clamp`: flight-core code, no panic path")]
-    fn cruise(speed_ms: f32) -> f32 {
-        if speed_ms.is_finite() { speed_ms.max(0.0).min(LEG_SPEED_MAX_MPS) } else { 0.0 }
+    fn cruise(speed_mps: f32) -> f32 {
+        if speed_mps.is_finite() { speed_mps.max(0.0).min(LEG_SPEED_MAX_MPS) } else { 0.0 }
     }
 
     fn dist(a: [f32; 2], b: [f32; 2]) -> f32 {

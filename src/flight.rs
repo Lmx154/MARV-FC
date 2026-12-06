@@ -852,7 +852,7 @@ impl Stepper {
         if due {
             let last = core::array::from_fn::<_, LINES, _>(|m| l.last_sample(m));
             let plateau = (0..LINES).fold(0u8, |b, m| b | u8::from(l.plateau(m)) << m);
-            let (kf, volts) = (l.kf_hat(), self.flight.learn_volts().unwrap_or(0.0));
+            let (kf, volts) = (l.kf_hat_n_per_rads2(), self.flight.learn_v().unwrap_or(0.0));
             self.log.push_with(dflog::LRN.length.into(), |b| {
                 dflog::encode_lrn(
                     b,
@@ -869,14 +869,14 @@ impl Stepper {
         if !disarmed {
             return;
         }
-        let kf = l.kf_hat();
+        let kf = l.kf_hat_n_per_rads2();
         for m in 0..LINES {
             for k0 in [0usize, 6, 12] {
                 let Some(l) = self.flight.learner() else {
                     return;
                 };
-                let theta = core::array::from_fn(|j| l.theta(m).get(k0 + j).copied().unwrap_or(0.0));
-                let weight = core::array::from_fn(|j| l.weights(m).get(k0 + j).map_or(0, |w| (w + 0.5) as u16));
+                let theta = core::array::from_fn(|j| l.theta_rads_per_v(m).get(k0 + j).copied().unwrap_or(0.0));
+                let weight = core::array::from_fn(|j| l.weights_count(m).get(k0 + j).map_or(0, |w| (w + 0.5) as u16));
                 self.log.push_with(dflog::LRNM.length.into(), |b| {
                     dflog::encode_lrnm(b, out.t_us, m as u8, k0 as u8, theta, weight)
                 });

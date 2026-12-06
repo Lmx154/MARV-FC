@@ -1,5 +1,5 @@
 use crate::gnc::{Estimator, NavState, Sensors, Valid};
-use crate::quat::{cross, down_in_body, mul, normalise, pt1};
+use crate::quat::{cross_any, down_in_body_norm, mul_quat, normalise_quat, pt1_any};
 use crate::tuning::Tuning;
 use fw_core::calib::GRAVITY_MPS2;
 
@@ -56,13 +56,13 @@ impl Estimator for Mahony {
                 let [w0, w1, w2] = omega;
                 let hz = self.gyro_lpf_hz;
                 self.rates_rads = [
-                    pt1(r0, w0, dt, hz),
-                    pt1(r1, w1, dt, hz),
-                    pt1(r2, w2, dt, hz),
+                    pt1_any(r0, w0, dt, hz),
+                    pt1_any(r1, w1, dt, hz),
+                    pt1_any(r2, w2, dt, hz),
                 ];
                 let hz = self.accel_lpf_hz;
                 for (a, x) in self.accel_lpf_mps2.iter_mut().zip(f) {
-                    *a = pt1(*a, x, dt, hz);
+                    *a = pt1_any(*a, x, dt, hz);
                 }
             }
             None => {
@@ -80,24 +80,24 @@ impl Estimator for Mahony {
         if !self.tilt {
             let [dx, dy, dz] = d_meas;
             if accepted && dz > 0.0 {
-                self.q = normalise([1.0 + dz, dy, -dx, 0.0]);
+                self.q = normalise_quat([1.0 + dz, dy, -dx, 0.0]);
                 self.tilt = true;
             }
         } else {
             let e = if accepted {
-                cross(d_meas, down_in_body(self.q))
+                cross_any(d_meas, down_in_body_norm(self.q))
             } else {
                 [0.0; 3]
             };
             let kp = if self.armed { KP_ARMED_PER_S } else { KP_DISARMED_PER_S };
             let [wx, wy, wz] = omega;
             let [ex, ey, ez] = e;
-            let q_dot = mul(self.q, [0.0, wx + kp * ex, wy + kp * ey, wz + kp * ez]);
+            let q_dot = mul_quat(self.q, [0.0, wx + kp * ex, wy + kp * ey, wz + kp * ez]);
             let mut q = self.q;
             for (qi, di) in q.iter_mut().zip(q_dot) {
                 *qi += 0.5 * dt * di;
             }
-            q = normalise(q);
+            q = normalise_quat(q);
             if q[0] < 0.0 {
                 q = q.map(|v| -v);
             }
@@ -379,7 +379,7 @@ mod tests {
         let q = Mahony::new(&Tuning::DEFAULT).update(&sensors(0, [0.0; 3], f)).attitude_quat;
         assert_eq!(q[3], 0.0);
         assert!(q[0] > 0.0);
-        let down = down_in_body(q);
+        let down = down_in_body_norm(q);
         for (a, b) in down.iter().zip(d) {
             assert!((a - b).abs() < 1e-5, "{down:?} vs {d:?}");
         }
@@ -422,32 +422,32 @@ mod tests {
 
     #[test]
     fn the_quaternion_helpers_follow_their_stated_conventions() {
-        use crate::quat::conj;
+        use crate::quat::conj_quat;
         let (i, j, k) = ([0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]);
         let neg = |q: [f32; 4]| q.map(|v| -v);
-        assert_eq!(mul(i, j), k);
-        assert_eq!(mul(j, k), i);
-        assert_eq!(mul(k, i), j);
-        assert_eq!(mul(j, i), neg(k));
-        assert_eq!(mul(k, j), neg(i));
-        assert_eq!(mul(i, k), neg(j));
-        assert_eq!(conj([1.0, 2.0, 3.0, 4.0]), [1.0, -2.0, -3.0, -4.0]);
-        assert_eq!(normalise([0.0; 4]), [1.0, 0.0, 0.0, 0.0]);
-        assert_eq!(normalise([f32::NAN, 0.0, 0.0, 0.0]), [1.0, 0.0, 0.0, 0.0]);
-        assert_eq!(normalise([0.0, 0.0, 4.0, 0.0]), [0.0, 0.0, 1.0, 0.0]);
-        assert_eq!(cross([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]), [0.0, 0.0, 1.0]);
-        assert_eq!(cross([1.0, 2.0, 3.0], [4.0, 5.0, 6.0]), [-3.0, 6.0, -3.0]);
+        assert_eq!(mul_quat(i, j), k);
+        assert_eq!(mul_quat(j, k), i);
+        assert_eq!(mul_quat(k, i), j);
+        assert_eq!(mul_quat(j, i), neg(k));
+        assert_eq!(mul_quat(k, j), neg(i));
+        assert_eq!(mul_quat(i, k), neg(j));
+        assert_eq!(conj_quat([1.0, 2.0, 3.0, 4.0]), [1.0, -2.0, -3.0, -4.0]);
+        assert_eq!(normalise_quat([0.0; 4]), [1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(normalise_quat([f32::NAN, 0.0, 0.0, 0.0]), [1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(normalise_quat([0.0, 0.0, 4.0, 0.0]), [0.0, 0.0, 1.0, 0.0]);
+        assert_eq!(cross_any([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]), [0.0, 0.0, 1.0]);
+        assert_eq!(cross_any([1.0, 2.0, 3.0], [4.0, 5.0, 6.0]), [-3.0, 6.0, -3.0]);
         let half = 0.5f32.sqrt();
-        let down = down_in_body([half, half, 0.0, 0.0]);
+        let down = down_in_body_norm([half, half, 0.0, 0.0]);
         for (a, b) in down.iter().zip([0.0, 1.0, 0.0]) {
             assert!((a - b).abs() < 1e-6, "{down:?}");
         }
-        let pitched = down_in_body([half, 0.0, half, 0.0]);
+        let pitched = down_in_body_norm([half, 0.0, half, 0.0]);
         for (a, b) in pitched.iter().zip([-1.0, 0.0, 0.0]) {
             assert!((a - b).abs() < 1e-6, "{pitched:?}");
         }
         let hz = 10.0;
         let rc = 1.0 / (2.0 * std::f32::consts::PI * hz);
-        assert!((pt1(0.0, 1.0, rc, hz) - 0.5).abs() < 1e-6);
+        assert!((pt1_any(0.0, 1.0, rc, hz) - 0.5).abs() < 1e-6);
     }
 }

@@ -1,6 +1,6 @@
 
 use crate::gnc::{MotorLevels, NavState};
-use crate::quat::down_in_body;
+use crate::quat::down_in_body_norm;
 use crate::tuning::Tuning;
 use fw_core::calib::GRAVITY_MPS2;
 use fw_core::esc::LINES;
@@ -191,7 +191,7 @@ impl Gate {
                 }
             } else if !self.armed {
                 let thr_ok = r.sticks.throttle_norm <= self.arm_thr_max_norm;
-                let lean_ok = down_in_body(nav.attitude_quat)[2] >= self.cos_angle_max;
+                let lean_ok = down_in_body_norm(nav.attitude_quat)[2] >= self.cos_angle_max;
                 let restart = self.restart_ok(t_us);
                 let refused = if !self.seen_off {
                     None
@@ -277,8 +277,8 @@ impl Gate {
         }
     }
 
-    pub(crate) fn fall_step(&mut self, t_us: u64, f_ms2: [f32; 3]) {
-        let [x, y, z] = f_ms2;
+    pub(crate) fn fall_step(&mut self, t_us: u64, f_mps2: [f32; 3]) {
+        let [x, y, z] = f_mps2;
         let f = libm::sqrtf(x * x + y * y + z * z);
         self.f_ms2_at = Some((t_us, f));
         #[cfg(test)]
@@ -758,7 +758,7 @@ mod tests {
             let latch = model.latch(f.t, norm);
             let normal = f.rc.is_some_and(|r| {
                 r.sticks.throttle_norm <= Tuning::DEFAULT.arm_thr_max_norm
-                    && down_in_body(air.attitude_quat)[2] >= libm::cosf(Tuning::DEFAULT.angle_max_rad)
+                    && down_in_body_norm(air.attitude_quat)[2] >= libm::cosf(Tuning::DEFAULT.angle_max_rad)
             });
             let gap = gate.last_step_us.is_some_and(|l| f.t - l > FLIGHT_GAP_DISARM_US);
             let edge = !gate.armed() && gate.seen_off && !gap && f.rc.is_some_and(|r| r.arm);
@@ -845,7 +845,7 @@ mod tests {
                         && r.sticks.throttle_norm <= self.arm_thr_max_norm
                         && nav.valid.tilt
                         && nav.valid.rates
-                        && down_in_body(nav.attitude_quat)[2] >= self.cos_angle_max
+                        && down_in_body_norm(nav.attitude_quat)[2] >= self.cos_angle_max
                         && levels.is_some();
                     if ready && self.handshake.try_arm() {
                         self.armed = true;

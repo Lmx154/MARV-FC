@@ -114,11 +114,11 @@ fn averaging(x: i32) -> Option<Averaging> {
     })
 }
 
-pub fn settings_to_config(rate: Option<f32>, avg: Option<i32>) -> Result<Config, &'static str> {
-    let rate = rate.ok_or(MISSING)?;
+pub fn settings_to_config(rate_hz: Option<f32>, avg: Option<i32>) -> Result<Config, &'static str> {
+    let rate_hz = rate_hz.ok_or(MISSING)?;
     let odr = RATES
         .iter()
-        .find_map(|Rate { rate_hz: hz, odr: code }| (*hz == rate).then_some(*code))
+        .find_map(|Rate { rate_hz: hz, odr: code }| (*hz == rate_hz).then_some(*code))
         .ok_or(BAD_RATE)?;
     let avg = averaging(avg.ok_or(MISSING)?).ok_or(BAD_AVG)?;
     let config = Config::new().with_odr(odr).with_averaging(avg);
@@ -130,7 +130,7 @@ pub fn settings_to_config(rate: Option<f32>, avg: Option<i32>) -> Result<Config,
 }
 
 pub fn validate(candidate: &Candidate<'_>) -> Result<(), &'static str> {
-    settings_to_config(candidate.f32(ODR_HZ), candidate.i32(AVG)).map(|_| ())
+    settings_to_config(candidate.f32_any(ODR_HZ), candidate.i32(AVG)).map(|_| ())
 }
 
 pub fn period_us(odr: OutputDataRate) -> u32 {
@@ -152,7 +152,7 @@ impl Calibration {
     };
 }
 
-pub fn apply(raw_ut: [f32; 3], cal: &Calibration) -> [f32; 3] {
+pub fn apply_ut(raw_ut: [f32; 3], cal: &Calibration) -> [f32; 3] {
     let [rx, ry, rz] = raw_ut;
     let [ox, oy, oz] = cal.offsets_ut;
     let [xx, yy, zz] = cal.diag_ratio;
@@ -405,11 +405,11 @@ mod tests {
     #[test]
     fn offsets_are_subtracted_per_axis() {
         assert_eq!(
-            apply([30.0, -10.0, 40.0], &offsets([10.0, -5.0, 0.0])),
+            apply_ut([30.0, -10.0, 40.0], &offsets([10.0, -5.0, 0.0])),
             [20.0, -5.0, 40.0]
         );
         assert_eq!(
-            apply([1.5, 2.5, 3.5], &offsets([0.0; 3])),
+            apply_ut([1.5, 2.5, 3.5], &offsets([0.0; 3])),
             [1.5, 2.5, 3.5]
         );
     }
@@ -443,7 +443,7 @@ mod tests {
             let r = [pick(400.0), pick(400.0), pick(400.0)];
             let o = [pick(200.0), pick(200.0), pick(200.0)];
             let old = sample_minus_offset_per_axis(r, o);
-            let new = apply(r, &offsets(o));
+            let new = apply_ut(r, &offsets(o));
             for i in 0..3 {
                 if old[i].to_bits() == (-0.0f32).to_bits() {
                     neg_zero += 1;
@@ -454,7 +454,7 @@ mod tests {
             }
         }
         assert!(neg_zero > 0, "the -0.0 case was exercised");
-        let new = apply([-0.0, 1.0, 0.0], &offsets([0.0; 3]));
+        let new = apply_ut([-0.0, 1.0, 0.0], &offsets([0.0; 3]));
         assert_eq!(new[0].to_bits(), 0.0f32.to_bits());
         assert_eq!(sample_minus_offset_per_axis([-0.0, 1.0, 0.0], [0.0; 3])[0].to_bits(), (-0.0f32).to_bits());
     }
@@ -470,7 +470,7 @@ mod tests {
         let d = [r[0] - cal.offsets_ut[0], r[1] - cal.offsets_ut[1], r[2] - cal.offsets_ut[2]];
         assert_eq!(d.map(f32::to_bits), [0x420A_CCCD, 0x3F73_3330, 0x4212_0000]);
         assert_eq!(
-            apply(r, &cal).map(f32::to_bits),
+            apply_ut(r, &cal).map(f32::to_bits),
             [0x420C_C000, 0x4088_3333, 0x41D7_9666]
         );
     }
@@ -601,14 +601,14 @@ mod tests {
         assert!(reference.iter().zip(CENTRE).all(|(a, b)| (a - b).abs() < 0.5));
         for cal in &in_force {
             let fed = |r: [f32; 3]| {
-                let _published = apply(r, cal);
+                let _published = apply_ut(r, cal);
                 r
             };
             assert_eq!(run(&fed), reference, "{cal:?}");
         }
         let cal = in_force[2];
         let undone = run(&|r| {
-            let m = apply(r, &cal);
+            let m = apply_ut(r, &cal);
             [
                 m[0] + cal.offsets_ut[0],
                 m[1] + cal.offsets_ut[1],
@@ -628,9 +628,9 @@ mod tests {
             diag_ratio: [2.0, 3.0, 4.0],
             odiag_ratio: [0.5, 0.25, 0.125],
         };
-        assert_eq!(apply([1.0, 0.0, 0.0], &cal), [2.0, 0.5, 0.25]);
-        assert_eq!(apply([0.0, 1.0, 0.0], &cal), [0.5, 3.0, 0.125]);
-        assert_eq!(apply([0.0, 0.0, 1.0], &cal), [0.25, 0.125, 4.0]);
+        assert_eq!(apply_ut([1.0, 0.0, 0.0], &cal), [2.0, 0.5, 0.25]);
+        assert_eq!(apply_ut([0.0, 1.0, 0.0], &cal), [0.5, 3.0, 0.125]);
+        assert_eq!(apply_ut([0.0, 0.0, 1.0], &cal), [0.25, 0.125, 4.0]);
     }
 
     #[test]

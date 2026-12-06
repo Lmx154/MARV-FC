@@ -219,9 +219,9 @@ pub trait Controller {
         limited: &Saturation,
     ) -> Result<ThrustTorque, Refused>;
     fn reset(&mut self);
-    fn set_speed_limit_xy(&mut self, _ms: f32) {}
+    fn set_speed_limit_xy(&mut self, _speed_mps: f32) {}
     fn set_gains(&mut self, _gains: &Gains) {}
-    fn attitude_setpoint(&self) -> [f32; 4] {
+    fn attitude_setpoint_quat(&self) -> [f32; 4] {
         [0.0; 4]
     }
     fn set_rotor_hz(&mut self, _f1_hz: [Option<f32>; LINES], _on: bool) {}

@@ -13,12 +13,12 @@ pub const D_MAX_M: f32 = 10.0;
 
 pub const SPEED_XY_CAP_MPS: f32 = Tuning::DEFAULT.pilot_speed_xy_mps;
 
-pub fn speed_limit_xy_ms(in_force_ms: f32) -> f32 {
-    in_force_ms.min(SPEED_XY_CAP_MPS)
+pub fn speed_limit_xy_mps(in_force_mps: f32) -> f32 {
+    in_force_mps.min(SPEED_XY_CAP_MPS)
 }
 
-pub fn track_fault_m(in_force_ms: f32) -> f32 {
-    D_MAX_M - speed_limit_xy_ms(in_force_ms) * (TIER_DEBOUNCE_US as f32 / 1e6)
+pub fn track_fault_m(in_force_mps: f32) -> f32 {
+    D_MAX_M - speed_limit_xy_mps(in_force_mps) * (TIER_DEBOUNCE_US as f32 / 1e6)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -488,7 +488,7 @@ impl HandsOff {
             arm_off_holds: self.mavlink_flight() && hands_off && i.crsf.is_some_and(|r| !r.arm && r.mission),
             disarm: self.state == State::Stop && was != State::Stop && i.armed,
             speed_limit_xy_mps: if hands_off {
-                speed_limit_xy_ms(i.speed_xy_mps)
+                speed_limit_xy_mps(i.speed_xy_mps)
             } else {
                 i.speed_xy_mps
             },
@@ -3268,7 +3268,7 @@ mod tests {
     #[test]
     fn h13_x_and_the_speed_limit_follow_the_speed_in_force_capped_at_5() {
         for (v, x, v_ho) in [(3.0f32, 7.0f32, 3.0f32), (5.0, 5.0, 5.0), (20.0, 5.0, 5.0)] {
-            assert_eq!((track_fault_m(v), speed_limit_xy_ms(v)), (x, v_ho), "{v}");
+            assert_eq!((track_fault_m(v), speed_limit_xy_mps(v)), (x, v_ho), "{v}");
             let rigs: [(&str, fn() -> Rig, f32); 7] = [
                 ("pilot", Rig::pilot, v),
                 ("hold", Rig::hold, v_ho),

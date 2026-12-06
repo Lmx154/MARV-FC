@@ -386,8 +386,8 @@ impl MissionService {
         }
     }
 
-    pub fn set_limits(&mut self, alt_min: f32, alt_max: f32) {
-        self.limits = (alt_min, alt_max);
+    pub fn set_limits(&mut self, alt_min_m: f32, alt_max_m: f32) {
+        self.limits = (alt_min_m, alt_max_m);
     }
 
     pub fn items(&self) -> &[Item] {

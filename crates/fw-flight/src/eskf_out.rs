@@ -3,10 +3,10 @@
 use crate::eskf::{Eskf, EskfN, Reset};
 #[cfg(test)]
 use crate::eskf::EskfZ;
-use crate::eskf_n0::{self as n0, Nominal, rotation};
+use crate::eskf_n0::{self as n0, Nominal, rotation_norm};
 use crate::gnc::{Estimator, GeoPoint, NavState, Sensors};
 use crate::mahony::DT_MAX_US;
-use crate::quat::{conj, mul, normalise, pt1};
+use crate::quat::{conj_quat, mul_quat, normalise_quat, pt1_any};
 use crate::tuning::Tuning;
 use libm::sqrtf;
 
@@ -226,7 +226,7 @@ impl Predictor {
         let Some(e) = self.take(t_e) else {
             return;
         };
-        let mut dq = normalise(mul(q_h, conj(e.q)));
+        let mut dq = normalise_quat(mul_quat(q_h, conj_quat(e.q)));
         if dq[0] < 0.0 {
             dq = dq.map(|x| -x);
         }
@@ -283,9 +283,9 @@ impl Predictor {
         let rot = |q: [f32; 4]| {
             #[cfg(test)]
             if RESET_BODY_SIDE.get() {
-                return normalise(mul(q, r.dq_quat));
+                return normalise_quat(mul_quat(q, r.dq_quat));
             }
-            normalise(mul(r.dq_quat, q))
+            normalise_quat(mul_quat(r.dq_quat, q))
         };
         #[cfg(test)]
         let dv_term = if RESET_NO_DV_TERM.get() { 0.0 } else { 1.0 };
@@ -319,7 +319,7 @@ impl Predictor {
             });
             self.reset_older = self.reset_older.wrapping_add(older);
         }
-        let m = rotation(&r.dq_quat);
+        let m = rotation_norm(&r.dq_quat);
         let c = self.rate_corr;
         self.rate_corr = core::array::from_fn(|i| m[i][0] * c[0] + m[i][1] * c[1] + m[i][2] * c[2]);
         Moved {
@@ -351,7 +351,7 @@ impl Predictor {
         let body = SLEW_BODY.get();
         #[cfg(not(test))]
         let body = false;
-        self.nom.q_quat = if body { normalise(mul(self.nom.q_quat, slew)) } else { normalise(mul(slew, self.nom.q_quat)) };
+        self.nom.q_quat = if body { normalise_quat(mul_quat(self.nom.q_quat, slew)) } else { normalise_quat(mul_quat(slew, self.nom.q_quat)) };
         self.t_us = now;
         self.since_push_us += dt_us;
         if self.since_push_us >= self.g.predict_us {
@@ -411,7 +411,7 @@ impl<'a> EskfSteer<'a> {
 impl EskfSteer<'_> {
     pub(crate) fn inject_tilt(&mut self, rad: f32) {
         let inj = [libm::cosf(0.5 * rad), libm::sinf(0.5 * rad), 0.0, 0.0];
-        self.out.nom.q_quat = normalise(mul(inj, self.out.nom.q_quat));
+        self.out.nom.q_quat = normalise_quat(mul_quat(inj, self.out.nom.q_quat));
     }
 }
 
@@ -443,7 +443,7 @@ impl Estimator for EskfSteer<'_> {
                     let dt = now.saturating_sub(prev).min(DT_MAX_US) as f32 * 1e-6;
                     let hz = o.g.gyro_lpf_hz;
                     let [a, b, c] = o.rates_lpf;
-                    [pt1(a, r.gyro_rads[0], dt, hz), pt1(b, r.gyro_rads[1], dt, hz), pt1(c, r.gyro_rads[2], dt, hz)]
+                    [pt1_any(a, r.gyro_rads[0], dt, hz), pt1_any(b, r.gyro_rads[1], dt, hz), pt1_any(c, r.gyro_rads[2], dt, hz)]
                 }
                 None => r.gyro_rads,
             };
@@ -568,18 +568,18 @@ steer_mix_estimator!(1);
 
 #[cfg(feature = "sim-fault")]
 impl EskfSteer<'_> {
-    pub fn sim_rotate_yaw(&mut self, dpsi: f32) {
-        self.core.sim_rotate_yaw(dpsi);
-        let turn = [libm::cosf(0.5 * dpsi), 0.0, 0.0, libm::sinf(0.5 * dpsi)];
-        self.out.nom.q_quat = normalise(mul(turn, self.out.nom.q_quat));
-        self.out.buf.for_each(|e| e.q = normalise(mul(turn, e.q)));
+    pub fn sim_rotate_yaw(&mut self, dpsi_rad: f32) {
+        self.core.sim_rotate_yaw(dpsi_rad);
+        let turn = [libm::cosf(0.5 * dpsi_rad), 0.0, 0.0, libm::sinf(0.5 * dpsi_rad)];
+        self.out.nom.q_quat = normalise_quat(mul_quat(turn, self.out.nom.q_quat));
+        self.out.buf.for_each(|e| e.q = normalise_quat(mul_quat(turn, e.q)));
     }
 }
 
 #[cfg(feature = "sim-fault")]
 impl<const RV: usize> SteerMix<'_, RV> {
-    pub fn sim_rotate_yaw(&mut self, dpsi: f32) {
-        self.h.sim_rotate_yaw(dpsi);
+    pub fn sim_rotate_yaw(&mut self, dpsi_rad: f32) {
+        self.h.sim_rotate_yaw(dpsi_rad);
     }
 }
 
@@ -838,7 +838,7 @@ mod tests {
     }
 
     fn tilt_diff(a: [f32; 4], b: [f32; 4]) -> f64 {
-        let (x, y) = (crate::quat::down_in_body(a).map(f64::from), crate::quat::down_in_body(b).map(f64::from));
+        let (x, y) = (crate::quat::down_in_body_norm(a).map(f64::from), crate::quat::down_in_body_norm(b).map(f64::from));
         let c = (x[0] * y[0] + x[1] * y[1] + x[2] * y[2]).clamp(-1.0, 1.0);
         c.acos()
     }
@@ -899,7 +899,7 @@ mod tests {
     }
 
     fn truth_p(steer: &EskfSteer, w: &World) -> [f64; 3] {
-        let off = steer.origin().map_or([0.0; 3], |o| crate::eskf::ned_from_geo(&crate::eskf::tests::ORIGIN, &o).map(f64::from));
+        let off = steer.origin().map_or([0.0; 3], |o| crate::eskf::ned_from_geo_m(&crate::eskf::tests::ORIGIN, &o).map(f64::from));
         [w.p[0] - off[0], w.p[1] - off[1], w.p[2]]
     }
 
@@ -1058,7 +1058,7 @@ mod tests {
         frozen(t, secs, |st, inject| {
             if inject {
                 let inj = [(0.5 * theta).cos() as f32, (0.5 * theta).sin() as f32, 0.0, 0.0];
-                st.out.nom.q_quat = normalise(mul(inj, st.out.nom.q_quat));
+                st.out.nom.q_quat = normalise_quat(mul_quat(inj, st.out.nom.q_quat));
                 let h = st.core().nominal().0;
                 m_eps = err_vec(st.out.nom.q_quat, h)[0];
                 hist.extend(std::iter::repeat_n(0.0, st.out.buf.len));
@@ -1252,7 +1252,7 @@ mod tests {
     }
 
     fn yaw64(q: [f32; 4]) -> f64 {
-        let r = rotation(&q);
+        let r = rotation_norm(&q);
         f64::from(r[1][0]).atan2(f64::from(r[0][0]))
     }
 
@@ -1265,7 +1265,7 @@ mod tests {
         let (live, q0, t0) = (steer.out.live, steer.out.nom.q_quat, steer.out.t_us);
         let nav = steer.update(s);
         if let (true, true, Some(r)) = (live, steer.out.live, steer.core().last_reset()) {
-            let d = |q: [f32; 4]| crate::quat::down_in_body(q).map(f64::from);
+            let d = |q: [f32; 4]| crate::quat::down_in_body_norm(q).map(f64::from);
             let (d0, d1) = (d(q0), d(steer.out.nom.q_quat));
             let tilt_step = (0..3).map(|i| (d1[i] - d0[i]).powi(2)).sum::<f64>().sqrt();
             let dt = s.imu1.t_us.saturating_sub(t0).min(DT_MAX_US) as f64 * 1e-6;
@@ -1558,7 +1558,7 @@ mod tests {
         assert!(x.iter().zip(&y).all(|(a, b)| a.0 == b.0));
         let pre = d.iter().rev().find(|(k, _)| *k <= k_r).unwrap();
         let post = d.iter().find(|(k, _)| *k > k_r + 360).unwrap();
-        let m = rotation(&r.dq_quat);
+        let m = rotation_norm(&r.dq_quat);
         let rot = |v: [f64; 3]| -> [f64; 3] { core::array::from_fn(|i| (0..3).map(|j| f64::from(m[i][j]) * v[j]).sum()) };
         let n = |v: [f64; 3]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
         let ang = |a: [f64; 3], b: [f64; 3]| ((a[0] * b[0] + a[1] * b[1] + a[2] * b[2]) / (n(a) * n(b))).clamp(-1.0, 1.0).acos().to_degrees();

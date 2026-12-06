@@ -1,6 +1,6 @@
 use crate::gnc::{Estimator, NavSigma, NavState, Sensors};
 use crate::mahony::{DT_MAX_US, Mahony};
-use crate::quat::down_in_body;
+use crate::quat::down_in_body_norm;
 use crate::tuning::Tuning;
 use fw_core::calib::GRAVITY_MPS2;
 use fw_core::sample::BaroSample;
@@ -67,11 +67,11 @@ impl VertKf {
         }
     }
 
-    pub fn bias_d(&self) -> f32 {
+    pub fn bias_d_mps2(&self) -> f32 {
         self.x_d_vd_bd[2]
     }
 
-    pub fn bias_d_sigma(&self) -> f32 {
+    pub fn bias_d_sigma_mps2(&self) -> f32 {
         libm::sqrtf(self.p[2][2])
     }
 
@@ -155,7 +155,7 @@ impl VertKf {
         let dt_us = t_us.saturating_sub(self.t_prev_us).min(DT_MAX_US);
         self.t_prev_us = t_us;
         let dt = dt_us as f32 * 1e-6;
-        let down = down_in_body(q);
+        let down = down_in_body_norm(q);
         let f_d: f32 = down.iter().zip(f).map(|(d, v)| d * v).sum();
         let [d, vd, bd] = self.x_d_vd_bd;
         let a_d = f_d + GRAVITY_MPS2 - bd;
@@ -688,8 +688,8 @@ mod tests {
         assert_eq!(v.p[0][0], sigma2);
         assert_eq!(v.p[1][1], t.nav_p0_vel_mps * t.nav_p0_vel_mps);
         assert_eq!(v.p[2][2], t.nav_p0_ba_mps2 * t.nav_p0_ba_mps2);
-        assert_eq!(v.bias_d(), 0.0);
-        assert!((v.bias_d_sigma() - t.nav_p0_ba_mps2).abs() < 1e-6);
+        assert_eq!(v.bias_d_mps2(), 0.0);
+        assert!((v.bias_d_sigma_mps2() - t.nav_p0_ba_mps2).abs() < 1e-6);
     }
 
     #[test]

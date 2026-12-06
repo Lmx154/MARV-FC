@@ -39,11 +39,11 @@ pub struct LiveMap {
 pub struct Prior(pub [f32; KNOTS]);
 
 impl Prior {
-    pub fn from_line(a: f32, b: f32) -> Prior {
+    pub fn from_line(a_rads: f32, b_rads: f32) -> Prior {
         let mut k = [0.0; KNOTS];
         for (i, v) in k.iter_mut().enumerate() {
             let level = (i as u16 * KNOT_STEP) as f32;
-            let line = (a + b * level) / CARD_LINE_V;
+            let line = (a_rads + b_rads * level) / CARD_LINE_V;
             *v = if (i as u16 * KNOT_STEP) <= PRIOR_KNEE_LEVEL {
                 line
             } else {
@@ -116,7 +116,7 @@ pub struct Learner {
 }
 
 impl Learner {
-    pub fn new(prior: Prior, kf_card: f32, mg_n: f32) -> Learner {
+    pub fn new(prior: Prior, kf_card_n_per_rads2: f32, mg_n: f32) -> Learner {
         let m = Motor {
             theta: prior.0,
             w: [0.0; KNOTS],
@@ -131,9 +131,9 @@ impl Learner {
             hist_c: [[0; 4]; HIST],
             hist_n: 0,
             hist_head: 0,
-            kf_card,
+            kf_card: kf_card_n_per_rads2,
             mg_n,
-            kf_hat: kf_card,
+            kf_hat: kf_card_n_per_rads2,
             last_t_us: None,
             learned: [0; 4],
         }
@@ -143,22 +143,22 @@ impl Learner {
         &self.prior
     }
 
-    pub fn theta(&self, m: usize) -> &[f32; KNOTS] {
+    pub fn theta_rads_per_v(&self, m: usize) -> &[f32; KNOTS] {
         &self.m[m].theta
     }
 
-    pub fn weights(&self, m: usize) -> &[f32; KNOTS] {
+    pub fn weights_count(&self, m: usize) -> &[f32; KNOTS] {
         &self.m[m].w
     }
 
-    pub fn theta_at(&self, m: usize, level: u16) -> f32 {
+    pub fn theta_at_rads_per_v(&self, m: usize, level: u16) -> f32 {
         let (k, a) = hat(level);
         let t = &self.m[m].theta;
         (1.0 - a) * t[k] + a * t[k + 1]
     }
 
-    pub fn predict(&self, m: usize, level: u16, volts: f32) -> f32 {
-        volts * self.theta_at(m, level)
+    pub fn predict_rads(&self, m: usize, level: u16, volts_v: f32) -> f32 {
+        volts_v * self.theta_at_rads_per_v(m, level)
     }
 
     pub fn covered(&self, m: usize, k: usize) -> bool {
@@ -182,7 +182,7 @@ impl Learner {
         (0..KNOTS).rev().find(|&k| self.covered(m, k)).map(|k| k as u16 * KNOT_STEP)
     }
 
-    pub fn kf_hat(&self) -> f32 {
+    pub fn kf_hat_n_per_rads2(&self) -> f32 {
         self.kf_hat
     }
 
@@ -190,16 +190,16 @@ impl Learner {
         LiveMap { theta_rads_per_v: self.m.map(|mo| mo.theta), w_count: self.m.map(|mo| mo.w), kf_n_per_rads2: self.kf_hat }
     }
 
-    pub fn start_knot(&mut self, m: usize, k: usize, theta: f32, w: f32) {
-        self.m[m].theta[k] = theta;
-        self.m[m].w[k] = w;
+    pub fn start_knot(&mut self, m: usize, k: usize, theta_rads_per_v: f32, w_count: f32) {
+        self.m[m].theta[k] = theta_rads_per_v;
+        self.m[m].w[k] = w_count;
     }
 
-    pub fn start_kf(&mut self, kf: f32) {
-        self.kf_hat = kf;
+    pub fn start_kf(&mut self, kf_n_per_rads2: f32) {
+        self.kf_hat = kf_n_per_rads2;
     }
 
-    pub fn kf_card(&self) -> f32 {
+    pub fn kf_card_n_per_rads2(&self) -> f32 {
         self.kf_card
     }
 
@@ -225,7 +225,7 @@ impl Learner {
         n > 0 && sum / n as f32 > FAULT_FRAC
     }
 
-    pub fn adopted(&self, m: usize) -> [f32; KNOTS] {
+    pub fn adopted_rads_per_v(&self, m: usize) -> [f32; KNOTS] {
         if self.fault(m) { self.prior.0 } else { self.m[m].theta }
     }
 
@@ -263,7 +263,7 @@ impl Learner {
                 self.m[m].short_since = None;
                 continue;
             }
-            let pred = self.predict(m, c, inp.pack_v);
+            let pred = self.predict_rads(m, c, inp.pack_v);
             let ratio = inp.omega_rads[m] / pred;
             if !(MIN_RATIO..=MAX_RATIO).contains(&ratio) {
                 self.m[m].short_since = None;
@@ -359,7 +359,7 @@ mod tests {
     }
 
     fn inp(t_us: u64, level: u16, ratio: f32, volts: f32) -> Inputs {
-        let w = ratio * volts * Learner::new(prior(), 1.0, 1.0).theta_at(0, level);
+        let w = ratio * volts * Learner::new(prior(), 1.0, 1.0).theta_at_rads_per_v(0, level);
         Inputs {
             t_us,
             cmd: [level; 4],
@@ -424,7 +424,7 @@ mod tests {
         let t = run(&mut l, 0, 100, |t| inp(t, 500, 1.1, 15.0));
         run(&mut l, t, 400, |t| inp(t, 500, 1.1, 16.0));
         let want = 1.1 * prior().0[4];
-        assert!((l.theta(0)[4] - want).abs() < 0.01 * want, "{} vs {want}", l.theta(0)[4]);
+        assert!((l.theta_rads_per_v(0)[4] - want).abs() < 0.01 * want, "{} vs {want}", l.theta_rads_per_v(0)[4]);
         assert!(l.covered(0, 4));
         assert_eq!(l.highest_covered_level(0), Some(500));
         assert!(!l.covered(0, 5));
@@ -434,22 +434,22 @@ mod tests {
     fn untouched_knots_keep_what_they_learned() {
         let mut l = learner();
         let t = run(&mut l, 0, 300, |t| inp(t, 500, 1.1, 15.0));
-        let before = l.theta(0)[4];
-        let w = l.weights(0)[4];
+        let before = l.theta_rads_per_v(0)[4];
+        let w = l.weights_count(0)[4];
         run(&mut l, t, 8000, |t| inp(t, 250, 1.0, 15.0));
-        assert_eq!(l.theta(0)[4], before);
-        assert_eq!(l.weights(0)[4], w);
+        assert_eq!(l.theta_rads_per_v(0)[4], before);
+        assert_eq!(l.weights_count(0)[4], w);
     }
 
     #[test]
     fn weight_is_capped_and_the_map_can_adapt() {
         let mut l = learner();
         let t = run(&mut l, 0, 20000, |t| inp(t, 500, 1.1, 15.0));
-        let w = l.weights(0)[4];
+        let w = l.weights_count(0)[4];
         assert!(w <= W_CAP_COUNT + 1.0 && w > 0.95 * W_CAP_COUNT, "{w}");
         run(&mut l, t, 20000, |t| inp(t, 500, 1.0, 15.0));
         let want = prior().0[4];
-        assert!((l.theta(0)[4] - want).abs() < 0.02 * want, "{} vs {want}", l.theta(0)[4]);
+        assert!((l.theta_rads_per_v(0)[4] - want).abs() < 0.02 * want, "{} vs {want}", l.theta_rads_per_v(0)[4]);
     }
 
     #[test]
@@ -519,10 +519,10 @@ mod tests {
     fn theta_is_clamped_to_the_prior_band() {
         let mut l = learner();
         run(&mut l, 0, 2000, |t| inp(t, 250, 1.4, 15.0));
-        assert!((l.theta(0)[2] - 1.15 * prior().0[2]).abs() < 1e-3);
+        assert!((l.theta_rads_per_v(0)[2] - 1.15 * prior().0[2]).abs() < 1e-3);
         let mut l = learner();
         run(&mut l, 0, 2000, |t| inp(t, 250, 0.6, 15.0));
-        assert!((l.theta(0)[2] - 0.7 * prior().0[2]).abs() < 1e-3);
+        assert!((l.theta_rads_per_v(0)[2] - 0.7 * prior().0[2]).abs() < 1e-3);
     }
 
     #[test]
@@ -531,7 +531,7 @@ mod tests {
         let t = run(&mut l, 0, 3000, |t| inp(t, 375, 0.75, 15.0));
         let t = run(&mut l, t, 3000, |t| inp(t, 375, 1.4, 15.0));
         let _ = t;
-        let th = l.theta(0);
+        let th = l.theta_rads_per_v(0);
         assert!(th.windows(2).all(|w| w[1] >= w[0] - 1e-6), "{th:?}");
         assert!(th[3] <= th[4] + 1e-6);
     }
@@ -549,8 +549,8 @@ mod tests {
         }
         assert!(l.fault(3));
         assert!(!l.fault(0));
-        assert_eq!(l.adopted(3), l.prior().0);
-        assert_eq!(l.adopted(0), *l.theta(0));
+        assert_eq!(l.adopted_rads_per_v(3), l.prior().0);
+        assert_eq!(l.adopted_rads_per_v(0), *l.theta_rads_per_v(0));
         let mut l = learner();
         run(&mut l, 0, 1000, |t| inp(t, 500, 1.05, 15.0));
         assert!((0..4).all(|m| !l.fault(m)));
@@ -735,7 +735,7 @@ mod tests {
             l.update(&i);
             t += 5_000;
         }
-        assert!((l.kf_hat() - 1.05 * kf).abs() < 0.01 * kf, "{}", l.kf_hat());
+        assert!((l.kf_hat_n_per_rads2() - 1.05 * kf).abs() < 0.01 * kf, "{}", l.kf_hat_n_per_rads2());
         let mut l = Learner::new(prior(), kf, 8.966);
         let w = libm::sqrtf(8.966 / (1.3 * kf) / 4.0);
         let mut t = 0;
@@ -745,7 +745,7 @@ mod tests {
             l.update(&i);
             t += 5_000;
         }
-        assert!((l.kf_hat() - 1.12 * kf).abs() < 1e-3 * kf);
+        assert!((l.kf_hat_n_per_rads2() - 1.12 * kf).abs() < 1e-3 * kf);
         let mut l = Learner::new(prior(), kf, 8.966);
         let mut t = 0;
         for _ in 0..2000 {
@@ -755,7 +755,7 @@ mod tests {
             l.update(&i);
             t += 5_000;
         }
-        assert_eq!(l.kf_hat(), kf);
+        assert_eq!(l.kf_hat_n_per_rads2(), kf);
     }
 
     #[test]

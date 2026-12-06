@@ -19,7 +19,7 @@ fn handshake() -> &'static Handshake {
 }
 
 pub(super) fn geo(n: f32, e: f32) -> (i32, i32) {
-    let probe = ned_from_geo(&ORIGIN, &GeoPoint { lat_e7: ORIGIN.lat_e7 + 100_000, lon_e7: ORIGIN.lon_e7 + 100_000, alt_mm: ORIGIN.alt_mm });
+    let probe = ned_from_geo_m(&ORIGIN, &GeoPoint { lat_e7: ORIGIN.lat_e7 + 100_000, lon_e7: ORIGIN.lon_e7 + 100_000, alt_mm: ORIGIN.alt_mm });
     let (kn, ke) = (probe[0] / 100_000.0, probe[1] / 100_000.0);
     (ORIGIN.lat_e7 + libm::roundf(n / kn) as i32, ORIGIN.lon_e7 + libm::roundf(e / ke) as i32)
 }
@@ -224,7 +224,7 @@ fn without_a_home_or_an_origin_there_is_no_waypoint_distance() {
 
 fn dist_from(r: &Run, n: f32, e: f32) -> f32 {
     let (lat_e7, lon_e7) = geo(n, e);
-    let [wn, we, _] = ned_from_geo(&ORIGIN, &GeoPoint { lat_e7, lon_e7, alt_mm: ORIGIN.alt_mm });
+    let [wn, we, _] = ned_from_geo_m(&ORIGIN, &GeoPoint { lat_e7, lon_e7, alt_mm: ORIGIN.alt_mm });
     let p = r.cell.get().position_m;
     libm::hypotf(p[0] - wn, p[1] - we)
 }
@@ -248,7 +248,7 @@ fn a_square_at_3_m_s_flies_every_waypoint_and_holds_at_the_last() {
     }
     assert_eq!(r.command(Command::Start), CommandResult::Accepted);
     assert_eq!((r.state(), r.f.leg_active()), (State::Auto, Some(0)));
-    let x = hands_off::track_fault_m(r.f.speed_xy_in_force());
+    let x = hands_off::track_fault_m(r.f.speed_xy_in_force_mps());
     let (mut e_max, mut steps, mut reached) = (0.0f32, 0u32, std::vec::Vec::new());
     let mut active = Some(0u8);
     while r.state() == State::Auto && steps < 200_000 {
@@ -295,7 +295,7 @@ fn fx2_a_square_with_gdn_radius_10_m_at_3_m_s_completes_with_e_below_x() {
     m.radius_m = 10.0;
     let mut r = Run::new(3.0, Some(m));
     assert_eq!(r.command(Command::Start), CommandResult::Accepted);
-    let x = hands_off::track_fault_m(r.f.speed_xy_in_force());
+    let x = hands_off::track_fault_m(r.f.speed_xy_in_force_mps());
     let radius = x - guidance::ARRIVAL_MARGIN_M;
     let (mut e_max, mut active, mut reached) = (0.0f32, Some(0u8), std::vec::Vec::new());
     let mut steps = 0u32;
@@ -514,7 +514,7 @@ fn auto_exits_give_their_reason_and_the_plan_seen_follows_the_set() {
 #[test]
 fn e_a_vehicle_that_cannot_follow_stops_the_carrot_then_lands_braking() {
     let mut r = in_auto();
-    let x = hands_off::track_fault_m(r.f.speed_xy_in_force());
+    let x = hands_off::track_fault_m(r.f.speed_xy_in_force_mps());
     r.push = [-15.0, 0.0];
     let (mut frozen, mut prev, mut e_seen) = (0u32, None::<[f32; 3]>, 0.0f32);
     loop {
@@ -763,7 +763,7 @@ fn re_track_fault_lands_braking_t3_lost_lands_height_lost_blind() {
     };
     for climb in [true, false] {
         let mut r = returning(climb);
-        let x = hands_off::track_fault_m(r.f.speed_xy_in_force());
+        let x = hands_off::track_fault_m(r.f.speed_xy_in_force_mps());
         r.push = [15.0, 0.0];
         let mut e_max = 0.0f32;
         while r.state() == State::Return {

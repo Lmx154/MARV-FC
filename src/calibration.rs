@@ -5,7 +5,7 @@ use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use fw_core::calib::{
     ACCEL_OFFSET_MAX_MPS2, Failure, GYRO_FULL_SCALE_RADS, IMUS, ImuOffsets, Kind, MagCal, MagFit,
-    MagOutcome, Outcome, Run, Stats3, norm3, sqrt,
+    MagOutcome, Outcome, Run, Stats3, norm3_any, sqrt_any,
 };
 use fw_core::health::State;
 use fw_core::rotation::Rotation;
@@ -352,7 +352,7 @@ fn result_text(kind: Kind, offsets: [Option<[f32; 3]>; IMUS]) {
         Kind::Accel => ("mm/s^2", "accel cal"),
     };
     let scale = if kind == Kind::Gyro { 1e6 } else { 1e3 };
-    let f = |o: Option<[f32; 3]>| o.map(|o| (norm3(o) * scale) as i32);
+    let f = |o: Option<[f32; 3]>| o.map(|o| (norm3_any(o) * scale) as i32);
     match (f(a), f(b)) {
         (Some(a), Some(b)) => crate::text_fmt(
             MavSeverity::MAV_SEVERITY_INFO,
@@ -527,10 +527,10 @@ pub fn stat() {
             "[STAT] IMU{=usize} mean of {=u32} samples: gyro {} mrad/s (sd {}), accel {} m/s^2 (sd {})",
             imu + 1,
             g.count(),
-            g.mean().map(|x| x * 1000.0),
-            g.variance().map(|v| sqrt(v) * 1000.0),
-            a.mean(),
-            a.variance().map(sqrt)
+            g.mean_any().map(|x| x * 1000.0),
+            g.variance_any().map(|v| sqrt_any(v) * 1000.0),
+            a.mean_any(),
+            a.variance_any().map(sqrt_any)
         );
     }
 }

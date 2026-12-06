@@ -2,7 +2,7 @@
 use crate::alloc::CardAllocator;
 use crate::gate::{ArmNote, FallNote, Gate, MotorCommand};
 use crate::hands_off::{self, Demand, HandsOff, LandLaw, MissionFacts, State, Tier};
-use crate::eskf::ned_from_geo;
+use crate::eskf::ned_from_geo_m;
 use crate::guidance::{self, LegGuidance, LegPhase};
 use crate::gnc::{
     Allocation, Allocator, Controller, Estimator, GeoPoint, Mode, NavState, RateLog, Refused, Saturation,
@@ -197,7 +197,7 @@ pub const MISSION_OFF: GdnTargets = GdnTargets {
 };
 
 fn home_to_waypoint_m(origin: &GeoPoint, home: &hands_off::Home, (lat_e7, lon_e7): (i32, i32)) -> f32 {
-    let [n, e, _] = ned_from_geo(origin, &GeoPoint { lat_e7, lon_e7, alt_mm: origin.alt_mm });
+    let [n, e, _] = ned_from_geo_m(origin, &GeoPoint { lat_e7, lon_e7, alt_mm: origin.alt_mm });
     let (dn, de) = (n - home.ne_m[0], e - home.ne_m[1]);
     libm::sqrtf(dn * dn + de * de)
 }
@@ -395,7 +395,7 @@ impl StickShaper {
         };
         let [w, _, _, z] = nav.attitude_quat;
         let heading = if nav.valid.tilt {
-            quat::normalise([w, 0.0, 0.0, z])
+            quat::normalise_quat([w, 0.0, 0.0, z])
         } else {
             [1.0, 0.0, 0.0, 0.0]
         };
@@ -406,7 +406,7 @@ impl StickShaper {
         } else {
             hover + (2.0 * throttle - 1.0) * (full - hover)
         };
-        (quat::mul(heading, tilt), self.heading_rate(yaw), thrust_n)
+        (quat::mul_quat(heading, tilt), self.heading_rate(yaw), thrust_n)
     }
 
     fn throttle_for(&self, thrust_n: f32) -> f32 {
@@ -657,7 +657,7 @@ impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
         self.learner.as_deref()
     }
 
-    pub fn learn_volts(&self) -> Option<f32> {
+    pub fn learn_v(&self) -> Option<f32> {
         self.learn_volts
     }
 
@@ -669,10 +669,10 @@ impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
         (self.pos_refused, self.hold_refused)
     }
 
-    pub fn set_pilot_speed_xy(&mut self, ms: f32) -> bool {
-        let ok = (PILOT_SPEED_XY_MIN_MPS..=PILOT_SPEED_XY_MAX_MPS).contains(&ms);
+    pub fn set_pilot_speed_xy(&mut self, speed_mps: f32) -> bool {
+        let ok = (PILOT_SPEED_XY_MIN_MPS..=PILOT_SPEED_XY_MAX_MPS).contains(&speed_mps);
         if ok {
-            self.speed_pending = ms;
+            self.speed_pending = speed_mps;
         }
         ok
     }
@@ -784,7 +784,7 @@ impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
         &self.estimator
     }
 
-    pub fn speed_xy_in_force(&self) -> f32 {
+    pub fn speed_xy_in_force_mps(&self) -> f32 {
         self.shaper.pilot_speed_xy_mps
     }
 
@@ -1100,7 +1100,7 @@ impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
             };
         }
         let attitude_sp_quat = if matches!(setpoint, Setpoint::Position { .. }) && demand.is_ok() {
-            self.controller.attitude_setpoint()
+            self.controller.attitude_setpoint_quat()
         } else {
             [0.0; 4]
         };
@@ -1147,12 +1147,12 @@ impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
         if finite {
             let f = reading.accel_mps2;
             let q = nav.attitude_quat;
-            let [_, n, e, d] = quat::mul(quat::mul(q, [0.0, f[0], f[1], f[2]]), quat::conj(q));
+            let [_, n, e, d] = quat::mul_quat(quat::mul_quat(q, [0.0, f[0], f[1], f[2]]), quat::conj_quat(q));
             let a = [n, e, d + GRAVITY_MPS2];
             if a.iter().all(|v| v.is_finite()) {
                 a_down = Some(a[2]);
                 let dt_s = dt_us as f32 * 1e-6;
-                let lpf = |y: f32, x: f32| quat::pt1(y, x, dt_s, TOUCHDOWN_ACCEL_LPF_HZ);
+                let lpf = |y: f32, x: f32| quat::pt1_any(y, x, dt_s, TOUCHDOWN_ACCEL_LPF_HZ);
                 let [yn, ye, yd] = self.accel_ef_mps2;
                 self.accel_ef_mps2 = [lpf(yn, a[0]), lpf(ye, a[1]), lpf(yd, a[2])];
             }
@@ -1377,7 +1377,7 @@ fn position_covered(valid: &Valid) -> bool {
     valid.covers(&probe.requires())
 }
 
-fn crash_terms(nav: &NavState, q_sp: Option<[f32; 4]>, accel_mss: [f32; 3]) -> (bool, bool, bool, bool) {
+fn crash_terms(nav: &NavState, q_sp: Option<[f32; 4]>, accel_mps2: [f32; 3]) -> (bool, bool, bool, bool) {
     let axis = |[w, x, y, z]: [f32; 4]| {
         let a = [2.0 * (x * z + w * y), 2.0 * (y * z - w * x), w * w - x * x - y * y + z * z];
         (a, w * w + x * x + y * y + z * z)
@@ -1388,7 +1388,7 @@ fn crash_terms(nav: &NavState, q_sp: Option<[f32; 4]>, accel_mss: [f32; 3]) -> (
         let (b, m) = axis(q);
         a[0] * b[0] + a[1] * b[1] + a[2] * b[2] < CRASH_COS_ERROR_MIN * n * m
     });
-    let accel = accel_mss.iter().map(|v| v * v).sum::<f32>() < CRASH_ACCEL_MAX_MPS2 * CRASH_ACCEL_MAX_MPS2;
+    let accel = accel_mps2.iter().map(|v| v * v).sum::<f32>() < CRASH_ACCEL_MAX_MPS2 * CRASH_ACCEL_MAX_MPS2;
     let speed = !(nav.valid.velocity_ne && nav.valid.velocity_d)
         || nav.velocity_mps.iter().map(|v| v * v).sum::<f32>() < CRASH_SPEED_MAX_MPS * CRASH_SPEED_MAX_MPS;
     (lean, error, accel, speed)
@@ -1721,7 +1721,7 @@ pub fn refusal_msg(hold: bool, r: hands_off::Refusal) -> [u8; 32] {
     m
 }
 
-pub fn learn_msg(top: [Option<u16>; LINES], plateaus: u16, kf: f32) -> [u8; 48] {
+pub fn learn_msg(top: [Option<u16>; LINES], plateaus: u16, kf_n_per_rads2: f32) -> [u8; 48] {
     let mut m = [0u8; 48];
     let mut n = put(&mut m, 0, b"LRN top ");
     for (i, t) in top.iter().enumerate() {
@@ -1736,7 +1736,7 @@ pub fn learn_msg(top: [Option<u16>; LINES], plateaus: u16, kf: f32) -> [u8; 48] 
     n = put(&mut m, n, b" plat ");
     n = put_dec(&mut m, n, u32::from(plateaus));
     n = put(&mut m, n, b" KF ");
-    let (mut v, mut e) = (kf, 0i32);
+    let (mut v, mut e) = (kf_n_per_rads2, 0i32);
     if v.is_finite() && v > 0.0 {
         while v < 1.0 && e > -30 {
             v *= 10.0;
@@ -1830,7 +1830,7 @@ pub fn encode_nkf(
     inst: u8,
     nav: &NavState,
     gyro_bias_rads: [f32; 3],
-    accel_bias_ms2: [f32; 3],
+    accel_bias_mps2: [f32; 3],
 ) -> usize {
     let need = usize::from(dflog::NKF1.length) + usize::from(dflog::NKF2.length);
     if buf.len() < need {
@@ -1861,7 +1861,7 @@ pub fn encode_nkf(
         nav.t_us,
         inst,
         gyro_bias_rads,
-        accel_bias_ms2,
+        accel_bias_mps2,
         sigmas,
     )
 }

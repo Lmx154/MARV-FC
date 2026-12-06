@@ -64,7 +64,7 @@ impl Crash {
         n.attitude_quat = q;
         self.cell.set(n);
         let [e0, e1, e2] = self.extra_ned;
-        let [_, fx, fy, fz] = quat::mul(quat::mul(quat::conj(q), [0.0, e0, e1, e2 - GRAVITY_MPS2]), q);
+        let [_, fx, fy, fz] = quat::mul_quat(quat::mul_quat(quat::conj_quat(q), [0.0, e0, e1, e2 - GRAVITY_MPS2]), q);
         let mut i = input(self.t, Some(RcSample { sticks: Sticks { roll_norm: roll, pitch_norm: pitch, throttle_norm: throttle, yaw_norm: 0.0 }, arm, switch6: self.switch6, source: fw_core::rc::RcSource::Crsf, mission: false, t_us: self.t }));
         i.sensors.imu1.reading.accel_mps2 = [fx, fy, fz];
         self.f.step(&i)

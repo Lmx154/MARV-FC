@@ -38,13 +38,13 @@ pub static FS_TABLE: [ParamDef; FS_COUNT] = [
 
 pub fn monitor_config(
     get_i32: impl Fn(&str) -> Option<i32>,
-    get_f32: impl Fn(&str) -> Option<f32>,
+    get_f32_v: impl Fn(&str) -> Option<f32>,
 ) -> fw_core::battery::Config {
     let d = fw_core::battery::Config::DEFAULT;
     fw_core::battery::Config {
         cells: get_i32(CELLS).unwrap_or(d.cells),
-        low_cell_v: get_f32(LOW_CELL).unwrap_or(d.low_cell_v),
-        crt_cell_v: get_f32(CRT_CELL).unwrap_or(d.crt_cell_v),
+        low_cell_v: get_f32_v(LOW_CELL).unwrap_or(d.low_cell_v),
+        crt_cell_v: get_f32_v(CRT_CELL).unwrap_or(d.crt_cell_v),
         timer_s: get_i32(LOW_TIMER).unwrap_or(d.timer_s),
         act: get_i32(FS_CRT_ACT).unwrap_or(d.act),
     }
@@ -62,11 +62,11 @@ fn round(x: f32) -> i32 {
 }
 
 pub fn settings_to_config(
-    get: impl Fn(&str) -> Option<f32>,
+    get_any: impl Fn(&str) -> Option<f32>,
 ) -> Result<BatteryConfig, &'static str> {
-    let v_scale = get(V_SCALE).ok_or("parameter missing")?;
-    let a_scale = get(A_SCALE).ok_or("parameter missing")?;
-    let a_offset = get(A_OFFSET).ok_or("parameter missing")?;
+    let v_scale = get_any(V_SCALE).ok_or("parameter missing")?;
+    let a_scale = get_any(A_SCALE).ok_or("parameter missing")?;
+    let a_offset = get_any(A_OFFSET).ok_or("parameter missing")?;
     let gain_ppm = round((v_scale - 1.0) * 1_000_000.0);
     let microvolts_per_amp = round(a_scale * 1_000_000.0).max(0) as u32;
     let zero_uv = round(a_offset * 1_000_000.0);

@@ -10,9 +10,9 @@ const COUNT_MAX: f32 = 255.0;
 
 pub const COVERED_COUNT: i32 = 8;
 
-pub fn pack(theta: f32, w: f32) -> i32 {
-    let centi = (theta * 100.0 + 0.5).clamp(1.0, 65_535.0) as u32;
-    let count = (w / COVERAGE_UNIT_COUNT).clamp(0.0, COUNT_MAX) as u32;
+pub fn pack(theta_rads_per_v: f32, w_count: f32) -> i32 {
+    let centi = (theta_rads_per_v * 100.0 + 0.5).clamp(1.0, 65_535.0) as u32;
+    let count = (w_count / COVERAGE_UNIT_COUNT).clamp(0.0, COUNT_MAX) as u32;
     (centi | count << 16) as i32
 }
 
@@ -24,20 +24,20 @@ pub const PAIRS: usize = KNOTS.div_ceil(2);
 const CODE_MAX: f32 = 4095.0;
 const HALF_COUNT_MAX: f32 = 15.0;
 
-pub fn half(theta: f32, w: f32, prior: f32) -> u16 {
-    let f = (theta / prior - CLAMP_LO_RATIO) / (CLAMP_HI_RATIO - CLAMP_LO_RATIO);
+pub fn half(theta_rads_per_v: f32, w_count: f32, prior_rads_per_v: f32) -> u16 {
+    let f = (theta_rads_per_v / prior_rads_per_v - CLAMP_LO_RATIO) / (CLAMP_HI_RATIO - CLAMP_LO_RATIO);
     let code = (f * (CODE_MAX - 1.0) + 1.5).clamp(1.0, CODE_MAX) as u16;
-    let count = (w / W_COVERED_COUNT).clamp(0.0, HALF_COUNT_MAX) as u16;
+    let count = (w_count / W_COVERED_COUNT).clamp(0.0, HALF_COUNT_MAX) as u16;
     code | count << 12
 }
 
-pub fn unhalf(h: u16, prior: f32) -> Option<(f32, f32)> {
+pub fn unhalf(h: u16, prior_rads_per_v: f32) -> Option<(f32, f32)> {
     let code = h & 0x0FFF;
     if code == 0 {
         return None;
     }
     let f = f32::from(code - 1) / (CODE_MAX - 1.0);
-    Some((prior * (CLAMP_LO_RATIO + f * (CLAMP_HI_RATIO - CLAMP_LO_RATIO)), f32::from(h >> 12) * W_COVERED_COUNT))
+    Some((prior_rads_per_v * (CLAMP_LO_RATIO + f * (CLAMP_HI_RATIO - CLAMP_LO_RATIO)), f32::from(h >> 12) * W_COVERED_COUNT))
 }
 
 pub fn half_covered(h: u16) -> bool {
@@ -78,7 +78,7 @@ pub enum Start {
     Ignored(&'static str),
 }
 
-pub fn card_kf() -> f32 {
+pub fn card_kf_n_per_rads2() -> f32 {
     marv_card::K_F
 }
 
@@ -115,7 +115,7 @@ pub fn covered(v: i32) -> bool {
     unpack(v).is_some() && (v >> 16) & 0xFF >= COVERED_COUNT
 }
 
-pub fn check(s: &Saved, prior: &Prior, kf_card: f32) -> Result<bool, &'static str> {
+pub fn check(s: &Saved, prior: &Prior, kf_card_n_per_rads2: f32) -> Result<bool, &'static str> {
     if *s == Saved::NONE {
         return Ok(false);
     }
@@ -137,7 +137,7 @@ pub fn check(s: &Saved, prior: &Prior, kf_card: f32) -> Result<bool, &'static st
             return Err("knot out of range");
         }
     }
-    let (lo, hi) = (kf_card * (1.0 - KF_BOUND_FRAC), kf_card * (1.0 + KF_BOUND_FRAC));
+    let (lo, hi) = (kf_card_n_per_rads2 * (1.0 - KF_BOUND_FRAC), kf_card_n_per_rads2 * (1.0 + KF_BOUND_FRAC));
     if s.kf_n_per_rads2 != 0.0 && !(s.kf_n_per_rads2 >= lo && s.kf_n_per_rads2 <= hi) {
         return Err("KF out of range");
     }
@@ -145,7 +145,7 @@ pub fn check(s: &Saved, prior: &Prior, kf_card: f32) -> Result<bool, &'static st
 }
 
 pub fn start(l: &mut Learner, s: &Saved) -> Start {
-    match check(s, l.prior(), l.kf_card()) {
+    match check(s, l.prior(), l.kf_card_n_per_rads2()) {
         Ok(false) => Start::Prior,
         Err(why) => Start::Ignored(why),
         Ok(true) => {
@@ -167,8 +167,8 @@ pub fn start(l: &mut Learner, s: &Saved) -> Start {
     }
 }
 
-pub fn merge(stored: &Saved, live: &LiveMap, prior: &Prior, kf_card: f32) -> (Saved, usize) {
-    let base = if check(stored, prior, kf_card) == Ok(true) { stored.pairs } else { Saved::NONE.pairs };
+pub fn merge(stored: &Saved, live: &LiveMap, prior: &Prior, kf_card_n_per_rads2: f32) -> (Saved, usize) {
+    let base = if check(stored, prior, kf_card_n_per_rads2) == Ok(true) { stored.pairs } else { Saved::NONE.pairs };
     let mut out = Saved { version: VERSION, card: card_hash(), kf_n_per_rads2: live.kf_n_per_rads2, pairs: base };
     let mut n = 0;
     for (m, (thetas, ws)) in live.theta_rads_per_v.iter().zip(live.w_count.iter()).enumerate() {
@@ -216,11 +216,11 @@ pub fn plan_write(save: bool, armed: bool, busy: bool, stored: &Saved, live: Opt
         return Ok((Saved::NONE, 0));
     }
     let live = live.ok_or(Refusal::NoMap)?;
-    Ok(merge(stored, live, &Prior::card(), card_kf()))
+    Ok(merge(stored, live, &Prior::card(), card_kf_n_per_rads2()))
 }
 
 pub fn status(s: &Saved, prior: &Prior) -> i32 {
-    match check(s, prior, card_kf()) {
+    match check(s, prior, card_kf_n_per_rads2()) {
         Ok(false) => 0,
         Ok(true) => 1,
         Err("schema version") => 2,
@@ -246,7 +246,7 @@ pub fn read(index: usize, armed: bool, stored: &Saved, live: Option<&LiveMap>) -
         168 => Ok(stored.kf_n_per_rads2.to_bits() as i32),
         169 => Ok(status(stored, &prior)),
         i if (200..200 + KNOTS).contains(&i) => Ok(prior_knot(&prior, i - 200)),
-        217 => Ok(card_kf().to_bits() as i32),
+        217 => Ok(card_kf_n_per_rads2().to_bits() as i32),
         218 => Ok(card_hash()),
         _ => Err(Refusal::Bad),
     }
@@ -268,7 +268,7 @@ mod tests {
         let mut t = t0;
         for _ in 0..n {
             t += 5_000;
-            let w = ratio * p.predict(0, level, 15.0);
+            let w = ratio * p.predict_rads(0, level, 15.0);
             l.update(&Inputs {
                 t_us: t,
                 cmd: [level; 4],
@@ -353,12 +353,12 @@ mod tests {
         assert_eq!(start(&mut b, &s), Start::Saved(4), "level 750 is knot 6: one covered knot per motor");
         for m in 0..4 {
             assert!(b.covered(m, 6), "coverage from the saved count");
-            assert!((b.theta(m)[6] / a.theta(m)[6] - 1.0).abs() < 1e-4);
-            assert_eq!(b.weights(m)[6], (a.weights(m)[6] / 200.0).floor() * 200.0, "count of 200 samples");
-            assert_eq!(b.theta(m)[3], b.prior().0[3], "unsaved knots stay at the prior");
+            assert!((b.theta_rads_per_v(m)[6] / a.theta_rads_per_v(m)[6] - 1.0).abs() < 1e-4);
+            assert_eq!(b.weights_count(m)[6], (a.weights_count(m)[6] / 200.0).floor() * 200.0, "count of 200 samples");
+            assert_eq!(b.theta_rads_per_v(m)[3], b.prior().0[3], "unsaved knots stay at the prior");
             assert!(!b.covered(m, 3));
         }
-        assert_eq!(b.kf_hat(), a.kf_hat());
+        assert_eq!(b.kf_hat_n_per_rads2(), a.kf_hat_n_per_rads2());
     }
 
     #[test]
@@ -410,8 +410,8 @@ mod tests {
         assert_eq!(n, 8, "knots 4 and 6 of four motors");
         for m in 0..4 {
             let (t4, w4) = unhalf(new.knot(m, 4), prior.0[4]).unwrap();
-            assert!((t4 / b.theta(m)[4] - 1.0).abs() < 1e-4, "newly covered: replaced");
-            assert_eq!(w4, (b.weights(m)[4] / 200.0).floor() * 200.0);
+            assert!((t4 / b.theta_rads_per_v(m)[4] - 1.0).abs() < 1e-4, "newly covered: replaced");
+            assert_eq!(w4, (b.weights_count(m)[4] / 200.0).floor() * 200.0);
             assert_eq!(new.knot(m, 6), stored.knot(m, 6), "kept: covered from the saved count, re-encoded exactly");
             assert_eq!(new.knot(m, 8), 0, "touched but not covered: stays unsaved (the prior)");
             assert_eq!(new.knot(m, 0), 0);
@@ -523,7 +523,7 @@ mod tests {
         let s = Saved { kf_n_per_rads2: 0.0, ..saved_of(&a) };
         let mut b = learner();
         assert_eq!(start(&mut b, &s), Start::Saved(4));
-        assert_eq!(b.kf_hat(), learner().kf_hat());
+        assert_eq!(b.kf_hat_n_per_rads2(), learner().kf_hat_n_per_rads2());
     }
 
     #[test]
@@ -539,7 +539,7 @@ mod tests {
         let mut s = good;
         s.set_knot(2, 6, 0x3000);
         assert_eq!(status(&s, &p), 4);
-        assert_eq!(status(&Saved { kf_n_per_rads2: card_kf() * 1.2, ..good }, &p), 5);
+        assert_eq!(status(&Saved { kf_n_per_rads2: card_kf_n_per_rads2() * 1.2, ..good }, &p), 5);
     }
 
     #[test]
@@ -563,7 +563,7 @@ mod tests {
         assert_eq!(r(199), Err(Refusal::Bad));
         assert_eq!(r(200), Ok(prior_knot(l.prior(), 0)));
         assert_eq!(r(216), Ok(prior_knot(l.prior(), 16)));
-        assert_eq!(r(217), Ok(card_kf().to_bits() as i32));
+        assert_eq!(r(217), Ok(card_kf_n_per_rads2().to_bits() as i32));
     }
 
     #[test]

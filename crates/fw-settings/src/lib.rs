@@ -410,7 +410,7 @@ mod tests {
         assert_eq!(cal.offsets_ut, [-14.2, -4.2, 1.5]);
         let r = [20.5f32, -3.25, 38.0];
         assert_eq!(
-            mag::apply(r, &cal).map(f32::to_bits),
+            mag::apply_ut(r, &cal).map(f32::to_bits),
             [r[0] + 14.2, r[1] + 4.2, r[2] - 1.5].map(f32::to_bits)
         );
     }

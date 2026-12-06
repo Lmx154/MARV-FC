@@ -789,7 +789,7 @@ fn closed_loop_corner_overshoot_drops_with_the_arrival_gate_and_the_accel_feed_f
             })
             .collect();
         let mut pid = CascadedPid::new(&t, 800.0);
-        pid.set_speed_limit_xy(crate::hands_off::speed_limit_xy_ms(cruise));
+        pid.set_speed_limit_xy(crate::hands_off::speed_limit_xy_mps(cruise));
         let all = Valid { tilt: true, heading: true, rates: true, velocity_ne: true, velocity_d: true, position_ne: true, position_d: true };
         let none = Saturation { roll: false, pitch: false, yaw: false, thrust_low: false, thrust_high: false };
         let (mut p, mut v) = ([0.0f32; 2], [0.0f32; 2]);
@@ -807,7 +807,7 @@ fn closed_loop_corner_overshoot_drops_with_the_arrival_gate_and_the_accel_feed_f
             };
             let nav = NavState { t_us: k * 1_250, attitude_quat: [1.0, 0.0, 0.0, 0.0], rates_rads: [0.0; 3], velocity_mps: [v[0], v[1], 0.0], position_m: [p[0], p[1], -10.0], valid: all, sigma: None };
             pid.update(&nav, &sp, &none).unwrap();
-            let [w, x, y, z] = pid.attitude_setpoint();
+            let [w, x, y, z] = pid.attitude_setpoint_quat();
             let col = [2.0 * (x * z + w * y), 2.0 * (y * z - w * x), w * w - x * x - y * y + z * z];
             tilt = tilt.max(libm::acosf(col[2].min(1.0)).to_degrees());
             let a = [-fw_core::calib::GRAVITY_MPS2 * col[0] / col[2], -fw_core::calib::GRAVITY_MPS2 * col[1] / col[2]];

@@ -173,10 +173,10 @@ impl RcMap {
                 .unwrap_or(0)
         };
         Sticks {
-            roll_norm: angle(at(self.roll), &self.channel(self.roll)),
-            pitch_norm: angle(at(self.pitch), &self.channel(self.pitch)),
-            throttle_norm: range(at(self.throttle), &self.channel(self.throttle)),
-            yaw_norm: angle(at(self.yaw), &self.channel(self.yaw)),
+            roll_norm: angle_norm(at(self.roll), &self.channel(self.roll)),
+            pitch_norm: angle_norm(at(self.pitch), &self.channel(self.pitch)),
+            throttle_norm: range_norm(at(self.throttle), &self.channel(self.throttle)),
+            yaw_norm: angle_norm(at(self.yaw), &self.channel(self.yaw)),
         }
     }
 
@@ -203,7 +203,7 @@ fn scale(x: f32) -> i16 {
     r.clamp(-AXIS_MAX, AXIS_MAX) as i16
 }
 
-pub fn angle(pwm: u16, ch: &Channel) -> f32 {
+pub fn angle_norm(pwm: u16, ch: &Channel) -> f32 {
     if ch.max <= ch.min {
         return 0.0;
     }
@@ -222,7 +222,7 @@ pub fn angle(pwm: u16, ch: &Channel) -> f32 {
     v.clamp(-1.0, 1.0)
 }
 
-pub fn range(pwm: u16, ch: &Channel) -> f32 {
+pub fn range_norm(pwm: u16, ch: &Channel) -> f32 {
     if ch.max <= ch.min {
         return 0.0;
     }
@@ -305,7 +305,7 @@ pub const MODE_BAND_LOW_NORM: f32 = 1.0 / 3.0;
 pub const MODE_BAND_HIGH_NORM: f32 = 2.0 / 3.0;
 
 pub fn mode_switch(ch6_us: u16, ch: &Channel) -> Switch3 {
-    let n = if ch6_us == 0 { 0.0 } else { range(ch6_us, ch) };
+    let n = if ch6_us == 0 { 0.0 } else { range_norm(ch6_us, ch) };
     if n < MODE_BAND_LOW_NORM {
         Switch3::Low
     } else if n > MODE_BAND_HIGH_NORM {
@@ -467,7 +467,7 @@ mod tests {
         ];
         for (c, cases) in rows {
             for &(pwm, want) in *cases {
-                assert_eq!(out(angle(pwm, c)), want, "{c:?} pwm {pwm}");
+                assert_eq!(out(angle_norm(pwm, c)), want, "{c:?} pwm {pwm}");
             }
         }
     }
@@ -502,7 +502,7 @@ mod tests {
         ];
         for (c, cases) in rows {
             for &(pwm, want) in *cases {
-                assert_eq!(out(range(pwm, c)), want, "{c:?} pwm {pwm}");
+                assert_eq!(out(range_norm(pwm, c)), want, "{c:?} pwm {pwm}");
             }
         }
     }
@@ -567,8 +567,8 @@ mod tests {
                             let mut prev_a = f32::MIN;
                             let mut prev_r = f32::MIN;
                             for pwm in 0..=u16::MAX {
-                                let a = angle(pwm, &c);
-                                let r = range(pwm, &c);
+                                let a = angle_norm(pwm, &c);
+                                let r = range_norm(pwm, &c);
                                 assert!(a.is_finite() && (-1.0..=1.0).contains(&a), "{c:?} {pwm}");
                                 assert!(r.is_finite() && (0.0..=1.0).contains(&r), "{c:?} {pwm}");
                                 if rev == 0 {
@@ -577,11 +577,11 @@ mod tests {
                                 prev_a = a;
                                 prev_r = r;
                                 let n = ch(c.min, c.trim, c.max, 1 - rev, c.dz);
-                                assert_eq!(angle(pwm, &n), -a, "{c:?} {pwm}");
+                                assert_eq!(angle_norm(pwm, &n), -a, "{c:?} {pwm}");
                                 if c.max > c.min {
                                     let r = i32::from(pwm).max(c.min).min(c.max);
                                     let mirrored = u16::try_from(c.max - (r - c.min)).unwrap();
-                                    assert_eq!(range(pwm, &n), range(mirrored, &c), "{c:?} {pwm}");
+                                    assert_eq!(range_norm(pwm, &n), range_norm(mirrored, &c), "{c:?} {pwm}");
                                 }
                             }
                         }
@@ -606,10 +606,10 @@ mod tests {
         for (min, trim, max, dz) in [(1100, 1500, 1900, 50), (988, 1500, 2012, 200)] {
             let c = ch(min, trim, max, 0, dz);
             for pwm in (trim - dz)..=(trim + dz) {
-                assert_eq!(angle(u16::try_from(pwm).unwrap(), &c), 0.0);
+                assert_eq!(angle_norm(u16::try_from(pwm).unwrap(), &c), 0.0);
             }
             for pwm in 0..=(min + dz) {
-                assert_eq!(range(u16::try_from(pwm).unwrap(), &c), 0.0);
+                assert_eq!(range_norm(u16::try_from(pwm).unwrap(), &c), 0.0);
             }
         }
     }
@@ -639,8 +639,8 @@ mod tests {
     fn the_mode_switch_decodes_thirds_with_edges_in_the_middle() {
         let (min, max) = (1100, 1700);
         let at = |pwm: u16| mode_at(pwm, min, max, false);
-        assert_eq!(range(1300, &ch(min, 1400, max, 0, 0)), MODE_BAND_LOW_NORM);
-        assert_eq!(range(1500, &ch(min, 1400, max, 0, 0)), MODE_BAND_HIGH_NORM);
+        assert_eq!(range_norm(1300, &ch(min, 1400, max, 0, 0)), MODE_BAND_LOW_NORM);
+        assert_eq!(range_norm(1500, &ch(min, 1400, max, 0, 0)), MODE_BAND_HIGH_NORM);
         assert_eq!(at(1300), Switch3::Middle);
         assert_eq!(at(1500), Switch3::Middle);
         assert_eq!(at(1299), Switch3::Low);
