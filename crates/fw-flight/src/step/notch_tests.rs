@@ -1,6 +1,3 @@
-//! Host tests of the RPM notch at the step level: the eRPM age rule, the poles latched on disarmed steps, the
-//! controller's torques with no usable eRPM, and the P, I, D of the rate log against the demand.
-
 extern crate std;
 
 use super::althold_tests::{ANGLE, DT_US, TestFlight, flight, input, nav_at};
@@ -11,11 +8,8 @@ use fw_core::esc::ANSWER_US;
 use fw_core::rc::{RcSample, Sticks};
 use std::vec::Vec;
 
-/// eRPM of a rotor at 100 Hz with 14 poles: 100 x 60 x 14 / 2.
 const ERPM_100_HZ: u32 = 42_000;
 
-/// One step with the arm switch `arm`, the sticks `[roll, pitch]` and the hover throttle once armed.
-/// only with the throttle at the bottom); `erpm` is each line's value and its age, us.
 fn armed_step(
     f: &mut TestFlight,
     t: u64,
@@ -41,7 +35,6 @@ fn armed_step(
     f.step(&inputs)
 }
 
-/// The rates of step `k`: a 120 Hz tone, a slow motion, noise from a generator, and signed zeros now and then.
 fn rates(k: u32, seed: &mut u32, amp: f32) -> [f32; 3] {
     let mut noise = || {
         *seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
@@ -55,8 +48,6 @@ fn rates(k: u32, seed: &mut u32, amp: f32) -> [f32; 3] {
     [0.3 * libm::sinf(2.0 * t) + tone + 0.05 * noise(), 0.2 * noise() + tone, 0.1 * noise()]
 }
 
-/// The outputs of 600 armed steps with each line's eRPM `(value, age)`; the rates carry a tone of amplitude `amp` and the
-/// roll stick moves.
 fn run(erpm: [Option<(u32, u64)>; LINES], amp: f32) -> Vec<StepOut> {
     let h: &'static Handshake = std::boxed::Box::leak(std::boxed::Box::new(Handshake::new()));
     h.set_permit(true);

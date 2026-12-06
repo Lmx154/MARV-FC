@@ -1,66 +1,39 @@
-//! The hands-off state machine. Pure: no clock, no log, no statics, no allocation; every time is an argument.
-
 use crate::tuning::Tuning;
 use fw_core::rc::{RcSample, RcSource, Switch3};
 
-/// Link loss: link age above this in HOLD gives RETURN (home and T3) or LAND, us.
 pub const LINK_LOSS_US: u64 = 10_000_000;
 
-/// Station lost: no station HEARTBEAT on the radio link for longer than this pauses AUTO into HOLD with the place
-/// kept, us; Start needs one within it. 10 s.
 pub const STATION_LOST_US: u64 = 10_000_000;
 
-/// The largest horizontal distance from home of the vehicle and of every waypoint at Start, m; more is DENIED.
-/// Decision section 9: "within 1000 m horizontally of home"; owner, section 8 Q9 "1km".
 pub const HOME_RANGE_M: f32 = 1000.0;
 
-/// A tier drop (position, heading or height) takes effect on state exits and the stick-loss entry only after it has
-/// lasted this long without a break, us; an upgrade takes effect at once.
 pub const TIER_DEBOUNCE_US: u64 = 1_000_000;
 
-/// D_max, m: the largest horizontal excursion at which LAND must have started (Q-H1; H12 item 4)
 pub const D_MAX_M: f32 = 10.0;
 
-/// The cap on the horizontal speed limit of every hands-off state, m/s: the owner-approved default of `PILOT_SPEED_XY`
-/// (`Tuning::pilot_speed_xy_ms`;)
 pub const SPEED_XY_CAP_MS: f32 = Tuning::DEFAULT.pilot_speed_xy_ms;
 
-/// The horizontal speed limit of the hands-off states for `PILOT_SPEED_XY` in force `in_force_ms`, m/s: v_ho =
-/// min(`in_force_ms`, `SPEED_XY_CAP_MS`)
 pub fn speed_limit_xy_ms(in_force_ms: f32) -> f32 {
     in_force_ms.min(SPEED_XY_CAP_MS)
 }
 
-/// The hold-integrity bound X for `PILOT_SPEED_XY` in force `in_force_ms`, m: a horizontal distance between the
-/// navigation position and the target the position controller tracks above this sets the track fault.
 pub fn track_fault_m(in_force_ms: f32) -> f32 {
     D_MAX_M - speed_limit_xy_ms(in_force_ms) * (TIER_DEBOUNCE_US as f32 / 1e6)
 }
 
-/// The effective mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
-    /// A fresh CRSF report and the pilot latch set: today's modes.
     Pilot,
-    /// A fresh CRSF report in a hands-off state: the ladder at High with centred synthetic sticks until A2' hands
-    /// over.
     Takeover,
-    /// Hands-off Position hold, centred sticks.
     Hold,
-    /// Flying the stored list.
     Auto,
-    /// Climb to the latched return height, then a straight leg home.
     Return,
-    /// Descend to touchdown; the existing landing latch disarms.
     Land,
-    /// Disarmed, motors stopped (or sticks lost on the ground: the gate disarms)
     Stop,
-    /// LAND flown on the debounced T1 (tilt and rates only;)
     Blind,
 }
 
 impl State {
-    /// The HEARTBEAT `custom_mode` code: link-contract section 10; BLIND 8 (lead's ruling, contract later)
     pub fn code(self) -> u8 {
         match self {
             State::Pilot => 1,
@@ -74,199 +47,115 @@ impl State {
         }
     }
 
-    /// TAKEOVER, HOLD, AUTO, RETURN, LAND and BLIND: RC loss must not disarm, and no real stick reaches the shaper.
     fn is_hands_off(self) -> bool {
         !matches!(self, State::Pilot | State::Stop)
     }
 }
 
-/// The validity tier, evaluated by the caller every step from the flags.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tier {
-    /// The position is covered (`Setpoint::Position`'s needs; includes the height)
     T3,
-    /// The height is covered, the position is not.
     T2,
-    /// Tilt and rates only.
     T1,
 }
 
-/// A station flight command, its parameters already checked by the caller.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
-    /// MAV_CMD_MISSION_START.
     Start,
-    /// MAV_CMD_DO_PAUSE_CONTINUE, param1 0.
     Pause,
-    /// MAV_CMD_DO_SET_MODE, custom mode HOLD.
     Abort,
-    /// MAV_CMD_DO_SET_MODE, custom mode LAND.
     Land,
-    /// MAV_CMD_NAV_RETURN_TO_LAUNCH.
     Return,
 }
 
-/// The link a command arrived on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Link {
-    /// The radio link (the transmitter's backpack)
     Radio,
-    /// USB.
     Usb,
 }
 
-/// The highest setpoint level this step's flags cover: the flight code must never demand more.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Demand {
-    /// T3': the position is covered and `heading_ok`.
     Position,
-    /// The height is covered.
     Altitude,
-    /// Tilt and rates only: Angle with centred synthetic throttle when hands-off.
     Angle,
 }
 
-/// LAND's horizontal law, chosen every step from this step's facts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LandLaw {
-    /// No track fault and this step's T3' (so also the debounced one): hold the horizontal position.
     Hold,
-    /// The track fault and this step's T3': `Setpoint::Position` at this step's position with no velocity feed-
-    /// forward, on every step, never captured.
     Brake,
-    /// Otherwise: level (Altitude, or Angle when the height is not covered)
     Level,
 }
 
-/// A pending station command and the link it came on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StationCommand {
-    /// The command.
     pub command: Command,
-    /// Where it came from.
     pub link: Link,
 }
 
-/// What the caller knows of the stored mission (core 0's committed set as core 1 has it)
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MissionFacts {
-    /// The plan id of the stored list; `None` when nothing is stored.
     pub plan_id: Option<u32>,
-    /// The stored list has at least one waypoint (count 2 or more)
     pub has_waypoints: bool,
-    /// Every stored z (waypoints and return) is inside the height limits in force now.
     pub z_within_limits: bool,
-    /// The largest horizontal distance of any stored waypoint from home, m; `None` when unknown.
     pub max_waypoint_distance_m: Option<f32>,
-    /// The stored return height above home, m; `None` when no list is stored.
     pub return_height_m: Option<f32>,
-    /// `GDN_ALT_MAX` in force when the list was pushed, m: RETURN's height is at most this; a non-finite
-    /// or non-positive value is the default `ALT_MAX_DEFAULT`, as the mission service's limits default.
     pub alt_max_m: f32,
 }
 
-/// The facts of one flight step.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Inputs {
-    /// Board time, us.
     pub now_us: u64,
-    /// The newest stick report of the flight's source.
-    /// accepts), not necessarily new this step; `None` before the first.
     pub crsf: Option<RcSample>,
-    /// When the newest station HEARTBEAT was received on the radio link, us.
     pub last_radio_heartbeat_us: Option<u64>,
-    /// The gate's armed state.
     pub armed: bool,
-    /// The airborne latch.
     pub airborne: bool,
-    /// The low mark: the collective has reached `EVER_AIRBORNE_G` x m g at an armed step since arming.
     pub lifted: bool,
-    /// The validity tier.
     pub tier: Tier,
-    /// Steering north and east from the origin, m, and whether they may be used (`position_ne`)
     pub position_ne_m: [f32; 2],
-    /// `position_ne`.
     pub position_ne_valid: bool,
-    /// Velocity north and east, m/s (the estimate's), and whether they may be used (`velocity_ne`)
     pub velocity_ne_ms: [f32; 2],
-    /// `velocity_ne`.
     pub velocity_ne_valid: bool,
-    /// Steering down from the origin, m (T3 implies it is valid)
     pub position_d_m: f32,
-    /// `position_d`.
     pub position_d_valid: bool,
-    /// A station command to answer this step.
     pub command: Option<StationCommand>,
-    /// The stored mission.
     pub mission: MissionFacts,
-    /// The guidance reached the last waypoint (AUTO)
     pub last_waypoint_reached: bool,
-    /// The guidance is within GDN_RADIUS of home (RETURN arrival)
     pub home_reached: bool,
-    /// The heading is OK: the estimate's `Valid.heading`.
     pub heading_ok: bool,
-    /// The battery is known not to be critical.
     pub battery_ok: bool,
-    /// The battery is critical.
     pub battery_critical: bool,
-    /// The battery's LOW level (or CRITICAL) is reached.
     pub battery_low: bool,
-    /// The horizontal distance between the navigation position and the Position target the controller tracked at the
-    /// previous step, both of that step, m; `None` when the previous step tracked no Position target.
     pub track_error_m: Option<f32>,
-    /// `PILOT_SPEED_XY` in force (latched at arming), m/s: gives v_ho and X.
     pub speed_xy_ms: f32,
-    /// The touchdown rule TD had held at the previous step: the three conditions together for 1.0 s, counted on every
-    /// armed step in every state.
     pub td_held: bool,
-    /// The gate armed this arming through the in-air restart: home never latches.
     pub restart: bool,
 }
 
-/// Why a command was DENIED: the first condition that failed, in this order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DenyReason {
-    /// The command did not arrive on the radio link.
     NotRadioLink,
-    /// Armed on a CRSF report: not a MAVLink flight.
     HandsOffDisabled,
-    /// The state does not take this command.
     NotInThisState,
-    /// A command into HOLD or RETURN (and Abort in BLIND): the debounced tier is not T3', or the track fault is
-    /// latched.
     NotT3,
-    /// A command into HOLD or RETURN: the battery is critical, so the state would land at once.
     BatteryCritical,
-    /// A command into HOLD: the link is lost (`LINK_LOSS_US`), so HOLD would leave at once.
     LinkLost,
-    /// Start: no station HEARTBEAT on the radio link within `STATION_LOST_US`.
     StationAbsent,
-    /// Start: no list with a waypoint is stored.
     NoWaypoints,
-    /// Start: a stored z is outside the height limits in force.
     HeightOutsideLimits,
-    /// Start or Return: home is not set.
     NoHome,
-    /// Start: the vehicle is more than `HOME_RANGE_M` from home, or its position is not valid.
     VehicleBeyondRange,
-    /// Start: the waypoints' largest distance from home is unknown or not finite.
     WaypointDistanceUnknown,
-    /// Start: a waypoint is more than `HOME_RANGE_M` from home.
     WaypointBeyondRange,
-    /// Start: the heading monitor is not OK, or the track fault is latched.
     HeadingNotOk,
-    /// Start: the battery is not known to be non-critical, or its LOW level is reached.
     BatteryNotOk,
-    /// Start: no live report with arm ON; a command into HOLD: the newest report has arm OFF.
     ArmSwitchOff,
-    /// Start: no live report with switch6 High.
     SwitchNotHigh,
-    /// Start on a MAVLink flight: no receiver report younger than 1.0 s with the mission switch ON.
     MissionSwitchOff,
 }
 
 impl DenyReason {
-    /// The reason code for COMMAND_ACK.result_param2; 0 is reserved for unknown, 2 and 20 are retired (never reused).
     pub fn code(self) -> u8 {
         match self {
             DenyReason::NotRadioLink => 1,
@@ -291,37 +180,26 @@ impl DenyReason {
     }
 }
 
-/// The answer to a command (COMMAND_ACK)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CommandResult {
-    /// ACCEPTED: taken at this step.
     Accepted,
-    /// DENIED, with the first failed condition.
     Denied(DenyReason),
 }
 
-/// Where AUTO starts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StartAt {
-    /// Resume the kept place.
     KeptPlace,
-    /// Sequence 0.
     First,
 }
 
-/// What the caller must act on at this step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Events {
-    /// Forget the mission place.
     pub place_dropped: bool,
-    /// AUTO left with the place kept (Start resumes it)
     pub place_kept: bool,
-    /// AUTO entered by Start.
     pub start: Option<StartAt>,
 }
 
 impl Events {
-    /// Nothing.
     pub const NONE: Events = Events {
         place_dropped: false,
         place_kept: false,
@@ -329,33 +207,20 @@ impl Events {
     };
 }
 
-/// Why a mode the pilot asked for is not flown: the pilot's Position flown as Altitude or Angle, or the mission
-/// switch's HOLD refused (the texts `POS refused: <token>` and `HOLD refused: <token>`). Text only: nothing reads it
-/// back into the flight.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refusal {
-    /// The estimate does not cover Altitude (no height): Angle is flown.
     NoHeight = 1,
-    /// The estimate has no heading.
     NoHeading = 2,
-    /// The estimate has no horizontal position or velocity.
     NoPosition = 3,
-    /// The airborne latch is not set.
     NotAirborne = 4,
-    /// HOLD: the debounced tier is not T3 (the estimate's flags may already be back).
     Tier = 5,
-    /// HOLD: the track fault is latched.
     Track = 6,
-    /// HOLD: the battery is critical.
     BattCrit = 7,
-    /// HOLD: the link is lost.
     LinkLost = 8,
-    /// HOLD: the newest report has arm OFF.
     ArmOff = 9,
 }
 
 impl Refusal {
-    /// The text's last word(s).
     pub fn token(self) -> &'static str {
         match self {
             Refusal::NoHeight => "no height",
@@ -371,64 +236,36 @@ impl Refusal {
     }
 }
 
-/// Why the present state was entered: one per rule of the state table that changes the state.
-/// MAVLink-flight table and of the other has the same reason)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reason {
-    /// An arm-OFF report with the mission switch OFF: STOP.
     ArmMsOff,
-    /// An arm-OFF report in PILOT on the ground: STOP.
     ArmOffGround,
-    /// An arm-OFF report: STOP or, on a MAVLink flight in the air, LAND.
     ArmOff,
-    /// The gate is disarmed: STOP.
     Disarmed,
-    /// A hands-off state on the ground with TD held: STOP.
     Landed,
-    /// A fresh report in STOP with the pilot latch set (arming): PILOT.
     Armed,
-    /// Sticks lost in PILOT or TAKEOVER (`lost`)
     RcLost,
-    /// A fresh report in a hands-off state (not a MAVLink flight): TAKEOVER.
     RcBack,
-    /// TAKEOVER's hand-over (the pilot latch): PILOT.
     Handover,
-    /// A live report with the mission switch OFF: PILOT (switch6 High) or TAKEOVER.
     MsOff,
-    /// The mission switch ON with switch6 High in PILOT in the air: HOLD.
     MsOn,
-    /// The debounced tier: a drop below T3' (LAND or BLIND), or BLIND's tier change (LAND, BLIND)
     Tier,
-    /// The battery is critical: LAND or BLIND.
     BattCrit,
-    /// HOLD or AUTO: the battery's LOW level, once per arming: RETURN or LAND.
     BattLow,
-    /// The H12 track fault: LAND or BLIND.
     Track,
-    /// Link age above `LINK_LOSS_US` in HOLD: RETURN or LAND.
     LinkLost,
-    /// AUTO: the plan id is not the one flown: HOLD.
     Plan,
-    /// AUTO: the last waypoint reached: HOLD.
     LastWp,
-    /// AUTO: no station HEARTBEAT within `STATION_LOST_US`: HOLD with the place kept.
     StationLost,
-    /// RETURN: home reached: LAND or BLIND.
     Home,
-    /// Command Start: AUTO.
     Start,
-    /// Command Pause: HOLD.
     Pause,
-    /// Command Abort: HOLD.
     Abort,
-    /// Command Return: RETURN.
     Return,
-    /// Command Land: LAND or BLIND.
     Land,
 }
 
 impl Reason {
-    /// The short token the HO MSG appends to "HO <code> <NAME>".
     pub fn token(self) -> &'static str {
         match self {
             Reason::ArmMsOff => "arm-ms-off",
@@ -460,112 +297,62 @@ impl Reason {
     }
 }
 
-/// Home: set when both its height and its position were latched this arming.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Home {
-    /// North and east from the origin, m.
     pub ne_m: [f32; 2],
-    /// Down from the origin, m.
     pub d_m: f32,
 }
 
-/// The state and what the flight code must do.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Output {
-    /// The effective mode.
     pub state: State,
-    /// For the gate: RC loss must not disarm.
     pub hands_off: bool,
-    /// The flight code uses centred synthetic sticks with switch6 treated as High.
     pub synthetic_sticks: bool,
-    /// The answer to this step's command, if one was given.
     pub command: Option<CommandResult>,
-    /// Home, when set.
     pub home: Option<Home>,
-    /// The return height above home latched at RETURN entry, m; `None` outside RETURN.
     pub return_height_m: Option<f32>,
-    /// Events.
     pub events: Events,
-    /// LAND: selects the LAND law only; it triggers no disarm (WR1: the ground exit is the state machine's)
     pub landing: bool,
-    /// LAND flying [`LandLaw::Hold`].
     pub land_holds_position: bool,
-    /// LAND and TAKEOVER's descent: the horizontal law; `None` otherwise.
     pub land_law: Option<LandLaw>,
-    /// The highest level the flight code may demand this step, from this step's flags.
     pub demand: Demand,
-    /// TAKEOVER after the battery was critical in it, or with the track fault: fly the LAND law with the synthetic
-    /// sticks and `land_law`; hand-over stays possible.
     pub takeover_descent: bool,
-    /// For the gate: a report with arm OFF must not disarm.
     pub arm_off_holds: bool,
-    /// For the gate: disarm in this step. STOP entered this step with `armed` true.
     pub disarm: bool,
-    /// The horizontal speed limit for the position controller, m/s: v_ho ([`speed_limit_xy_ms`]) in a hands-off state,
-    /// `PILOT_SPEED_XY` in force otherwise.
     pub speed_limit_xy_ms: f32,
-    /// Why the present state was entered; `None` before the first change (the initial STOP)
     pub reason: Option<Reason>,
-    /// STOP entered this step from armed by the arm switch (`disarm` with `ArmMsOff`, `ArmOff` or `ArmOffGround`): the
-    /// ground predicate of that step (`ground`); `None` otherwise.
     pub arm_stop_ground: Option<bool>,
 }
 
-/// The hands-off state machine.
 #[derive(Clone, Debug)]
 pub struct HandsOff {
     state: State,
-    /// Stick loss, us: the gate's RC_FS_TIMEOUT (`Tuning::rc_fs_timeout_us`, decision Numbers "hands-off entry 1.0 s")
     stick_loss_us: u64,
-    /// Set when the pilot flies; cleared on entry to any hands-off state.
     pilot_latch: bool,
-    /// P, "lock open": a counting report had arm ON and switch6 High.
     lock_open: bool,
-    /// The battery was critical in this TAKEOVER; cleared on any state change.
     descent: bool,
-    /// A mission place exists (AUTO, or HOLD after a pause that kept it)
     place: bool,
-    /// The plan id at Start.
     flown_plan: Option<u32>,
     return_height_m: Option<f32>,
     was_armed: bool,
     home_d: Option<f32>,
     home_ne: Option<[f32; 2]>,
-    /// This arming may still latch home (armed, before take-off;)
     home_window: bool,
-    /// The flight's source: the newest report's at the first armed step, which is the gate's arming report's source;
-    /// `None` on disarmed steps.
     source: Option<RcSource>,
-    /// "Ever airborne": the low mark (`Inputs::lifted`) or the airborne latch has been set at an armed step since
-    /// arming; cleared on a disarmed step.
     ever_airborne: bool,
-    /// The tier for exits and the stick-loss entry.
     debounced: Tier,
-    /// The first step of the present run of steps below T3'.
     below_t3_since: Option<u64>,
-    /// The first step of the present run of T1 steps.
     below_t2_since: Option<u64>,
-    /// Track_fault, a landing cause of its own; set by `track_error_m` or by the distance from the anchor,
-    /// cleared on a disarmed step only.
     track_fault: bool,
-    /// The previous step's state is one the check covers: HOLD, AUTO, RETURN, TAKEOVER, or LAND holding position.
     track_covered: bool,
-    /// The anchor A (NE, m) and the braking allowance b (m) of the present fixed-target segment; `None` outside one
-    /// and until a step of it has a valid, finite NE position and velocity.
     anchor: Option<([f32; 2], f32)>,
-    /// A fixed-target segment has begun and its anchor is not set yet.
     anchor_pending: bool,
-    /// Why the present state was entered (`None` before the first change)
     reason: Option<Reason>,
-    /// The LOW battery return is used for this arming: it fired, or a step began in RETURN, LAND or BLIND with LOW;
-    /// cleared on a disarmed step.
     low_done: bool,
-    /// Why the mission switch's HOLD was refused at the latest step (`None`: not asked for, or entered). Text only.
     hold_refused: Option<Refusal>,
 }
 
 impl HandsOff {
-    /// STOP, disarmed, no home. The stick-loss time is the gate's (`tuning.rc_fs_timeout_us`)
     pub fn new(tuning: &Tuning) -> Self {
         Self {
             state: State::Stop,
@@ -595,23 +382,18 @@ impl HandsOff {
         }
     }
 
-    /// Why the mission switch's HOLD was refused at the latest step: in PILOT, a live report with the mission switch
-    /// ON and switch6 High, and HOLD not entered. Text only; `None` otherwise.
     pub fn hold_refused(&self) -> Option<Refusal> {
         self.hold_refused
     }
 
-    /// Why the present state was entered; `None` before the first change.
     pub fn reason(&self) -> Option<Reason> {
         self.reason
     }
 
-    /// The present state.
     pub fn state(&self) -> State {
         self.state
     }
 
-    /// Home, when set.
     pub fn home(&self) -> Option<Home> {
         match (self.home_ne, self.home_d) {
             (Some(ne_m), Some(d_m)) => Some(Home { ne_m, d_m }),
@@ -619,22 +401,18 @@ impl HandsOff {
         }
     }
 
-    /// The H12 track fault is latched (until a disarmed step)
     pub fn track_fault(&self) -> bool {
         self.track_fault
     }
 
-    /// The anchor A (NE, m) and the braking allowance b (m) in force, when set.
     pub fn anchor(&self) -> Option<([f32; 2], f32)> {
         self.anchor
     }
 
-    /// "Ever airborne" in force: the latch set at an armed step since arming, as of the latest step.
     pub fn ever_airborne(&self) -> bool {
         self.ever_airborne
     }
 
-    /// One flight step.
     pub fn step(&mut self, i: &Inputs) -> Output {
         let fresh = i
             .crsf
@@ -649,15 +427,12 @@ impl HandsOff {
             self.source = i.crsf.map(|r| r.source);
         }
         self.ever_airborne = i.armed && (self.ever_airborne || i.airborne || i.lifted);
-        // The previous step's distance against X, in the state that step flew; latched until disarmed.
         let x = track_fault_m(i.speed_xy_ms);
         if !i.armed {
             self.track_fault = false;
         } else if self.track_covered && i.airborne && i.track_error_m.is_some_and(|d| d.is_nan() || d > x) {
             self.track_fault = true;
         }
-        // This step's distance from the anchor against X + b on every step with a valid NE velocity (and position);
-        // not a number trips.
         let instant = self.instant_tier(i);
         let anchor_read = match self.state {
             State::Hold | State::Takeover => true,
@@ -726,8 +501,6 @@ impl HandsOff {
         }
     }
 
-    /// A fixed-target segment begins on entry to HOLD, TAKEOVER or LAND holding position (`land_hold`) from PILOT,
-    /// AUTO or RETURN; its anchor is set at its first step with a valid, finite NE position and velocity.
     fn update_anchor(&mut self, was: State, land_hold: bool, i: &Inputs) {
         let entry = was != self.state
             && matches!(was, State::Pilot | State::Auto | State::Return)
@@ -748,12 +521,10 @@ impl HandsOff {
         }
     }
 
-    /// Heading_ok = the input only (the track fault is a landing cause of its own)
     fn heading_ok(&self, i: &Inputs) -> bool {
         i.heading_ok
     }
 
-    /// This step's tier with T3' (T3 needs `heading_ok`)
     fn instant_tier(&self, i: &Inputs) -> Tier {
         match i.tier {
             Tier::T3 if self.heading_ok(i) => Tier::T3,
@@ -762,7 +533,6 @@ impl HandsOff {
         }
     }
 
-    /// A drop below a level counts once it has lasted `TIER_DEBOUNCE_US` without a break; a rise at once.
     fn update_tier(&mut self, now: u64, instant: Tier) {
         if instant == Tier::T3 {
             self.below_t3_since = None;
@@ -784,7 +554,6 @@ impl HandsOff {
         };
     }
 
-    /// LAND, or BLIND when the debounced tier is T1.
     fn land_state(&self) -> State {
         if self.debounced == Tier::T1 {
             State::Blind
@@ -793,8 +562,6 @@ impl HandsOff {
         }
     }
 
-    /// D and NE each at the first armed step where they are valid while not airborne; the window closes on airborne;
-    /// home is both or nothing; cleared at disarm.
     fn update_home(&mut self, i: &Inputs) {
         if !i.armed {
             self.home_d = None;
@@ -821,23 +588,18 @@ impl HandsOff {
         self.was_armed = i.armed;
     }
 
-    /// On the ground: neither the airborne latch nor (since arming) ever airborne, or TD held.
     fn ground(&self, i: &Inputs) -> bool {
         !i.airborne && (!self.ever_airborne || i.td_held)
     }
 
-    /// Not a CRSF flight: a MAVLink flight, or disarmed.
     fn ho_allowed(&self) -> bool {
         self.source != Some(RcSource::Crsf)
     }
 
-    /// Armed on a receiver report.
     fn mavlink_flight(&self) -> bool {
         self.source == Some(RcSource::Receiver)
     }
 
-    /// Section 2, the transition table of a MAVLink flight, in its priority order: the arm columns 4 and 5.
-    /// Newest report, stale or not), columns 2 and 3, each state's own exits (column 6 among them)
     fn mission_switch(&mut self, i: &Inputs, fresh: bool, ev: &mut Events) {
         if i.battery_low && matches!(self.state, State::Return | State::Land | State::Blind) {
             self.low_done = true;
@@ -929,7 +691,6 @@ impl HandsOff {
                 }
             }
             if self.state == State::Pilot && live.is_some_and(|r| r.mission && r.switch6 == Switch3::High) {
-                // The same rule as before (airborne and `hold_entry_check` clear), keeping why it refused.
                 let refused = if !i.airborne {
                     Some(Refusal::NotAirborne)
                 } else {
@@ -952,7 +713,6 @@ impl HandsOff {
         }
     }
 
-    /// The state table's exits that are not commands.
     fn automatic(&mut self, i: &Inputs, fresh: bool, ev: &mut Events) {
         if self.mavlink_flight() {
             self.mission_switch(i, fresh, ev);
@@ -962,7 +722,6 @@ impl HandsOff {
             self.go(State::Stop, if i.armed { Reason::ArmOff } else { Reason::Disarmed }, i, ev);
             return;
         }
-        // Guarded by the touchdown rule TD (N10 (i); ArduPilot land_complete)
         if self.state.is_hands_off() && !i.airborne && i.td_held {
             self.go(State::Stop, Reason::Landed, i, ev);
             return;
@@ -1002,7 +761,6 @@ impl HandsOff {
                     self.go(State::Land, Reason::Tier, i, ev);
                 }
             }
-            // Not reachable on a CRSF flight.
             State::Hold | State::Auto | State::Return => {}
         }
         if self.state == State::Takeover && (i.battery_critical || self.track_fault) {
@@ -1010,7 +768,6 @@ impl HandsOff {
         }
     }
 
-    /// This step's counting report sets P; after P, arm ON and switch6 not High sets the pilot latch.
     fn lock(&mut self, i: &Inputs) {
         let Some(r) = i.crsf.filter(|r| r.arm) else {
             return;
@@ -1022,8 +779,6 @@ impl HandsOff {
         self.lock_open |= high;
     }
 
-    /// Sticks lost in PILOT or TAKEOVER: with the latch false, STOP if never airborne since arming.
-    /// or the latch) or TD has held, else LAND (or BLIND); LAND (or BLIND) with the track fault.
     fn lost(&self, i: &Inputs) -> State {
         if !i.airborne {
             if !self.ever_airborne || i.td_held {
@@ -1043,7 +798,6 @@ impl HandsOff {
         }
     }
 
-    /// Now minus the newer of the last CRSF report and the last radio HEARTBEAT.
     fn link_age(&self, i: &Inputs) -> u64 {
         let newest = match (i.crsf.map(|r| r.t_us), i.last_radio_heartbeat_us) {
             (Some(a), Some(b)) => Some(a.max(b)),
@@ -1052,13 +806,11 @@ impl HandsOff {
         newest.map_or(u64::MAX, |t| i.now_us.saturating_sub(t))
     }
 
-    /// A station HEARTBEAT on the radio link within `STATION_LOST_US`.
     fn station_present(i: &Inputs) -> bool {
         i.last_radio_heartbeat_us
             .is_some_and(|t| i.now_us.saturating_sub(t) <= STATION_LOST_US)
     }
 
-    /// The reason of the landing exits of HOLD and AUTO: the first of their three conditions that holds.
     fn land_reason(&self, i: &Inputs) -> Reason {
         if self.debounced != Tier::T3 {
             Reason::Tier
@@ -1069,7 +821,6 @@ impl HandsOff {
         }
     }
 
-    /// The reason of RETURN's exit: the landing conditions first, then home reached.
     fn return_reason(&self, i: &Inputs) -> Reason {
         if self.debounced != Tier::T3 || i.battery_critical || self.track_fault {
             self.land_reason(i)
@@ -1083,7 +834,6 @@ impl HandsOff {
         ev.place_dropped = true;
     }
 
-    /// AUTO to HOLD with the place kept.
     fn pause(&mut self, reason: Reason, i: &Inputs, ev: &mut Events) {
         self.go(State::Hold, reason, i, ev);
         self.place = true;
@@ -1091,7 +841,6 @@ impl HandsOff {
         ev.place_kept = true;
     }
 
-    /// Enters `next` (no effect when it is the present state)
     fn go(&mut self, next: State, reason: Reason, i: &Inputs, ev: &mut Events) {
         if next == self.state {
             return;
@@ -1107,8 +856,6 @@ impl HandsOff {
         self.return_height_m = None;
         if next == State::Return {
             let present = self.home_d.map_or(0.0, |d| d - i.position_d_m);
-            // H_r = max(present, min(return height, GDN_ALT_MAX in force)); a non-finite return height is
-            // none.
             let alt_max = i.mission.alt_max_m;
             let cap = if alt_max.is_finite() && alt_max > 0.0 { alt_max } else { fw_core::mission::ALT_MAX_DEFAULT };
             self.return_height_m = Some(
@@ -1119,7 +866,6 @@ impl HandsOff {
             );
         }
         if next == State::Stop {
-            // Disarmed: only a CRSF report arms, so the next arming is the pilot's.
             self.flown_plan = None;
             self.pilot_latch = true;
         }
@@ -1127,7 +873,6 @@ impl HandsOff {
         self.reason = Some(reason);
     }
 
-    /// And the lead's rulings: the answer, and the change at this step when ACCEPTED.
     fn command(&mut self, c: StationCommand, i: &Inputs, ev: &mut Events) -> CommandResult {
         use CommandResult::{Accepted, Denied};
         if c.link != Link::Radio {
@@ -1190,8 +935,6 @@ impl HandsOff {
         }
     }
 
-    /// A command into HOLD is DENIED when one of HOLD's automatic exits would fire on this step's facts; the track
-    /// fault answers NotT3.
     fn hold_entry_check(&self, i: &Inputs) -> Option<DenyReason> {
         if self.debounced != Tier::T3 || self.track_fault {
             Some(DenyReason::NotT3)
@@ -1206,8 +949,6 @@ impl HandsOff {
         }
     }
 
-    /// Return needs home; then the no-bounce rule for RETURN's automatic exits (arrival excepted);
-    /// The track fault answers NotT3.
     fn return_check(&self, i: &Inputs) -> Option<DenyReason> {
         if self.home().is_none() {
             Some(DenyReason::NoHome)
@@ -1220,7 +961,6 @@ impl HandsOff {
         }
     }
 
-    /// Start's conditions in the contract's order, the lead's height ruling after the list's; the first that fails.
     fn start_check(&self, i: &Inputs) -> Option<DenyReason> {
         if !Self::station_present(i) {
             return Some(DenyReason::StationAbsent);
@@ -1270,11 +1010,8 @@ impl HandsOff {
     }
 }
 
-/// Simulator test hook (feature `sim`, not in the flight image; MARV-sim hands-off campaign, H13's rule-off control).
-/// Placed after the flight code so that the flight image is byte-identical without the feature.
 #[cfg(feature = "sim")]
 impl HandsOff {
-    /// Forgets the anchor (and a pending one), so the anchor distance cannot set the track fault.
     pub fn sim_clear_anchor(&mut self) {
         self.anchor = None;
         self.anchor_pending = false;
@@ -1288,10 +1025,9 @@ mod tests {
 
     const T0: u64 = 1_000_000_000;
     const S: u64 = 1_000_000;
-    /// `Tuning::DEFAULT.rc_fs_timeout_us`.
     const LOSS: u64 = 1_000_000;
+    const _: () = assert!(LOSS == Tuning::DEFAULT.rc_fs_timeout_us);
     const PLAN: u32 = 7;
-    /// Made-up local positions (m from the origin), not coordinates.
     const HOME_NE: [f32; 2] = [3.0, -4.0];
     const HOME_D: f32 = -0.5;
 
@@ -1325,8 +1061,6 @@ mod tests {
     }
 
     impl Rig {
-        /// Disarmed on the ground at home, a fresh receiver report (High, arm on, mission switch OFF), the station
-        /// present: the rigs below fly MAVLink flights.
         fn new() -> Rig {
             let i = Inputs {
                 now_us: T0,
@@ -1385,13 +1119,10 @@ mod tests {
             self.i.crsf.map_or(0, |r| r.t_us)
         }
 
-        /// A new report at `t` with these sticks and switches, the mission switch OFF, from the source of the previous
-        /// one.
         fn report_with(&mut self, t: u64, sticks: Sticks, switch6: Switch3, arm: bool) -> Output {
             self.report_full(t, sticks, switch6, arm, false)
         }
 
-        /// A new report at `t`, from the source of the previous one.
         fn report_full(&mut self, t: u64, sticks: Sticks, switch6: Switch3, arm: bool, mission: bool) -> Output {
             let source = self.i.crsf.map_or(RcSource::Receiver, |r| r.source);
             self.i.crsf = Some(RcSample {
@@ -1405,19 +1136,16 @@ mod tests {
             self.at(t)
         }
 
-        /// A new report at `t` with full sticks and the mission switch ON.
         fn report_ms(&mut self, t: u64, switch6: Switch3, arm: bool) -> Output {
             self.report_full(t, FULL, switch6, arm, true)
         }
 
-        /// As `new`, the report from CRSF: the rigs built on it fly CRSF flights.
         fn crsf() -> Rig {
             let mut r = Rig::new();
             r.i.crsf = r.i.crsf.map(|s| RcSample { source: RcSource::Crsf, ..s });
             r
         }
 
-        /// `pilot` on a CRSF flight.
         fn crsf_pilot() -> Rig {
             let mut r = Rig::crsf();
             assert_eq!(r.step().state, State::Stop);
@@ -1430,7 +1158,6 @@ mod tests {
             r
         }
 
-        /// Sticks lost on T3 in the air on a CRSF flight: LAND, with the station's heartbeat.
         fn crsf_land() -> Rig {
             let mut r = Rig::crsf_pilot();
             let t = r.last_report() + LOSS + 1;
@@ -1438,7 +1165,6 @@ mod tests {
             r
         }
 
-        /// Sticks lost in the air after T1 has lasted 1.0 s, on a CRSF flight: BLIND.
         fn crsf_blind() -> Rig {
             let mut r = Rig::crsf_pilot();
             assert_eq!(r.drop_tier(Tier::T1).state, State::Pilot);
@@ -1447,8 +1173,6 @@ mod tests {
             r
         }
 
-        /// `crsf_land`, then a fresh CRSF report with switch6 Low: TAKEOVER.
-        /// MAVLink-flight rule)
         fn crsf_takeover() -> Rig {
             let mut r = Rig::crsf_land();
             let t = r.now() + 1_000;
@@ -1460,7 +1184,6 @@ mod tests {
             self.report_with(t, FULL, switch6, true)
         }
 
-        /// The station's heartbeat at `t`, then a step at `t`.
         fn heartbeat(&mut self, t: u64) -> Output {
             self.i.last_radio_heartbeat_us = Some(t);
             self.at(t)
@@ -1477,7 +1200,6 @@ mod tests {
             self.cmd_on(command, Link::Radio)
         }
 
-        /// Armed (home latched), airborne, PILOT, 10 m above home.
         fn pilot() -> Rig {
             let mut r = Rig::new();
             assert_eq!(r.step().state, State::Stop);
@@ -1492,7 +1214,6 @@ mod tests {
             r
         }
 
-        /// Sticks lost on T3 in the air: HOLD, with the station's heartbeat at that step.
         fn hold() -> Rig {
             let mut r = Rig::pilot();
             let t = r.last_report() + LOSS + 1;
@@ -1501,8 +1222,6 @@ mod tests {
             r
         }
 
-        /// HOLD, then the station's heartbeat and a report with the mission switch ON, arm ON and High: HOLD stays
-        /// (N19 column 1) and Start may be given.
         fn ms_hold() -> Rig {
             let mut r = Rig::hold();
             let t = r.now() + 1_000;
@@ -1511,7 +1230,6 @@ mod tests {
             r
         }
 
-        /// `ms_hold`, then Start.
         fn auto() -> Rig {
             let mut r = Rig::ms_hold();
             let out = r.cmd(Command::Start);
@@ -1521,7 +1239,6 @@ mod tests {
             r
         }
 
-        /// Link age above 10 s in HOLD with home and T3.
         fn ret() -> Rig {
             let mut r = Rig::hold();
             let t = r.now() + LINK_LOSS_US + 1;
@@ -1538,19 +1255,16 @@ mod tests {
             r
         }
 
-        /// This step's tier becomes `tier` (the first step of the drop)
         fn drop_tier(&mut self, tier: Tier) -> Output {
             self.i.tier = tier;
             self.step()
         }
 
-        /// The drop has lasted `TIER_DEBOUNCE_US`.
         fn hold_drop(&mut self) -> Output {
             let t = self.now() + TIER_DEBOUNCE_US;
             self.at(t)
         }
 
-        /// Sticks lost in the air after T1 has lasted 1.0 s.
         fn blind() -> Rig {
             let mut r = Rig::pilot();
             assert_eq!(r.drop_tier(Tier::T1).state, State::Pilot);
@@ -1559,7 +1273,6 @@ mod tests {
             r
         }
 
-        /// HOLD, then a fresh report with switch6 Low.
         fn takeover() -> Rig {
             let mut r = Rig::hold();
             let t = r.now() + 1_000;
@@ -1572,8 +1285,6 @@ mod tests {
     fn denied(reason: DenyReason) -> Option<CommandResult> {
         Some(CommandResult::Denied(reason))
     }
-
-    // ---- PILOT ----
 
     #[test]
     fn hands_off_pilot_entry_is_arming_by_crsf_from_stop() {
@@ -1612,8 +1323,6 @@ mod tests {
         let out = r.at(t);
         assert_eq!((out.state, out.hands_off), (State::Stop, false));
     }
-
-    // ---- TAKEOVER ----
 
     #[test]
     fn hands_off_takeover_entry_from_every_hands_off_state() {
@@ -1665,8 +1374,6 @@ mod tests {
         let t = r.last_report() + LOSS + 1;
         assert_eq!(r.at(t).state, State::Stop);
     }
-
-    // ---- (as amended by) ----
 
     #[test]
     fn hands_off_i3_full_sticks_low_or_middle_before_high_keep_synthetic_sticks() {
@@ -1724,8 +1431,6 @@ mod tests {
         assert_eq!(r.report(t, Switch3::Low).state, State::Takeover);
     }
 
-    // ---- HOLD ----
-
     #[test]
     fn hands_off_hold_entries_from_auto() {
         let mut r = Rig::auto();
@@ -1771,8 +1476,6 @@ mod tests {
         r.i.battery_critical = true;
         assert_eq!(r.step().state, State::Land);
     }
-
-    // ---- I4 ----
 
     #[test]
     fn hands_off_i4_link_age_runs_from_the_newer_of_crsf_and_the_radio_heartbeat() {
@@ -1823,8 +1526,6 @@ mod tests {
         assert_eq!(r.at(t).state, State::Return);
     }
 
-    // ---- AUTO ----
-
     #[test]
     fn hands_off_i5_auto_pauses_at_5_s_without_the_radio_heartbeat_place_kept() {
         let mut r = Rig::auto();
@@ -1853,8 +1554,6 @@ mod tests {
         assert_eq!(out.state, State::Land);
         assert!(out.landing);
     }
-
-    // ---- I6 ----
 
     #[test]
     fn hands_off_i6_new_plan_in_auto_holds_with_the_place_dropped() {
@@ -1895,8 +1594,6 @@ mod tests {
         assert_eq!(r.step().state, State::Land);
     }
 
-    // ---- RETURN ----
-
     #[test]
     fn hands_off_return_height_is_latched_at_entry() {
         let mut r = Rig::ret();
@@ -1920,8 +1617,6 @@ mod tests {
         assert_eq!(r.at(t).return_height_m, Some(10.0));
     }
 
-    /// H_r = max(present, min(stored return height, GDN_ALT_MAX in force)); a non-finite or non-positive
-    /// limit is the default 50 m; no mission: the present height.
     #[test]
     fn fx3_return_height_is_capped_at_gdn_alt_max() {
         let enter = |ret: Option<f32>, alt_max: f32, present: f32| {
@@ -1980,8 +1675,6 @@ mod tests {
         assert!(out.events.place_dropped);
     }
 
-    // ---- LAND ----
-
     #[test]
     fn hands_off_land_entries() {
         assert!(Rig::land().step().landing);
@@ -2010,8 +1703,6 @@ mod tests {
         assert_eq!(out.home, None);
     }
 
-    /// The ground exit needs TD held (`td_held`): a hands-off state that reads the latch false
-    /// stays, hands-off and not disarming, while `td_held` is false.
     #[test]
     fn hands_off_wr1_ground_exit_is_guarded_by_td() {
         let rigs: [(&str, fn() -> Rig); 4] = [("hold", Rig::hold), ("land", Rig::land), ("blind", Rig::blind), ("takeover", Rig::takeover)];
@@ -2032,8 +1723,6 @@ mod tests {
         }
     }
 
-    /// Sticks lost in PILOT or TAKEOVER with the latch false after take-off give LAND.
-    /// on T1, by the debounced tier) while TD has not held.
     #[test]
     fn hands_off_n10_stick_loss_with_the_latch_false_after_take_off_lands_until_td() {
         for (tier, want) in [(Tier::T3, State::Land), (Tier::T2, State::Land), (Tier::T1, State::Blind)] {
@@ -2077,8 +1766,6 @@ mod tests {
         let t = r.last_report() + LOSS + 1;
         assert_eq!(r.at(t).state, State::Stop, "re-armed, never airborne since");
     }
-
-    // ---- STOP and BLIND ----
 
     #[test]
     fn hands_off_disarm_is_stop_from_every_state() {
@@ -2142,8 +1829,6 @@ mod tests {
         }
     }
 
-    // ---- I8 ----
-
     #[test]
     fn hands_off_i8_home_latches_once_per_arming_on_the_ground() {
         let mut r = Rig::new();
@@ -2198,8 +1883,6 @@ mod tests {
         assert_eq!(r.at(t).state, State::Land);
     }
 
-    /// Seeded walk: RETURN and Start never happen without home; disarmed is STOP; `hands_off` follows the state; The
-    /// level the flight code may demand never exceeds this step's flags.
     #[test]
     fn hands_off_i8_i12_walk_never_returns_or_starts_without_home_and_never_demands_uncovered() {
         let mut rng = Lcg(0x5eed_0001);
@@ -2315,8 +1998,6 @@ mod tests {
         assert_eq!(r.step().home, None);
     }
 
-    // ---- Exit priority, pairs in the same step ----
-
     #[test]
     fn hands_off_b1_each_pair_of_exits_gives_the_higher_one() {
         let mut r = Rig::hold();
@@ -2370,8 +2051,6 @@ mod tests {
         assert_eq!(r.report(t, Switch3::Low).state, State::Takeover, "return: CRSF over arrival");
     }
 
-    // ---- No one-step HOLD ----
-
     #[test]
     fn hands_off_b2_commands_into_hold_denied_when_hold_would_leave_at_once() {
         let mut r = Rig::land();
@@ -2411,8 +2090,6 @@ mod tests {
         assert_eq!(r.cmd(Command::Abort).command, denied(DenyReason::LinkLost));
     }
 
-    // ---- T3' ----
-
     #[test]
     fn hands_off_b4_heading_not_ok_at_stick_loss_on_t3_lands() {
         let mut r = Rig::pilot();
@@ -2445,8 +2122,6 @@ mod tests {
         let out = r.step();
         assert_eq!((out.state, out.land_holds_position, out.demand), (State::Land, false, Demand::Altitude));
     }
-
-    // ---- Debounced downgrades ----
 
     #[test]
     fn hands_off_b5_one_step_vertical_flag_drop_changes_no_state() {
@@ -2486,8 +2161,6 @@ mod tests {
         assert_eq!(r.at(t1 + TIER_DEBOUNCE_US).state, State::Land);
     }
 
-    // ---- A kept place survives only Start ----
-
     #[test]
     fn hands_off_b7_every_exit_from_hold_drops_a_kept_place() {
         let paused = || {
@@ -2510,10 +2183,6 @@ mod tests {
         assert_eq!(r.cmd(Command::Start).events.start, Some(StartAt::KeptPlace));
     }
 
-    // ---- I9 ----
-
-    /// HOLD with the station present, entered with the vehicle `vehicle_m` north of home.
-    /// hold: the anchor), the farthest waypoint at `waypoint_m`.
     fn start_at(vehicle_m: f32, waypoint_m: f32) -> Output {
         let mut r = Rig::pilot();
         r.i.position_ne_m = [HOME_NE[0] + vehicle_m, HOME_NE[1]];
@@ -2534,8 +2203,6 @@ mod tests {
         assert_eq!((out.state, out.command), (State::Auto, Some(CommandResult::Accepted)));
         assert_eq!(start_at(1000.0, 1000.0).command, Some(CommandResult::Accepted));
     }
-
-    // ---- Start conditions ----
 
     #[test]
     fn hands_off_each_start_condition_alone_is_denied_with_its_reason() {
@@ -2602,8 +2269,6 @@ mod tests {
         assert_eq!(r.report_ms(t, Switch3::Middle, true).state, State::Hold);
         assert_eq!(r.cmd(Command::Start).command, denied(DenyReason::SwitchNotHigh));
     }
-
-    // ---- Commands ----
 
     #[test]
     fn hands_off_commands_on_a_crsf_flight_are_refused_with_code_3() {
@@ -2678,10 +2343,6 @@ mod tests {
         }
     }
 
-    // ---- CRSF flights ----
-
-    /// On a CRSF flight a stick loss on T3' gives LAND: never HOLD, AUTO or RETURN, no mission event, no command
-    /// accepted, and never STOP from a stick loss in the air.
     #[test]
     fn hands_off_crsf_walk_gives_no_hold_and_no_mission() {
         let mut rng = Lcg(0x5eed_0000);
@@ -2710,9 +2371,6 @@ mod tests {
         }
     }
 
-    // ---- Review follow-up ----
-
-    /// Arm OFF with the mission switch OFF is STOP in the same step, in every state, in the air and on the ground.
     #[test]
     fn hands_off_arm_switch_off_in_the_same_step_from_every_state() {
         let rigs: [(&str, fn() -> Rig, State); 9] = [
@@ -2854,9 +2512,6 @@ mod tests {
         }
     }
 
-    // ---- The take-over lock ----
-
-    /// LAND on a CRSF flight, then CRSF returns with this arm switch and switch6.
     fn returns_with(switch6: Switch3, arm: bool) -> (Rig, Output) {
         let mut r = Rig::crsf_land();
         let t = r.now() + 1_000;
@@ -2906,7 +2561,6 @@ mod tests {
         assert_eq!((out.state, out.arm_off_holds), (State::Stop, false));
     }
 
-    /// Armed and airborne in PILOT on a CRSF flight, then sticks lost on T3: LAND.
     fn lost_with() -> Rig {
         let mut r = Rig::crsf();
         r.step();
@@ -2920,7 +2574,6 @@ mod tests {
         r
     }
 
-    /// An arm-OFF report on return stops in that step, in the air and on the ground.
     #[test]
     fn hands_off_c1_a3_arm_off_on_return_is_stop_at_once() {
         for airborne in [true, false] {
@@ -2995,8 +2648,6 @@ mod tests {
         assert_eq!((out.state, out.takeover_descent), (State::Land, false));
         assert_eq!(r.step().state, State::Land);
     }
-
-    // ---- Return ----
 
     #[test]
     fn hands_off_c3_return_from_hold_and_auto_drops_the_place_and_latches_the_height() {
@@ -3095,7 +2746,6 @@ mod tests {
         }
     }
 
-    /// For Return: DENIED leaves the state, at this step and the next.
     #[test]
     fn hands_off_c3_return_no_bounce() {
         let ret = StationCommand {
@@ -3159,8 +2809,6 @@ mod tests {
             assert_eq!(usize::from(reason.code()), k + 1 + usize::from(k > 0), "{reason:?}: 1, 3..=19; 0 reserved, 2 and 20 retired");
         }
     }
-
-    // ---- Ground exit, WR2 disarm ----
 
     #[test]
     fn hands_off_wr1_every_hands_off_state_with_the_latch_false_is_stop_in_that_step() {
@@ -3271,8 +2919,6 @@ mod tests {
         }
     }
 
-    /// One random step: time moves 0 to 2 s (now and then 10 to 12 s with no report and no heartbeat), every input may
-    /// change; armed and airborne change rarely.
     fn random_inputs(rng: &mut Lcg, i: &mut Inputs, receiver: bool) {
         let silent = rng.chance(5);
         i.now_us += if silent {
@@ -3333,10 +2979,6 @@ mod tests {
         i.battery_critical = rng.chance(3);
     }
 
-    // ---- The hold-integrity distance check ----
-
-    /// One step over X, then back below: set at the step that receives the distance, kept until the disarm edge; LAND
-    /// At that step (a landing cause of its own: no debounce), T3' kept (the demand stays Position)
     #[test]
     fn h12_one_step_over_x_latches_until_the_disarm_edge_and_lands_braking_at_that_step() {
         let mut r = Rig::hold();
@@ -3383,8 +3025,6 @@ mod tests {
         }
     }
 
-    /// The states the check covers (HOLD, AUTO, RETURN, LAND on T3', and TAKEOVER:, it flies HOLD's law); never
-    /// LAND without T3', BLIND, PILOT, STOP, a disarmed step or a step with the airborne latch false.
     #[test]
     fn h12_only_the_covered_states_armed_and_airborne_set_it() {
         let land_t2 = || {
@@ -3424,7 +3064,6 @@ mod tests {
         }
     }
 
-    /// PILOT: any distance changes nothing, and stick loss later still gives HOLD.
     #[test]
     fn h12_in_pilot_the_distance_never_sets_it_and_never_changes_an_output() {
         let (mut a, mut b) = (Rig::pilot(), Rig::pilot());
@@ -3439,8 +3078,6 @@ mod tests {
         assert_eq!(b.heartbeat(t).state, State::Hold);
     }
 
-    /// The distance belongs to the step it was measured in: the input of the step that enters HOLD is PILOT's and is
-    /// not checked; the next step's is HOLD's.
     #[test]
     fn h12_the_entry_step_checks_the_previous_state_s_distance() {
         let mut r = Rig::pilot();
@@ -3453,8 +3090,6 @@ mod tests {
         assert!(r.h.track_fault());
     }
 
-    /// Heading_ok = the input only: T3' (the demand) follows the input whatever the fault; the fault lands at once, so
-    /// Start meets LAND (NotInThisState); Start's own check denies a latched fault as HeadingNotOk.
     #[test]
     fn h14_heading_ok_is_the_input_only_and_start_is_denied_with_the_fault() {
         for (heading, fault) in [(true, false), (true, true), (false, false), (false, true)] {
@@ -3480,9 +3115,6 @@ mod tests {
         assert_eq!(r.h.start_check(&r.i), Some(DenyReason::HeadingNotOk));
     }
 
-    // ---- The anchor, the braking allowance, the speed cap and X ----
-
-    /// PILOT, then sticks lost at `ne` moving `v`: HOLD.
     fn hold_from(ne: [f32; 2], v: [f32; 2]) -> Rig {
         let mut r = Rig::pilot();
         r.i.position_ne_m = ne;
@@ -3492,7 +3124,6 @@ mod tests {
         r
     }
 
-    /// None in PILOT; at the entry step A = the position and b = |v|^2 / (2 x 3.0 m/s^2)
     #[test]
     fn h13_the_anchor_and_the_braking_allowance_are_set_at_the_entry_step() {
         assert_eq!(Rig::pilot().h.anchor(), None);
@@ -3502,8 +3133,6 @@ mod tests {
         assert_eq!(r.h.anchor(), Some(([20.0, -7.0], 400.0 / 6.0)), "67 m at 20 m/s");
     }
 
-    /// AUTO and RETURN clear the anchor; entry from them to HOLD (Pause), TAKEOVER (a report) or LAND on T3'.
-    /// command, RETURN's arrival) sets a new one; LAND entered without T3' sets none.
     #[test]
     fn h13_auto_and_return_clear_the_anchor_and_entry_from_them_sets_a_new_one() {
         let mut r = Rig::auto();
@@ -3536,8 +3165,6 @@ mod tests {
         assert_eq!(r.h.anchor(), None);
     }
 
-    /// A 0.5 s tier dip (Altitude) with the vehicle 2 m away, then HOLD -> TAKEOVER -> HOLD moved and moving: A and b
-    /// kept.
     #[test]
     fn h13_the_anchor_is_kept_through_a_tier_dip_and_hold_takeover_hold_and_re_set_after_a_hand_back() {
         let mut r = hold_from([10.0, 10.0], [0.0, 0.0]);
@@ -3572,7 +3199,6 @@ mod tests {
         assert_eq!(r.h.anchor(), Some(([30.0, 10.0], 0.0)));
     }
 
-    /// V0 3 m/s (b 1.5 m): exactly X + b does not trip; one ULP over, infinity and not a number do.
     #[test]
     fn h13_exactly_x_plus_b_does_not_trip_one_ulp_over_and_not_a_number_do() {
         let bound = track_fault_m(Tuning::DEFAULT.pilot_speed_xy_ms) + 1.5;
@@ -3588,8 +3214,6 @@ mod tests {
         }
     }
 
-    /// The anchor distance is read on a T2 step (Altitude: no target distance); not on a step with the NE velocity or
-    /// position not valid, nor with the airborne latch false.
     #[test]
     fn h13_the_anchor_distance_is_read_on_a_tier_dip_step_and_only_with_the_ne_valid() {
         let cases: [(bool, fn(&mut Rig)); 4] = [
@@ -3608,8 +3232,6 @@ mod tests {
         }
     }
 
-    /// Entry with the NE position or velocity not valid or not finite.
-    /// Than the debounce, so HOLD): no anchor, stale or zero.
     #[test]
     fn h13_an_entry_without_a_valid_ne_sets_the_anchor_at_the_first_valid_step() {
         let cases: [fn(&mut Rig); 4] = [
@@ -3643,8 +3265,6 @@ mod tests {
         }
     }
 
-    /// X for PILOT_SPEED_XY 3, 5 and 20 (capped to 5) is 7, 5 and 5 m; the speed limit is v_ho in every hands-off
-    /// state and the speed in force in PILOT and STOP.
     #[test]
     fn h13_x_and_the_speed_limit_follow_the_speed_in_force_capped_at_5() {
         for (v, x, v_ho) in [(3.0f32, 7.0f32, 3.0f32), (5.0, 5.0, 5.0), (20.0, 5.0, 5.0)] {
@@ -3681,10 +3301,6 @@ mod tests {
         }
     }
 
-    // ---- What happens after a track fault ----
-
-    /// The track fault is a landing cause ranked with battery critical: with each other automatic exit of HOLD, AUTO
-    /// And RETURN in the same step it gives LAND, as battery critical does.
     #[test]
     fn h14_the_track_fault_lands_like_battery_critical_over_every_other_exit() {
         let cases: [(&str, fn() -> Rig, fn(&mut Rig) -> u64); 5] = [
@@ -3729,8 +3345,6 @@ mod tests {
         assert!(!r.h.track_fault());
     }
 
-    /// D_A is read in TAKEOVER on a T2 step (an Altitude setpoint; TAKEOVER then flies its descent, level); in LAND
-    /// only on a step that holds (no fault, this step's T3'), where a trip gives braking at that step.
     #[test]
     fn h14_the_anchor_is_read_in_takeover_on_a_t2_step_and_in_land_only_while_it_holds() {
         let a = Some(([10.0, 10.0], 0.0));
@@ -3775,7 +3389,6 @@ mod tests {
         }
     }
 
-    /// Once latched, no hands-off state holds a point again until disarm.
     #[test]
     fn h14_a_latched_fault_resolves_every_hands_off_entry_to_land_until_disarm() {
         let mut r = Rig::hold();
@@ -3820,8 +3433,6 @@ mod tests {
         assert_eq!(r.heartbeat(t).state, State::Hold);
     }
 
-    /// Item 4 over random inputs (the random positions trip the anchor): with the fault latched the state
-    /// is never HOLD, AUTO or RETURN, TAKEOVER flies its descent, LAND never holds.
     #[test]
     fn h14_walk_a_latched_fault_never_holds_a_point() {
         let mut rng = Lcg(0x5eed_0014);
@@ -3853,9 +3464,6 @@ mod tests {
         assert!(faulted > 1_000 && land > 100 && brake > 100 && takeover > 10, "{faulted} {land} {brake} {takeover}");
     }
 
-    // ---- The mission switch ----
-
-    /// One report at `t` of the column `col` (1 to 5; 6: no report, the step past the stick-loss time)
     fn column(r: &mut Rig, col: u8) -> Output {
         let t = r.now() + 1_000;
         match col {
@@ -3871,8 +3479,6 @@ mod tests {
         }
     }
 
-    /// Each of the six columns in each state of a MAVLink flight (airborne, T3', home set, the station heard): the
-    /// state after that step.
     #[test]
     fn n19_each_column_in_each_state() {
         use State::{Auto, Blind, Hold, Land, Pilot, Return, Stop, Takeover};
@@ -3898,8 +3504,6 @@ mod tests {
         }
     }
 
-    /// Section 2, the priority order: disarmed, the arm columns, columns 2 and 3, each state's own exits,
-    /// column 1, commands.
     #[test]
     fn n19_the_priority_order() {
         let mut r = Rig::hold();
@@ -3936,8 +3540,6 @@ mod tests {
         assert_eq!((out.state, out.command), (State::Auto, Some(CommandResult::Accepted)));
     }
 
-    /// Every conjunct of column 1's entry from PILOT false gives PILOT.
-    /// hold_entry_check's tier, track fault and battery; and the mission switch itself)
     #[test]
     fn n19_every_conjunct_of_the_column_1_entry_false_gives_pilot() {
         let cases: [(&str, fn(&mut Rig)); 5] = [
@@ -3969,7 +3571,6 @@ mod tests {
         assert_eq!(column(&mut r, 1).state, State::Hold, "control: all met");
     }
 
-    /// The same conjuncts give the HOLD refusal text's reason; none when not asked for or when HOLD is entered.
     #[test]
     fn hold_refused_names_the_conjunct_that_failed() {
         type Case = (&'static str, fn(&mut Rig), Option<Refusal>);
@@ -4011,7 +3612,6 @@ mod tests {
         assert_eq!(Refusal::NotAirborne.token(), "not airborne");
     }
 
-    /// Columns 4 and 5 read the newest report even when it is stale.
     #[test]
     fn n19_the_arm_columns_read_a_stale_report() {
         for (make, name) in [(Rig::pilot as fn() -> Rig, "pilot"), (Rig::hold, "hold"), (Rig::auto, "auto"), (Rig::ret, "return")] {
@@ -4027,8 +3627,6 @@ mod tests {
         }
     }
 
-    /// Section 2 (LAND from arm OFF with the mission switch ON) and section 4: Abort is refused with code 15 while
-    /// the newest report has arm OFF; arm ON again changes nothing and Abort is taken.
     #[test]
     fn n19_abort_from_an_arm_off_land_is_refused_with_code_15() {
         let mut r = Rig::hold();
@@ -4047,8 +3645,6 @@ mod tests {
         assert_eq!(column(&mut r, 2).state, State::Pilot);
     }
 
-    /// The MAVLink-flight rule and section 3: a CRSF flight never enters HOLD, AUTO or RETURN: a stick loss on T3'
-    /// lands, a radio command is refused with code 3.
     #[test]
     fn n19_a_crsf_flight_has_no_hands_off_path() {
         let mut r = Rig::crsf_pilot();
@@ -4062,8 +3658,6 @@ mod tests {
         assert_eq!(r.h.state(), State::Land);
     }
 
-    /// The walk of `hands_off_i8_i12_walk_...` on a CRSF flight.
-    /// from CRSF, the mission switch never read): never a MAVLink flight, never HOLD, AUTO or RETURN.
     #[test]
     fn n19_crsf_walk_keeps_the_c1_lock() {
         let mut rng = Lcg(0x5eed_0001);
@@ -4113,8 +3707,6 @@ mod tests {
         assert!(hand_overs > 20 && stops > 20 && armed_steps > 10_000, "lock exercised: {hand_overs} hand-overs, {stops} arm-OFF stops, {armed_steps} armed steps");
     }
 
-    /// On a CRSF flight an arm-OFF report stops at once in LAND, BLIND and TAKEOVER in the air, also with ch8 (the
-    /// mission switch bit) ON: `arm_off_holds` is a MAVLink-flight output only.
     #[test]
     fn crsf_arm_off_with_ch8_on_stops_at_once_in_land_blind_and_takeover() {
         let rigs: [(&str, fn() -> Rig, State); 3] = [
@@ -4133,8 +3725,6 @@ mod tests {
         }
     }
 
-    /// A CRSF flight with ch8 ON in random reports, commands included: never HOLD, AUTO or RETURN, never a held
-    /// arm-OFF report.
     #[test]
     fn crsf_with_ch8_on_never_reaches_hold_auto_or_return() {
         let mut rng = Lcg(0x5eed_0002);
@@ -4159,8 +3749,6 @@ mod tests {
         assert!(ch8_hands_off > 1_000 && ch8_stops > 10, "ch8 ON: {ch8_hands_off} hands-off steps, {ch8_stops} arm-OFF stops");
     }
 
-    /// On a MAVLink flight never airborne since arming, PILOT with arm OFF and the
-    /// mission switch ON is STOP (the "never airborne" half of column 4's ground)
     #[test]
     fn n19_pilot_arm_off_with_the_mission_switch_on_on_the_ground() {
         for loss in [false, true] {
@@ -4186,8 +3774,6 @@ mod tests {
         assert_eq!((out.state, out.disarm), (State::Stop, true), "TD held");
     }
 
-    /// Every rule that changes the state carries its reason (logged only): each reason on its path, on a MAVLink
-    /// flight (the N19 table) and on a CRSF flight (the other table); the initial STOP has none.
     #[test]
     fn every_state_change_carries_its_reason() {
         let check = |out: Output, state: State, reason: Reason, what: &str| {
@@ -4325,8 +3911,6 @@ mod tests {
         }
     }
 
-    /// The in-air restart: a restart arming (`Inputs::restart`) never opens the home window, on the ground or in the
-    /// air; the same arming without it latches home at its first armed step (the control)
     #[test]
     fn a_restart_arming_never_latches_home() {
         for restart in [false, true] {
@@ -4342,10 +3926,6 @@ mod tests {
         }
     }
 
-    // ---- Low battery ----
-
-    /// HOLD and AUTO with LOW: RETURN with home, LAND without; reason batt-low; LOW beats link loss and the last
-    /// waypoint; critical, tier and track beat LOW.
     #[test]
     fn hands_off_batt_low_returns_from_hold_and_auto_and_its_priority() {
         let mut r = Rig::hold();
@@ -4380,7 +3960,6 @@ mod tests {
         assert_eq!((out.state, out.reason), (State::Land, Some(Reason::Tier)));
     }
 
-    /// No home: HOLD with LOW lands.
     #[test]
     fn hands_off_batt_low_without_home_lands() {
         let mut r = Rig::new();
@@ -4398,8 +3977,6 @@ mod tests {
         assert_eq!((out.state, out.reason), (State::Land, Some(Reason::BattLow)));
     }
 
-    /// Once per arming: the mission switch OFF then ON after it gives HOLD and HOLD stays; Pause from RETURN stays
-    /// HOLD; LOW reached in RETURN or LAND uses it too; a new arming fires again.
     #[test]
     fn hands_off_batt_low_fires_once_per_arming() {
         let mut r = Rig::ms_hold();
@@ -4449,8 +4026,6 @@ mod tests {
         assert_eq!((out.state, out.reason), (State::Return, Some(Reason::BattLow)), "a new arming fires again");
     }
 
-    /// LOW reached in PILOT waits: the mission switch ON gives HOLD and the next step RETURN; on a CRSF flight it
-    /// never fires.
     #[test]
     fn hands_off_batt_low_in_pilot_is_deferred_and_never_on_crsf() {
         let mut r = Rig::pilot();

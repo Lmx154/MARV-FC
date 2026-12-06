@@ -1,61 +1,3 @@
-//! The navigation filter: a 15-state error-state Kalman filter on IMU1, barometer, compass and GNSS at a delayed time
-//! horizon, t_now - nav_gps_delay_us, so that every measurement is fused at its own time. [`NavState::t_us`] is the
-//! horizon time. Arithmetic is [`crate::eskf_n0`]'s; pure, no lock, timer or log. NKI log records are returned by
-//! [`Eskf::events`].
-//!
-//! Each step integrates the nominal state and does at most ONE heavy job (covariance propagation, scalar fusion,
-//! alignment or reset), taken from a queue of one GNSS epoch (4 jobs), one barometer set (3) and one compass sample (1);
-//! a newer set of the same kind replaces an unprocessed one.
-//!
-//! Variants ([`Aiding`]): `Full` (ESKF3); `ImuBaro` (ESKF2): no compass, no horizon delay, never aligns the yaw, holds
-//! N and E with each barometer set, GNSS only with the VelD option ([`EskfN::with_gps_vd`]: one scalar on v_D, time
-//! aligned through a ring of [`VD_RING`] entries); `Imu` (ESKF1): also no barometer, holds N, E and D.
-//!
-//! For `ImuBaro` and `Imu`: `rates_rads` is the PT1 of the raw gyro (Mahony's form) minus the x and y bias estimates, so
-//! with those at 0 it equals `Mahony`'s bit for bit; the z bias is NOT subtracted (the yaw rate hold reads it). The
-//! barometer scalar's gain has support on D, v_D and b_a,z only (Joseph form), so b_a,x and b_a,y stay exactly 0. One
-//! tilt re-alignment at the arming edge from the mean specific force of the last disarmed interval, if inside the
-//! alignment window: roll and pitch set (yaw kept), v_N and v_E to 0, attitude and N/E velocity cross terms of P zeroed.
-//!
-//! Behaviour notes:
-//! - The Src 9 reset fires at the first accepted, aligned, non-repeated epoch after EVERY arming; any change of the
-//!   armed state drops a queued GNSS job and the reject timers.
-//! - Horizontal aiding = armed AND started (a Src 9 reset since arming) AND a GNSS position fused or reset within
-//!   nav_aid_timeout_us. Otherwise the no-aid hold, at the position captured in the step aiding stops (N = E = 0 at
-//!   the tilt alignment).
-//! - The first fix (fix type >= 3 with a position) only starts the interval rule and is not accepted. Any such fix,
-//!   with or without GST, becomes the interval's and the frozen-fix screen's previous fix.
-//! - The accuracy (GST) part of the acceptance needs the latitude and longitude sigmas only.
-//! - The origin latches at the first accepted epoch, normally the second fix, armed or not, aligned or not; its
-//!   altitude is the fix's plus the filter's D, so that D keeps its datum.
-//! - A waiting compass sample is used only if it carried an `expected` field itself, with the newest value carried.
-//! - No velocity when the speed is at or above nav_gps_course_min_ms but the course is missing (nor when there is no
-//!   speed); then the speed screen does not fire.
-//! - Job order: propagation, GNSS, barometer, compass.
-//! - The height reset counts from the last barometer aid (fusion, reset, or the initialisation after a
-//!   re-initialisation). After a re-initialisation the next barometer sample initialises the height at once, as
-//!   `MahonyBaro` re-initialises; it is logged and counted as a height reset.
-//! - No position process noise (Q on attitude, velocity and the biases only).
-//! - The declination is `Tuning::nav_mag_declination_rad`; the simulator sets it from its field model.
-//! - `ned_from_geo` uses the WGS 84 meridian and prime-vertical radii at the origin.
-//! - A Src 9 or other GNSS position reset counts as "a GNSS position fused" for the flags and the aiding timeout.
-//! - velocity_ne and position_ne are one flag; it needs the yaw aligned, not the heading flag.
-//! - The first epoch after arming (a Src 9 reset) takes the receiver's velocity unscreened, its variance
-//!   nav_gps_vel_sigma_ms^2 also on the low-speed path; the position reset likewise.
-//! - Armed at rest, exactly repeated fixes are screened, the first epoch after arming included: GNSS is neither reset
-//!   nor fused until the fix changes.
-//! - The yaw H row is the exact Jacobian of the innovation in use ([`yaw_h`]); a compass sample whose
-//!   NED field has no usable horizontal component is a refusal.
-//! - Compass refusals (Ok 2) are all counted; one NKI record per nav_mag_fuse_us at most.
-//! - The reported `NavSigma::position_ne_m` is sqrt(P_N + P_E + s_N^2 + s_E^2), s the floored GST sigmas of the latest GNSS
-//!   epoch that became a job (a reset or the scalars); before any such epoch sqrt(P_N + P_E). The filter's dynamics do not use it.
-//! - Armed, when every healthy compass sample has been gated for nav_aid_timeout_us the yaw is not reset: `global_off`
-//!   is set (NKI Src 8, Ok 0, Inn = the innovation, once), `started` goes false, GNSS epochs are counted in `gps_disarmed` and not
-//!   fused, the heading flag is false, until the disarm edge. Disarmed, the yaw is reset to the compass.
-//! - A barometer, compass or GNSS sample whose time (validity time, sample time, arrival time minus
-//!   nav_gps_delay_us) is older than the IMU ring's span, now - nav_buffer_us, is dropped and counted
-//!   ([`EskfStats::stale`]).
-// Fixed-size arrays only; every index is a loop bound or a constant below the array length.
 #![allow(clippy::indexing_slicing, clippy::needless_range_loop, reason = "fixed-size filter arrays indexed by constants and bounded loops")]
 
 use crate::eskf_n0::{
@@ -71,32 +13,18 @@ use fw_core::calib::GRAVITY_MSS;
 use fw_core::sample::{GnssSample, MagExpected};
 use libm::{atan2f, cosf, fabsf, sinf, sqrtf};
 
-/// IMU1 samples the ring holds: nav_buffer_us (500 ms) at IMU1's 803.5 Hz, 402 samples of 32 B.
 pub const RING: usize = 402;
-/// WGS 84 semi-major axis, m (physical constant, as the simulator's GNSS model).
 pub const WGS84_A_M: f32 = 6_378_137.0;
-/// WGS 84 flattening (physical constant, as the simulator's GNSS model).
 pub const WGS84_F: f32 = 1.0 / 298.257_23;
-/// The span of the data the near-zero-speed screen was validated on, N0c/N0e at 1 Hz, us: the
-/// position-difference speed is taken between the current epoch and the newest earlier epoch at least this much older.
 pub const SPD_SPAN_US: u64 = 1_000_000;
-/// Fixes kept for that span: 1 s at the receiver's highest rate, 10 Hz, the current one, and one for jitter.
 const FIX_HIST: usize = 12;
-/// The barometer's rate, Hz , for the waiting buffer.
 const BARO_RATE_HZ: u64 = 50;
-/// The compass's rate, Hz , for the waiting buffer.
 const MAG_RATE_HZ: u64 = 100;
-/// Barometer samples that can wait for the horizon: nav_buffer_us (the largest delay the constructor accepts) times the
-/// rate, 25.
 pub const BARO_WAIT: usize = (Tuning::DEFAULT.nav_buffer_us * BARO_RATE_HZ).div_ceil(1_000_000) as usize;
-/// Compass samples that can wait: the same window times the rate, 50.
 pub const MAG_WAIT: usize = (Tuning::DEFAULT.nav_buffer_us * MAG_RATE_HZ).div_ceil(1_000_000) as usize;
-/// Entries of the VelD option's S ring: nav_buffer_us / nav_predict_us + 1, 51.
 pub const VD_RING: usize = (Tuning::DEFAULT.nav_buffer_us / Tuning::DEFAULT.nav_predict_us + 1) as usize;
-/// 360 degrees in 1e-7 degree.
 const E7_TURN: i64 = 3_600_000_000;
 
-/// North, east and down (m) of `point` from `origin` on the tangent plane (WGS 84 radii); down = -(alt difference) / 1000.
 pub fn ned_from_geo(origin: &GeoPoint, point: &GeoPoint) -> [f32; 3] {
     let e2 = WGS84_F * (2.0 - WGS84_F);
     let lat0 = origin.lat_e7 as f32 * 1e-7 * PI / 180.0;
@@ -110,7 +38,6 @@ pub fn ned_from_geo(origin: &GeoPoint, point: &GeoPoint) -> [f32; 3] {
     [rad(dlat) * rm, rad(dlon) * rn * cosf(lat0), -(dalt as f32) * 1e-3]
 }
 
-/// The point `ned` (m) from `origin`: the inverse of [`ned_from_geo`] (same radii, f32), rounded to 1e-7 degree and mm.
 pub fn geo_from_ned(origin: &GeoPoint, ned: [f32; 3]) -> GeoPoint {
     let e2 = WGS84_F * (2.0 - WGS84_F);
     let lat0 = origin.lat_e7 as f32 * 1e-7 * PI / 180.0;
@@ -127,161 +54,90 @@ pub fn geo_from_ned(origin: &GeoPoint, ned: [f32; 3]) -> GeoPoint {
     }
 }
 
-/// NKI record codes.
 pub mod code {
-    /// Src: GNSS position north.
     pub const GPS_N: u8 = 0;
-    /// Src: GNSS position east.
     pub const GPS_E: u8 = 1;
-    /// Src: GNSS velocity north.
     pub const VN: u8 = 2;
-    /// Src: GNSS velocity east.
     pub const VE: u8 = 3;
-    /// Src: barometer.
     pub const BARO: u8 = 4;
-    /// Src: no-aid position (one record per axis, N then E).
     pub const NOAID: u8 = 5;
-    /// Src: height reset.
     pub const HEIGHT_RESET: u8 = 6;
-    /// Src: compass yaw.
     pub const MAG_YAW: u8 = 7;
-    /// Src: yaw alignment or reset (Inn = applied change, Var = new variance).
     pub const YAW_RESET: u8 = 8;
-    /// Src: GNSS position/velocity reset.
     pub const GPS_RESET: u8 = 9;
-    /// Src: GNSS vertical velocity (`ImuBaro` with the VelD option).
     pub const GPS_VD: u8 = 12;
-    /// Ok: gated out.
     pub const GATED: u8 = 0;
-    /// Ok: fused (or applied, for a reset).
     pub const FUSED: u8 = 1;
-    /// Ok: refused by the compass health test.
     pub const REFUSED: u8 = 2;
-    /// Ok: screened (frozen fix, or near-zero speed).
     pub const SCREENED: u8 = 3;
 }
 
-/// One NKI record's content: source, innovation, its variance, outcome. TimeUS is the horizon time.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Nki {
-    /// Horizon time, us.
     pub t_us: u64,
-    /// [`code`] Src.
     pub src: u8,
-    /// Innovation (or the applied change of a reset).
     pub inn: f32,
-    /// Innovation variance (or the new variance of a reset).
     pub var: f32,
-    /// [`code`] Ok.
     pub ok: u8,
 }
 
-/// Events of one step: one heavy job, one GNSS screen at arrival, one compass refusal at the horizon.
 pub const EVENTS: usize = 3;
 
-/// Counters for tests, the simulator's report and the log.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct EskfStats {
-    /// Covariance propagations.
     pub predicts: u32,
-    /// Barometer scalars fused, gated.
     pub baro_fused: u32,
-    /// Barometer scalars gated out.
     pub baro_gated: u32,
-    /// Height resets (Src 6).
     pub height_resets: u32,
-    /// No-aid scalars fused.
     pub noaid: u32,
-    /// Compass samples refused by the health test or for a vanishing horizontal field (Ok 2; every one counted, one
-    /// NKI record per nav_mag_fuse_us at most).
     pub mag_refused: u32,
-    /// Compass yaw fusions accepted.
     pub mag_fused: u32,
-    /// Compass yaw fusions gated out.
     pub mag_gated: u32,
-    /// Yaw alignments (Src 8, the first).
     pub yaw_aligns: u32,
-    /// Yaw resets after the timeout, disarmed only (Src 8, Ok 1); armed, the latch sets `global_off` instead (Src 8, Ok 0).
     pub yaw_resets: u32,
-    /// GNSS samples seen.
     pub gps_epochs: u32,
-    /// Epochs failing 5c acceptance (fix type, position, GST lat/lon, interval).
     pub gps_unaccepted: u32,
-    /// Accepted epochs before the yaw alignment (not fused).
     pub gps_prealign: u32,
-    /// Accepted epochs while disarmed (not fused), and, armed, after the latch (`global_off`) was set.
     pub gps_disarmed: u32,
-    /// Epochs screened whole as a frozen fix.
     pub gps_e1s: u32,
-    /// Epochs whose velocity was screened.
     pub gps_e3b: u32,
-    /// GNSS position scalars fused.
     pub gps_pos_fused: u32,
-    /// GNSS position scalars gated out.
     pub gps_pos_gated: u32,
-    /// GNSS velocity scalars fused.
     pub gps_vel_fused: u32,
-    /// GNSS velocity scalars gated out.
     pub gps_vel_gated: u32,
-    /// GNSS resets (Src 9): at the first epoch after arming, and the position reset after the timeout.
     pub gps_resets: u32,
-    /// Re-initialisations on a non-finite state.
     pub reinits: u32,
-    /// Barometer sets whose no-aid N/E stages were dropped because horizontal aiding had started (a GNSS reset between
-    /// the stages).
     pub noaid_dropped: u32,
-    /// Heavy jobs in the step that had the most (never above 1).
     pub max_jobs_per_step: u32,
-    /// Queued jobs replaced by a newer set of the same kind before they ran.
     pub replaced: u32,
-    /// Waiting barometer or compass samples dropped because their buffer was full.
     pub dropped: u32,
-    /// Barometer, compass or GNSS samples dropped on arrival because their time (validity time, sample time, or arrival
-    /// time minus nav_gps_delay_us) is older than the IMU ring's span, now - nav_buffer_us.
     pub stale: u32,
-    /// VelD scalars fused.
     pub gps_vd_fused: u32,
-    /// VelD scalars gated out.
     pub gps_vd_gated: u32,
-    /// VelD epochs screened as an exact repeat of the previous fix.
     pub gps_vd_screened: u32,
-    /// VelD epochs skipped because the S ring has no entry at or before t_m.
     pub gps_vd_stale: u32,
 }
 
-/// The aiding set of an [`Eskf`], fixed at construction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Aiding {
-    /// IMU1 only (ESKF1).
     Imu,
-    /// IMU1 and barometer (ESKF2).
     ImuBaro,
-    /// IMU1, barometer, compass and GNSS (ESKF3).
     Full,
 }
 
-/// The constructor's refusal.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum EskfError {
-    /// nav_gps_delay_us > nav_buffer_us.
     DelayBeyondBuffer,
-    /// An IMU ring of no samples, or a non-zero horizon delay with a ring shorter than [`RING`].
     RingTooSmall,
 }
 
-/// The change a reset made to the nominal state in one `update`: `q_after = dq x q_before` (Hamilton, body to NED,
-/// [w, x, y, z]; the rotation is on the earth side), `v_after = v_before + dv`, `p_after = p_before + dp`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Reset {
-    /// normalise(q_after x conj(q_before)).
     pub dq: [f32; 4],
-    /// v_after - v_before, m/s.
     pub dv: [f32; 3],
-    /// p_after - p_before, m.
     pub dp: [f32; 3],
 }
 
-/// A first-in first-out buffer of fixed capacity.
 #[derive(Clone, Copy, Debug)]
 struct Fifo<T: Copy + Default, const C: usize> {
     buf: [T; C],
@@ -308,7 +164,6 @@ impl<T: Copy + Default, const C: usize> Fifo<T, C> {
         self.len -= 1;
         Some(v)
     }
-    /// Pushes; when full, the oldest is dropped and returned.
     fn push(&mut self, v: T) -> Option<T> {
         let dropped = if self.full() { self.pop() } else { None };
         self.buf[(self.head + self.len) % C] = v;
@@ -317,7 +172,6 @@ impl<T: Copy + Default, const C: usize> Fifo<T, C> {
     }
 }
 
-/// One raw IMU1 sample, 32 B.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct ImuEntry {
     t_us: u64,
@@ -325,15 +179,12 @@ struct ImuEntry {
     accel: [f32; 3],
 }
 
-/// A barometer sample waiting for the horizon: its validity time and pressure.
 #[derive(Clone, Copy, Debug, Default)]
 struct BaroWait {
     t_valid_us: u64,
     pressure_pa: f32,
 }
 
-/// A compass sample waiting for the horizon (compass delay 0); `expected` says whether the sample carried the expected
-/// field (its value is the newest one carried, [`Eskf`]'s `mag_expected`).
 #[derive(Clone, Copy, Debug, Default)]
 struct MagWait {
     t_us: u64,
@@ -341,20 +192,15 @@ struct MagWait {
     expected: bool,
 }
 
-/// The barometer set: the barometer scalar, then no-aid N and E. For [`Aiding::Imu`] the hold set: stages 1 to 3,
-/// no-aid N, E and D.
 #[derive(Clone, Copy, Debug)]
 struct BaroJob {
     h_b: f32,
     stage: u8,
 }
 
-/// What an accepted, armed, aligned GNSS epoch does.
 #[derive(Clone, Copy, Debug)]
 enum GpsPlan {
-    /// Src 9: position (and velocity when there is one) set to the fix.
     Reset,
-    /// Four scalars (two when the velocity is screened or absent); `stage` the next one.
     Fuse { stage: u8, bad: bool },
 }
 
@@ -363,11 +209,9 @@ struct GpsJob {
     plan: GpsPlan,
     ne: [f32; 2],
     sigma_ne: [f32; 2],
-    /// Velocity N, E and its sigma.
     vel: Option<([f32; 2], f32)>,
 }
 
-/// The 15-state shadow filter with an IMU ring of `R` samples. See the module text.
 #[derive(Clone, Debug)]
 pub struct EskfN<const R: usize> {
     t: Tuning,
@@ -376,47 +220,33 @@ pub struct EskfN<const R: usize> {
     ring: Fifo<ImuEntry, R>,
     baro_wait: Fifo<BaroWait, BARO_WAIT>,
     mag_wait: Fifo<MagWait, MAG_WAIT>,
-    /// Fixes since arming (t_us, lat, lon), for the position-difference speed over SPD_SPAN_US.
     fix_hist: Fifo<(u64, i32, i32), FIX_HIST>,
     mag_expected: Option<MagExpected>,
     nom: Nominal,
     p: Cov,
-    /// Time of the newest sample integrated at the horizon.
     horizon_us: Option<u64>,
-    /// Gyro of that sample (the rates output).
     horizon_gyro: [f32; 3],
     since_predict_us: u64,
     predict_due: bool,
-    /// Raw specific force times dt and the time, summed over the current interval before the tilt alignment.
     align_dv: [f32; 3],
     align_us: u64,
     tilt_aligned: bool,
     yaw_aligned: bool,
     armed: bool,
-    /// The barometer datum (ISA height of the first barometer sample after the tilt alignment), m; set once.
     datum_m: Option<f32>,
     last_baro_aid_us: Option<u64>,
-    /// Set by a re-initialisation: the next barometer job initialises the height (as `MahonyBaro` after its own).
     baro_reinit: bool,
     origin: Option<GeoPoint>,
-    /// Previous fix (fix type >= 3 with a position): t_us, lat, lon.
     gps_prev: Option<(u64, i32, i32)>,
-    /// Horizontal aiding is running: an epoch after arming has reset the position.
     started: bool,
-    /// While armed, every healthy compass sample was gated for nav_aid_timeout_us; GNSS is not fused and the heading
-    /// flag stays false until the disarm edge clears this.
     global_off: bool,
-    /// The floored GST sigmas (N, E) of the latest GNSS epoch that became a job, m; only the reported position sigma
-    /// reads it (no state or P).
     last_sigma_ne: Option<[f32; 2]>,
     last_pos_us: u64,
     latest_ok: bool,
-    /// Horizon time of the first gate rejection of each position axis in the current run of rejections.
     rej_since: [Option<u64>; 2],
     aiding_prev: bool,
     hold_ne: [f32; 2],
     next_mag_us: u64,
-    /// Sample time from which the next compass refusal is written as an NKI record.
     next_refusal_us: u64,
     last_mag_acc_us: u64,
     mag_rej_since: Option<u64>,
@@ -425,65 +255,39 @@ pub struct EskfN<const R: usize> {
     mag_job: Option<[f32; 3]>,
     events: [Option<Nki>; EVENTS],
     stats: EskfStats,
-    /// The accelerometer-bias inhibit of the no-aid scalars; off only in a test's negative control.
     noaid_inhibit: bool,
-    /// Horizon time from which the next [`Aiding::Imu`] hold set is queued.
     next_hold_us: u64,
-    /// PT1 of the raw gyro of the integrated samples ([`Aiding::ImuBaro`], [`Aiding::Imu`]).
     rates_lpf: [f32; 3],
-    /// Mean bias-corrected specific force of the last completed disarmed covariance interval, body frame.
     arm_f: Option<[f32; 3]>,
-    /// The armed state went false to true and no `update` has run since.
     arm_edge: bool,
-    /// The current covariance interval began armed (the armed state went true to false since the last propagation).
     interval_armed: bool,
-    /// The arming-edge re-alignment is on; off only in a test's negative control.
     arm_realign: bool,
-    /// The time of the sample whose nominal state [`EskfN::snapshot`] is to keep.
     snap_req: Option<u64>,
-    /// That sample's time and nominal q, v, p right after its integration, in the step it was integrated.
     #[expect(clippy::type_complexity, reason = "the snapshot is the time and three nominal vectors")]
     snap: Option<(u64, [f32; 4], [f32; 3], [f32; 3])>,
-    /// The reset of this step's job, if it was one.
     reset: Option<Reset>,
-    /// The job of this step was a reset of the nominal state.
     reset_job: bool,
-    /// Test control: the `ImuBaro` barometer scalar uses the full gain, every entry (the production gain has support
-    /// on D, v_D and b_a,z only).
     #[cfg(test)]
     baro_full_gain: bool,
-    /// Test control: the same scalar also leaves b_a,z alone.
     #[cfg(test)]
     baro_abias_z_mask: bool,
-    /// Test switch for a `Flight` test that must stay armed: the compass reset after the timeout also while armed (the
-    /// rule before the latch), through the same `mag_job` -> `yaw_set` path.
     #[cfg(test)]
     pub(crate) armed_yaw_reset: bool,
-    /// Test control: horizontal aiding stopping at the timeout leaves `started` set.
     #[cfg(test)]
     pub(crate) keep_started_at_timeout: bool,
-    /// The VelD option (`ImuBaro` only, fixed at construction).
     gps_vd: bool,
-    /// The running sum of the IMU-only change of the nominal v_D, m/s.
     vd_s: f32,
-    /// (time, `vd_s`) every nav_predict_us.
     vd_ring: Fifo<(u64, f32), VD_RING>,
-    /// The queued VelD scalar: the measurement and S(t_m).
     vd_job: Option<(f32, f32)>,
-    /// V-4 test control: the prediction is v_D(now), no time alignment.
     #[cfg(test)]
     vd_align_off: bool,
-    /// Test control: a re-initialisation keeps the S ring and S.
     #[cfg(test)]
     vd_keep_on_reinit: bool,
-    /// Test control: the VelD job fuses a non-finite measurement or innovation.
     #[cfg(test)]
     vd_no_finite_check: bool,
 }
 
-/// The filter with the board's ring, [`RING`] samples (the horizon delay up to nav_buffer_us).
 pub type Eskf = EskfN<RING>;
-/// The filter for the zero-delay variants, whose ring never holds more than the sample in hand.
 pub type EskfZ = EskfN<1>;
 
 const NOMINAL0: Nominal = Nominal {
@@ -512,7 +316,6 @@ fn normalized(q: [f32; 4]) -> [f32; 4] {
     [q[0] * inv, q[1] * inv, q[2] * inv, q[3] * inv]
 }
 
-/// An angle wrapped to [-pi, pi] (inputs within one turn of it).
 fn wrap(a: f32) -> f32 {
     if a > PI {
         a - 2.0 * PI
@@ -523,7 +326,6 @@ fn wrap(a: f32) -> f32 {
     }
 }
 
-/// The health test on a compass field already rotated to NED.
 pub fn healthy(m_ned: &[f32; 3], e: &MagExpected) -> bool {
     let norm = sqrtf(m_ned[0] * m_ned[0] + m_ned[1] * m_ned[1] + m_ned[2] * m_ned[2]);
     let inc = atan2f(m_ned[2], sqrtf(m_ned[0] * m_ned[0] + m_ned[1] * m_ned[1]));
@@ -532,19 +334,16 @@ pub fn healthy(m_ned: &[f32; 3], e: &MagExpected) -> bool {
         && fabsf(inc - e.inclination_rad) <= e.tol_inclination_rad
 }
 
-/// The compass field `m_b` rotated to NED by the attitude `q`: m = R(q) m_b.
 fn mag_ned(q: &[f32; 4], m_b: &[f32; 3]) -> [f32; 3] {
     let r = rotation(q);
     core::array::from_fn(|i| r[i][0] * m_b[0] + r[i][1] * m_b[1] + r[i][2] * m_b[2])
 }
 
-/// The yaw innovation: wrap(dec - atan2(m_E, m_N)), m = R(q) m_b.
 pub fn yaw_innov(q: &[f32; 4], m_b: &[f32; 3], dec: f32) -> f32 {
     let m = mag_ned(q, m_b);
     wrap(dec - atan2f(m[1], m[0]))
 }
 
-/// The yaw row [-m_N m_D / c, -m_E m_D / c, 1] on the NED attitude error, c = m_N^2 + m_E^2, the exact Jacobian of atan2(m_E, m_N); `None` when the horizontal field is below sqrt(f32::EPSILON) of |m|.
 pub fn yaw_h(q: &[f32; 4], m_b: &[f32; 3]) -> Option<[f32; 3]> {
     let m = mag_ned(q, m_b);
     let c = m[0] * m[0] + m[1] * m[1];
@@ -556,17 +355,14 @@ pub fn yaw_h(q: &[f32; 4], m_b: &[f32; 3]) -> Option<[f32; 3]> {
 }
 
 impl<const R: usize> EskfN<R> {
-    /// Not aligned, disarmed, no sample seen. Err when nav_gps_delay_us > nav_buffer_us.
     pub fn new(tuning: &Tuning) -> Result<Self, EskfError> {
         Self::with_aiding(tuning, Aiding::Full)
     }
 
-    /// As [`EskfN::new`] with the aiding set `aiding`.
     pub fn with_aiding(tuning: &Tuning, aiding: Aiding) -> Result<Self, EskfError> {
         Self::build(tuning, aiding, false)
     }
 
-    /// `ImuBaro` with the VelD option. Err as [`EskfN::with_aiding`], and [`EskfError::RingTooSmall`] when nav_predict_us is 0 or the S ring is too short.
     pub fn with_gps_vd(tuning: &Tuning) -> Result<Self, EskfError> {
         if tuning.nav_predict_us == 0 || tuning.nav_buffer_us / tuning.nav_predict_us + 1 > VD_RING as u64 {
             return Err(EskfError::RingTooSmall);
@@ -664,74 +460,59 @@ impl<const R: usize> EskfN<R> {
         })
     }
 
-    /// The aiding set.
     pub fn aiding(&self) -> Aiding {
         self.aiding_set
     }
 
-    /// Built with the VelD option.
     pub fn gps_vd(&self) -> bool {
         self.gps_vd
     }
 
-    /// The horizon delay: nav_gps_delay_us, none without GNSS.
     fn delay_us(&self) -> u64 {
         if self.aiding_set == Aiding::Full { self.t.nav_gps_delay_us } else { 0 }
     }
 
-    /// The counters.
     pub fn stats(&self) -> &EskfStats {
         &self.stats
     }
 
-    /// This step's NKI records, in order.
     pub fn events(&self) -> impl Iterator<Item = &Nki> {
         self.events.iter().flatten()
     }
 
-    /// Tilt aligned.
     pub fn tilt_aligned(&self) -> bool {
         self.tilt_aligned
     }
 
-    /// Yaw aligned to a healthy compass.
     pub fn yaw_aligned(&self) -> bool {
         self.yaw_aligned
     }
 
-    /// Time of the newest sample integrated at the horizon.
     pub fn horizon_us(&self) -> Option<u64> {
         self.horizon_us
     }
 
-    /// The nominal attitude (body to NED, [w, x, y, z], not sign-normalised), velocity and position at the horizon.
     pub fn nominal(&self) -> ([f32; 4], [f32; 3], [f32; 3]) {
         (self.nom.q, self.nom.v, self.nom.p)
     }
 
-    /// Asks for the nominal state right after the integration of the sample at `t_us`.
     pub fn set_snap_request(&mut self, t_us: Option<u64>) {
         self.snap_req = t_us;
     }
 
-    /// The requested sample's time and nominal q, v, p right after its nominal step, in the `update` that integrated it;
-    /// none in every other step (with a repeated timestamp, the last integrated in the step).
     #[expect(clippy::type_complexity, reason = "the snapshot is the time and three nominal vectors")]
     pub fn snapshot(&self) -> Option<(u64, [f32; 4], [f32; 3], [f32; 3])> {
         self.snap
     }
 
-    /// The reset the job of the last `update` made to the nominal state; none after a fusion or a re-initialisation.
     pub fn last_reset(&self) -> Option<Reset> {
         self.reset
     }
 
-    /// Gyro bias, rad/s, and accelerometer bias, m/s^2, body frame.
     pub fn biases(&self) -> ([f32; 3], [f32; 3]) {
         (self.nom.bg, self.nom.ba)
     }
 
-    /// One standard deviation of each of the 15 error states, from P's diagonal.
     pub fn sigmas(&self) -> [f32; N] {
         core::array::from_fn(|i| sqrtf(self.p[i][i].max(0.0)))
     }
@@ -747,7 +528,6 @@ impl<const R: usize> EskfN<R> {
         self.horizon_us.unwrap_or(0)
     }
 
-    /// Back to "not aligned", keeping the origin, the barometer datum, the buffers and the counters.
     fn reinitialise(&mut self) {
         self.nom = NOMINAL0;
         self.p = [[0.0; N]; N];
@@ -781,7 +561,6 @@ impl<const R: usize> EskfN<R> {
         self.stats.reinits = self.stats.reinits.wrapping_add(1);
     }
 
-    /// The nominal integration of one sample at the horizon; the alignment sums before the tilt alignment.
     fn integrate(&mut self, s: ImuEntry) {
         let dt_us = match self.horizon_us {
             Some(h) => s.t_us.saturating_sub(h).min(DT_MAX_US),
@@ -826,7 +605,6 @@ impl<const R: usize> EskfN<R> {
         }
     }
 
-    /// The interval's job: the covariance propagation, or before the tilt alignment the alignment test.
     fn predict(&mut self) {
         self.predict_due = false;
         self.since_predict_us = 0;
@@ -888,7 +666,6 @@ impl<const R: usize> EskfN<R> {
         self.aiding_prev = false;
     }
 
-    /// The tilt re-alignment of the first `update` after arming (never `Full`), given the attitude before the step.
     fn realign_at_arming(&mut self, q_pre: &[f32; 4]) -> bool {
         let edge = self.arm_edge;
         self.arm_edge = false;
@@ -924,7 +701,6 @@ impl<const R: usize> EskfN<R> {
         true
     }
 
-    /// Zeroes row and column `i` of P and sets its variance.
     fn reset_state_var(&mut self, i: usize, var: f32) {
         for j in 0..N {
             self.p[i][j] = 0.0;
@@ -933,7 +709,6 @@ impl<const R: usize> EskfN<R> {
         self.p[i][i] = var;
     }
 
-    /// The error-state injection (as N0's).
     fn inject(&mut self, dx: &[f32; N]) {
         let dq = [1.0, 0.5 * dx[ATT], 0.5 * dx[ATT + 1], 0.5 * dx[ATT + 2]];
         self.nom.q = normalized(qmul(&dq, &self.nom.q));
@@ -945,7 +720,6 @@ impl<const R: usize> EskfN<R> {
         }
     }
 
-    /// A scalar fusion of state `idx` (H a single 1), gated at nav_gate_sigma; returns (accepted, innovation variance).
     fn fuse_unit(&mut self, idx: usize, innov: f32, var: f32) -> (bool, f32) {
         let s = self.p[idx][idx] + var;
         let ok = if (POS..POS + 3).contains(&idx) {
@@ -958,7 +732,6 @@ impl<const R: usize> EskfN<R> {
         (ok, s)
     }
 
-    /// A no-aid scalar on position `axis`: not gated; with the inhibit, K's accelerometer-bias entries are zeroed and P is updated in Joseph form.
     fn fuse_noaid(&mut self, axis: usize, innov: f32, var: f32) {
         let k = POS + axis;
         let ph = self.p[k];
@@ -988,12 +761,10 @@ impl<const R: usize> EskfN<R> {
         self.event(code::NOAID, innov, s, code::FUSED);
     }
 
-    /// The `ImuBaro` barometer scalar on D: [`EskfN::fuse_vertical_masked`] of state D.
     fn fuse_baro_masked(&mut self, innov: f32, var: f32) -> (bool, f32) {
         self.fuse_vertical_masked(POS + 2, innov, var)
     }
 
-    /// An `ImuBaro` scalar on state `k` (D for the barometer, v_D for the VelD option), gated as [`n0::fuse_position`]; K has support on D, v_D and b_a,z only. Returns (accepted, innovation variance).
     fn fuse_vertical_masked(&mut self, k: usize, innov: f32, var: f32) -> (bool, f32) {
         let ph = self.p[k];
         let s = ph[k] + var;
@@ -1032,7 +803,6 @@ impl<const R: usize> EskfN<R> {
         (true, s)
     }
 
-    /// Horizontal aiding: armed, started, and a GNSS position fused within nav_aid_timeout_us.
     fn horizontal_aiding(&self) -> bool {
         self.armed && self.started && self.horizon().saturating_sub(self.last_pos_us) < self.t.nav_aid_timeout_us
     }
@@ -1100,7 +870,6 @@ impl<const R: usize> EskfN<R> {
         self.baro_job = (job.stage < last && !self.horizontal_aiding()).then_some(job);
     }
 
-    /// Yaw := yaw + dpsi (a rotation about NED down); the yaw row and column of P are re-initialised to the compass noise.
     fn yaw_set(&mut self, dpsi: f32) {
         let dq = [cosf(0.5 * dpsi), 0.0, 0.0, sinf(0.5 * dpsi)];
         self.nom.q = normalized(qmul(&dq, &self.nom.q));
@@ -1119,7 +888,6 @@ impl<const R: usize> EskfN<R> {
         self.event(code::YAW_RESET, dpsi, sm * sm, code::FUSED);
     }
 
-    /// The compass job: alignment, the yaw fusion with the full H row, or the reset after the timeout.
     fn mag_job(&mut self, m_b: [f32; 3]) {
         let q = self.nom.q;
         let Some(hy) = yaw_h(&q, &m_b) else {
@@ -1177,7 +945,6 @@ impl<const R: usize> EskfN<R> {
         }
     }
 
-    /// A refused compass sample (Ok 2): counted; one NKI record per nav_mag_fuse_us at most (the log budget).
     fn mag_refuse(&mut self, t_us: u64) {
         self.stats.mag_refused = self.stats.mag_refused.wrapping_add(1);
         if t_us >= self.next_refusal_us {
@@ -1186,7 +953,6 @@ impl<const R: usize> EskfN<R> {
         }
     }
 
-    /// A compass sample at the horizon: skipped inside the fusion period once aligned; a healthy one queues the compass job.
     fn mag_due(&mut self, w: MagWait) {
         if !self.tilt_aligned {
             return;
@@ -1210,8 +976,6 @@ impl<const R: usize> EskfN<R> {
         }
     }
 
-    /// A GNSS epoch on arrival (its time is the horizon's): acceptance, the origin, the arming rules, the frozen-fix and
-    /// near-zero-speed screens, and the plan: the Src 9 reset or the scalars.
     fn gnss_arrival(&mut self, g: &GnssSample) {
         self.stats.gps_epochs = self.stats.gps_epochs.wrapping_add(1);
         let r = &g.reading;
@@ -1379,7 +1143,6 @@ impl<const R: usize> EskfN<R> {
         }
     }
 
-    /// A GNSS epoch on arrival for the VelD option: acceptance as `Full`'s where it applies, a velocity, and an S entry at or before t_m.
     fn vd_arrival(&mut self, g: &GnssSample) {
         let r = &g.reading;
         let (Some(lat), Some(lon)) = (r.lat_e7, r.lon_e7) else {
@@ -1412,7 +1175,6 @@ impl<const R: usize> EskfN<R> {
         }
     }
 
-    /// The VelD scalar: innovation z - (v_D(now) - (S_now - S(t_m))), the masked gain; gated: counted only.
     fn vd_job(&mut self, (z, s_m): (f32, f32)) {
         #[cfg(test)]
         let s_m = if self.vd_align_off { self.vd_s } else { s_m };
@@ -1436,7 +1198,6 @@ impl<const R: usize> EskfN<R> {
         }
     }
 
-    /// The one heavy job of the step, if any: the propagation first, then GNSS, barometer, compass.
     fn one_job(&mut self) -> u32 {
         if self.predict_due {
             self.predict();
@@ -1665,11 +1426,8 @@ impl<const R: usize> Estimator for EskfN<R> {
     }
 }
 
-/// Simulator test hook (feature `sim-fault`, not in the flight image; ported from the heading-mon branch, ba3d45f). Placed
-/// after the flight code so that the flight image is byte-identical without the feature (panic locations keep their lines).
 #[cfg(feature = "sim-fault")]
 impl<const R: usize> EskfN<R> {
-    /// The nominal attitude turned about down by `dpsi` rad (yaw + dpsi). P and the events are not touched.
     pub fn sim_rotate_yaw(&mut self, dpsi: f32) {
         let turn = [cosf(0.5 * dpsi), 0.0, 0.0, sinf(0.5 * dpsi)];
         self.nom.q = normalized(qmul(&turn, &self.nom.q));
@@ -1687,18 +1445,13 @@ pub(crate) mod tests {
     use std::println;
     use std::vec::Vec;
 
-    /// IMU period, us: 800 Hz.
     pub(crate) const PERIOD_US: u64 = 1_250;
-    /// Barometer 50 Hz, compass 100 Hz, GNSS 5 Hz (the board's GPS_RATE_MS 200).
     const BARO_EVERY: u64 = 16;
     const MAG_EVERY: u64 = 8;
     const GNSS_EVERY: u64 = 160;
-    /// A synthetic site, not anyone's place: next to the 180 deg meridian so east motion crosses the wrap.
     pub(crate) const ORIGIN: GeoPoint = GeoPoint { lat_e7: 100_000_000, lon_e7: 1_799_999_000, alt_mm: 100_000 };
-    /// The synthetic field: 50 uT, 60 deg down; tolerances of the stored defaults MAG_HLT_STR 10 %, MAG_HLT_INC 10 deg.
     const STRENGTH_UT: f64 = 50.0;
     const INC_DEG: f64 = 60.0;
-    /// The test-only sigma honesty check.
     const SIGMAS: f32 = 3.0;
 
     pub(crate) fn expected() -> MagExpected {
@@ -1719,15 +1472,11 @@ pub(crate) mod tests {
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub(crate) enum Fault {
         None,
-        /// From this arrival time to the next, the fix repeats the last one and speed reads 0 (the receiver's hold).
         Freeze(u64, u64),
-        /// From this arrival time on, north is off by this many metres.
         North(u64, f64),
-        /// From this arrival time to the next, no GNSS epoch arrives at all (a receiver outage).
         Gone(u64, u64),
     }
 
-    /// A level vehicle with a yaw, flying a constant NED acceleration; perfect sensors at the delays of `Tuning`.
     pub(crate) struct World {
         pub(crate) k: u64,
         pub(crate) t: Tuning,
@@ -1738,9 +1487,7 @@ pub(crate) mod tests {
         pub(crate) yaw_rate: f64,
         pub(crate) hist: VecDeque<(u64, [f64; 3], [f64; 3], f64)>,
         pub(crate) expected: Option<MagExpected>,
-        /// Compass turned about body z by this, rad (passes the health test).
         pub(crate) mag_rot: f64,
-        /// A disturbed field: strength factor and inclination, deg.
         pub(crate) mag_field: (f64, f64),
         pub(crate) gps_every: u64,
         pub(crate) gps_vel: bool,
@@ -1775,7 +1522,6 @@ pub(crate) mod tests {
             self.k * PERIOD_US
         }
 
-        /// Truth (p, v, yaw) at `t_us` (nearest kept step).
         pub(crate) fn at(&self, t_us: u64) -> ([f64; 3], [f64; 3], f64) {
             let e = self.hist.iter().rev().find(|h| h.0 <= t_us).or(self.hist.front()).copied().unwrap();
             (e.1, e.2, e.3)
@@ -1861,7 +1607,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// Lat, lon (1e-7 deg) of NED `p` from ORIGIN: the inverse of `ned_from_geo`, f64.
     pub(crate) fn geo(p: [f64; 3]) -> (i32, i32) {
         let f = f64::from(WGS84_F);
         let a = f64::from(WGS84_A_M);
@@ -1874,7 +1619,6 @@ pub(crate) mod tests {
         (lat as i32, ((lon + E7_TURN / 2).rem_euclid(E7_TURN) - E7_TURN / 2) as i32)
     }
 
-    /// Runs `secs` of steps; `armed(t_s)`; `each` sees the filter, its output and the world after every step.
     fn run(e: &mut Eskf, w: &mut World, secs: f64, armed: impl Fn(f64) -> bool, mut each: impl FnMut(&Eskf, &NavState, &World)) {
         for _ in 0..(secs * 1e6) as u64 / PERIOD_US {
             let s = w.step();
@@ -1884,12 +1628,10 @@ pub(crate) mod tests {
         }
     }
 
-    /// A non-finite velocity in the core's state, as `b7` makes it.
     pub(crate) fn poison<const R: usize>(e: &mut EskfN<R>) {
         e.nom.v[1] = f32::NAN;
     }
 
-    /// The whole core state as bits: nominal, biases, the full P, horizon, flags that gate aiding.
     fn core_bits_all(e: &Eskf) -> Vec<u32> {
         let n = &e.nom;
         let mut b: Vec<u32> = n.q.iter().chain(&n.v).chain(&n.p).chain(&n.bg).chain(&n.ba).map(|x| x.to_bits()).collect();
@@ -1927,8 +1669,6 @@ pub(crate) mod tests {
         assert!((back[1] + ned[1]).abs() < 0.01, "{back:?}");
     }
 
-    /// `geo_from_ned` inverts `ned_from_geo`: points within 2 km (and across the antimeridian) come back within 1e-7
-    /// degree and 1 mm; a zero offset is the origin.
     #[test]
     fn geo_from_ned_round_trips_ned_from_geo() {
         let origins = [ORIGIN, GeoPoint { lat_e7: -337_000_000, lon_e7: 1_799_999_000, alt_mm: 12_345 }, GeoPoint { lat_e7: 600_000_000, lon_e7: -1_799_999_500, alt_mm: -50 }];
@@ -2173,14 +1913,12 @@ pub(crate) mod tests {
         assert!(old.gps_unaccepted > new.gps_epochs / 3, "the control: the 219 ms half is refused at 215");
     }
 
-    /// The SAM-M10Q's epochs (`fw_settings::gnss::reading`) every 200 ms: a 3D fix whose `lat_std_mm` and `lon_std_mm`
-    /// are both the receiver's hAcc, `alt_std_mm` its vAcc, no HDOP or VDOP, no UTC time.
     fn m10_stream(without_std: bool) -> EskfStats {
         let t = Tuning::DEFAULT;
         let mut f = Eskf::new(&t).unwrap();
         let mut w = World::new(&t);
         w.v = [2.0, 0.0, 0.0];
-        w.gps_every = 160; // 160 x 1.25 ms = 200 ms
+        w.gps_every = 160;
         let mut epochs = 0u32;
         for _ in 0..40_000_000 / PERIOD_US {
             let mut s = w.step();
@@ -2216,7 +1954,6 @@ pub(crate) mod tests {
         assert_eq!((control.gps_pos_fused, control.gps_resets), (0, 0));
     }
 
-    /// Armed from the start, moving north at 2 m/s; returns the filter and the world after `secs`.
     fn flying(t: &Tuning, secs: f64, v: [f64; 3]) -> (Eskf, World) {
         let mut f = Eskf::new(t).unwrap();
         let mut w = World::new(t);
@@ -2519,7 +2256,6 @@ pub(crate) mod tests {
         assert!(back.is_some_and(|r| r > resets), "NE returned only after a reset");
     }
 
-    /// What the first epochs after a GNSS outage or hold do, with `keep` the test control.
     fn p2_run(fault: impl Fn(u64) -> Fault, keep: bool) -> (Option<u64>, Option<u64>, Option<u64>, Option<u64>, bool) {
         let t = Tuning::DEFAULT;
         let (mut f, mut w) = flying(&t, 20.0, [2.0, 0.0, 0.0]);
@@ -2916,7 +2652,6 @@ pub(crate) mod tests {
         }
     }
 
-
     use crate::mahony::Mahony;
 
     fn tilt_err_deg(q: &[f32; 4]) -> f64 {
@@ -2928,7 +2663,6 @@ pub(crate) mod tests {
         (f64::from(r[2][1]).atan2(f64::from(r[2][2])), -f64::from(r[2][0]).asin())
     }
 
-    /// Every field of the filter a re-alignment could touch, as bit patterns (NaN-safe equality).
     fn bits(e: &Eskf) -> Vec<u32> {
         let n = &e.nom;
         let mut v: Vec<u32> = n.q.iter().chain(&n.v).chain(&n.p).chain(&n.bg).chain(&n.ba).chain(&n.dvel).chain(&e.hold_ne).map(|x| x.to_bits()).collect();
@@ -2941,7 +2675,6 @@ pub(crate) mod tests {
         n.rates_rads.map(f32::to_bits)
     }
 
-    /// Heavy jobs run so far, from the counters a job moves (the ones the zero-delay variants have).
     fn heavy(e: &Eskf) -> u32 {
         let s = e.stats();
         s.predicts + s.baro_fused + s.baro_gated + s.noaid + s.height_resets
@@ -2996,9 +2729,6 @@ pub(crate) mod tests {
         assert!(bg[0] != 0.0 && bg[1] != 0.0, "the bias did not move: {bg:?}");
     }
 
-    /// The disarmed handling scenario: level at rest, tilt and yaw driven into the filter by a gyro pulse the vehicle did
-    /// not make (0.5 s at [0.2, -0.1, 0.3] rad/s from 1 s: about 5.7 deg of roll, 2.9 deg of pitch, 8.6 deg of yaw), then
-    /// at rest until 4 s.
     fn handled(t: &Tuning, aiding: Aiding, accelerate: bool) -> (Eskf, Vec<Sensors>, bool) {
         let mut f = Eskf::with_aiding(t, aiding).unwrap();
         let mut w = World::new(t);
@@ -3033,13 +2763,11 @@ pub(crate) mod tests {
         nav_pre: NavState,
         na: NavState,
         nb: NavState,
-        /// Heavy jobs the disabled run ran in the edge step; the re-aligned run's.
         jobs_b: u32,
         jobs_a: u32,
         tilt_true: bool,
     }
 
-    /// Arms `base` after `j` of the `next` samples, with the re-alignment on (`a`) and off (`b`); 40 further armed steps.
     fn edge_at(base: &Eskf, next: &[Sensors], j: usize) -> Edge {
         let (mut a, mut b) = (base.clone(), base.clone());
         b.arm_realign = false;
@@ -3245,7 +2973,6 @@ pub(crate) mod tests {
         assert!(after * PERIOD_US >= 30_000_000, "{after}");
     }
 
-    /// `base` armed after `first` of the `next` samples, armed for 20 steps, disarmed for `k` steps. Returns the filter before the next step and that index (24 + k).
     fn disarmed_again(base: &Eskf, next: &[Sensors], first: usize, realign_first: bool, k: usize) -> (Eskf, usize) {
         let mut f = base.clone();
         f.arm_realign = realign_first;
@@ -3257,7 +2984,6 @@ pub(crate) mod tests {
         (f, 24 + k)
     }
 
-    /// Steps `a` (re-alignment on) and `c` (off) over the same samples, armed or disarmed, and says whether they agree.
     fn agree(a: &mut Eskf, c: &mut Eskf, samples: &[Sensors], armed: bool) -> bool {
         let mut same = true;
         for s in samples {
@@ -3346,7 +3072,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// The angle between the filter's body-frame down axis (third row of R(q)) and `d`, rad.
     fn down_err_rad(q: &[f32; 4], d: [f64; 3]) -> f64 {
         let r = rotation(q);
         let e = [f64::from(r[2][0]), f64::from(r[2][1]), f64::from(r[2][2])];
@@ -3415,16 +3140,12 @@ pub(crate) mod tests {
         }
     }
 
-
-    /// Specific force, body frame, of a vehicle at rest rolled by `roll` and pitched by `pitch` (the inverse of the first
-    /// alignment's formulas), plus the constant accelerometer offset `off`.
     fn rest_force(roll: f64, pitch: f64, off: [f32; 3]) -> [f32; 3] {
         let g = f64::from(GRAVITY_MSS);
         let f = [g * pitch.sin(), -g * pitch.cos() * roll.sin(), -g * pitch.cos() * roll.cos()];
         core::array::from_fn(|i| f[i] as f32 + off[i])
     }
 
-    /// `secs` of an `ImuBaro` filter held tilted (`tilt` = roll, pitch, rad) with the accelerometer offset `off`, armed after `arm_s` s. Returns the filter, the largest |b_a,x| and |b_a,y|, whether they stayed exactly 0.0, and the largest |v_D| over the last half.
     fn held_tilted(t: &Tuning, tilt: (f64, f64), off: [f32; 3], secs: f64, arm_s: f64, masked: bool) -> (Eskf, [f32; 2], bool, f32) {
         let mut f = Eskf::with_aiding(t, Aiding::ImuBaro).unwrap();
         f.baro_full_gain = !masked;
@@ -3709,9 +3430,6 @@ pub(crate) mod tests {
         }
     }
 
-
-    /// One sample of the warm-up and gusty runs: the World moving (accelerations changing every 7 s, a yaw rate), the
-    /// body tilted by slow rolls and pitches, a constant accelerometer offset and a gyro x and y wobble.
     fn moving_sample(w: &mut World, sec: f64) -> Sensors {
         let phase = (sec / 7.0) as u32;
         w.a = [[0.0, 1.5, -1.0, 0.5][phase as usize % 4], [0.5, 0.0, 1.0, -2.0][phase as usize % 4], [0.3, -0.4, 0.0, 0.8][phase as usize % 4]];
@@ -3726,7 +3444,6 @@ pub(crate) mod tests {
         s
     }
 
-    /// A warm `ImuBaro` filter: `secs` of `moving_sample`, armed from 10 s.
     fn warm_imu_baro(t: &Tuning, secs: u64) -> Eskf {
         let mut f = Eskf::with_aiding(t, Aiding::ImuBaro).unwrap();
         let mut w = World::new(t);
@@ -3917,9 +3634,6 @@ pub(crate) mod tests {
         }
     }
 
-
-    /// The 60 s stream of the ring tests: yawed, moving at constant velocity, barometer, compass and GNSS; a non-finite
-    /// IMU sample (index 20 000), a repeated timestamp (24 000) and one 20 ms gap before index 30 000.
     fn g1_stream(t: &Tuning, secs: u64) -> Vec<Sensors> {
         let mut w = World::new(t);
         w.yaw = 0.4;
@@ -3949,7 +3663,6 @@ pub(crate) mod tests {
         r.gyro_rads.iter().chain(&r.accel_ms2).all(|v| v.is_finite())
     }
 
-    /// Every output bit of a NavState.
     fn g1_nav_bits(n: &NavState) -> Vec<u32> {
         let mut v: Vec<u32> = n.attitude.iter().chain(&n.rates_rads).chain(&n.velocity_ms).chain(&n.position_m).map(|x| x.to_bits()).collect();
         v.push(n.t_us as u32);
@@ -3963,7 +3676,6 @@ pub(crate) mod tests {
         v
     }
 
-    /// The nominal state, the covariance, the biases and the sigmas of a filter, as bits.
     fn g1_bits<const R: usize>(e: &EskfN<R>) -> Vec<u32> {
         let n = &e.nom;
         let (bg, ba) = e.biases();
@@ -4076,7 +3788,6 @@ pub(crate) mod tests {
         assert_eq!(big - small, (RING - 1) * entry);
     }
 
-    /// What `update` does to the nominal state before its job, rebuilt with N0's nominal step only: the state just before the job, the state right after the sample at `req`, and the number of samples integrated.
     #[allow(clippy::type_complexity, reason = "a test helper returning the three nominal-state tuples")]
     fn g1_after_integration<const R: usize>(pre: &EskfN<R>, s: &Sensors, req: Option<u64>) -> (([f32; 4], [f32; 3], [f32; 3]), Option<(u64, [f32; 4], [f32; 3], [f32; 3])>, usize) {
         let now = s.imu1.t_us;
@@ -4117,7 +3828,6 @@ pub(crate) mod tests {
         s.map(|(t, q, v, p)| (t, q.iter().chain(&v).chain(&p).map(|x| x.to_bits()).collect()))
     }
 
-    /// Checks `f`'s snapshot after the step against the rebuilt one; true when there was one.
     fn g1_check_snap(f: &Eskf, pre: &Eskf, s: &Sensors, req: Option<u64>, k: usize) -> bool {
         let (_, expected, integrated) = g1_after_integration(pre, s, req);
         let snap = f.snapshot();
@@ -4178,7 +3888,6 @@ pub(crate) mod tests {
         assert!(seen_front > 40_000);
     }
 
-    /// Rebuilds every step of `f` over `stream` with `g1_after_integration` and checks `last_reset` against it.
     fn g1_run_resets<const R: usize>(f: &mut EskfN<R>, stream: &[Sensors], armed: impl Fn(&Sensors) -> bool, mut each: impl FnMut(usize, &mut EskfN<R>)) -> ([Vec<usize>; 4], usize) {
         let (mut kinds, mut fusion_steps) = ([Vec::new(), Vec::new(), Vec::new(), Vec::new()], 0);
         for (k, s) in stream.iter().enumerate() {
@@ -4239,8 +3948,6 @@ pub(crate) mod tests {
         (kinds, fusion_steps)
     }
 
-    /// Level at rest with a gyro pulse the vehicle did not make (as `handled`) from 1 to 1.5 s, the barometer
-    /// `baro_off_m` too high from `baro_from_s`; `secs` long.
     fn g1_zero_delay_stream(t: &Tuning, secs: u64, baro_from_s: u64, baro_off_m: f64) -> Vec<Sensors> {
         let mut w = World::new(t);
         let mut out = Vec::new();
@@ -4319,13 +4026,10 @@ pub(crate) mod tests {
         assert!(kinds[3].is_empty() && !kinds[2].is_empty());
     }
 
-
-    /// The VelD records of the last step.
     fn vd_events(e: &Eskf) -> Vec<Nki> {
         e.events().filter(|n| n.src == code::GPS_VD).copied().collect()
     }
 
-    /// Vertical acceleration of the V tests' stream at `ts` s: a climb, a descent and a climb (as `eskf_out`'s mix stream).
     fn vd_a(ts: f64) -> f64 {
         if (10.0..12.0).contains(&ts) || (30.0..32.0).contains(&ts) {
             -1.0
@@ -4708,7 +4412,6 @@ pub(crate) mod tests {
         assert!(tally[12][0] == 25 && mismatch[12] >= 23, "{:?} {}", tally[12], mismatch[12]);
     }
 
-    /// The VelD filter armed from 5 s, moving, VelD fused, to just before `secs` s; `keep` keeps the S ring and S at a re-initialisation.
     fn vd_warm(t: &Tuning, secs: u64, keep: bool) -> (Eskf, World) {
         let mut f = Eskf::with_gps_vd(t).unwrap();
         f.vd_keep_on_reinit = keep;

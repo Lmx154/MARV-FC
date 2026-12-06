@@ -1,6 +1,3 @@
-//! Host tests: TD's (a) is the allocator's idle floor, the low "ever airborne" mark, the clamps and
-//! the card check.
-
 extern crate std;
 
 use super::althold_tests::{DT_US, TestFlight, flight, input, nav_at, report};
@@ -8,7 +5,6 @@ use super::*;
 use core::cell::Cell;
 use std::vec::Vec;
 
-/// Everything Position needs.
 const POSITION: Valid = Valid {
     heading: true,
     velocity_ne: true,
@@ -22,8 +18,6 @@ fn handshake() -> &'static Handshake {
     h
 }
 
-/// The vertical point mass: thrust `gain` x the commanded collective, linear drag `k` (1/s; 0 for none), the ground at
-/// d = 0 (no bounce: on it v = 0 while the net force is down)
 struct Plant {
     f: TestFlight<'static>,
     cell: &'static Cell<NavState>,
@@ -47,7 +41,6 @@ impl Plant {
         self.d >= 0.0
     }
 
-    /// One step: the plant moves under the previous step's collective, then the flight steps with report `rc`.
     fn step(&mut self, rc: Option<(bool, f32, Switch3)>) -> StepOut {
         let dt = DT_US as f32 * 1e-6;
         let lift = self.gain * self.thrust / MASS + self.k * self.v;
@@ -77,8 +70,6 @@ impl Plant {
     }
 }
 
-/// TD's (a) is the step's `thrust_low` (a refused demand counts): on the ground in Angle at throttle 0 and at rest, TD
-/// counts on every step and holds after 1.0 s; at half throttle (above the floor) it never counts.
 #[test]
 fn n14_td_a_is_the_allocator_floor_flag() {
     for (thr, counts) in [(0.0f32, true), (0.5, false)] {
@@ -97,7 +88,6 @@ fn n14_td_a_is_the_allocator_floor_flag() {
     }
 }
 
-/// One flight: armed on the ground in Altitude, climb to about 5 m, hover 20 s, sticks lost (CRSF, T3), LAND to the ground.
 fn hover_and_land(gain: f32) -> (u64, bool, Option<u64>, Option<u64>) {
     let mut p = Plant::new(gain, 0.0, POSITION);
     p.step(Some((false, 0.0, Switch3::Middle)));
@@ -139,8 +129,6 @@ fn hover_and_land(gain: f32) -> (u64, bool, Option<u64>, Option<u64>) {
     (td_air, false, None, None)
 }
 
-/// In the plant, TD never reaches 1.0 s in a steady hover or a LAND descent at real gains 0.6 to 1.5; at 0.62 to 1.46
-/// LAND standing on the ground reaches the floor and TD stops the motors within 3.2 s + 1.0 s of contact.
 #[test]
 fn n14_td_never_counts_1_s_in_the_air_and_land_stops_within_4_2_s_of_contact() {
     let land = Tuning::DEFAULT.land_detect_us;
@@ -158,7 +146,6 @@ fn n14_td_never_counts_1_s_in_the_air_and_land_stops_within_4_2_s_of_contact() {
     }
 }
 
-/// BLIND on the ground: probe to the floor, TD, STOP; the time from BLIND's entry reported.
 #[test]
 fn n14_blind_on_the_ground_probes_to_the_floor_and_stops() {
     let mut p = Plant::new(1.0, 0.0, super::althold_tests::ANGLE);
@@ -185,25 +172,17 @@ fn n14_blind_on_the_ground_probes_to_the_floor_and_stops() {
     panic!("BLIND never stopped on the ground");
 }
 
-/// One BLIND flight in the air from a hover at 50 m (60 s, H learned): thrust gain `gain`, vertical drag; with
-/// `climb`, then 4 s at full throttle in Altitude (a 3 m/s climb) before the loss.
 struct BlindAir {
     stopped: bool,
     probes: u32,
     aborted: u32,
-    /// Mean height lost per probe, m.
     per: f32,
-    /// Highest rise above BLIND's entry after 5 s, m.
     rise_5s: f32,
-    /// Highest rise above BLIND's entry, m.
     rise: f32,
-    /// Net acceleration down at the first step after the one-shot correction, and the lowest after it, m/s^2.
     a_corr: f32,
     a_min: f32,
-    /// Net acceleration down of the corrected collective alone (no drag), g - gain c / m, m/s^2.
     a_trim: f32,
     ground: bool,
-    /// v_D at T1's start and at BLIND's entry, and 15 s after BLIND's entry, m/s.
     v_loss: f32,
     v_entry: f32,
     v_15s: f32,
@@ -280,8 +259,6 @@ fn blind_air(gain: f32, climb: bool, sticks_first: bool) -> BlindAir {
     BlindAir { stopped, probes, aborted, per: per(&lost), rise_5s, rise, a_corr, a_min, a_trim, ground, v_loss, v_entry, v_15s }
 }
 
-/// BLIND in the air at real gains 0.62 to 1.46 with vertical drag, entered from a hover (H learned), the
-/// sticks lost first and T1 at LAND's entry: every probe aborts ((b) fails), no stop, no fall to the ground.
 #[test]
 fn n14_blind_in_the_air_probes_abort_and_never_stop() {
     for gain in [0.62f32, 0.88, 1.0, 1.12, 1.3, 1.46] {
@@ -300,8 +277,6 @@ fn n14_blind_in_the_air_probes_abort_and_never_stop() {
     }
 }
 
-/// BLIND entered from a 3 m/s climb.
-/// lost and T1 at LAND's entry)
 #[test]
 fn n16_blind_from_a_3_m_s_climb_rises_at_most_15_m_and_descends_by_15_s() {
     for gain in [0.62f32, 1.0, 1.46] {
@@ -323,8 +298,6 @@ fn n16_blind_from_a_3_m_s_climb_rises_at_most_15_m_and_descends_by_15_s() {
     }
 }
 
-/// A gentle take-off in Angle at real gain `gain`: the throttle ramps at 0.2 per second up to the collective 1.03 m g
-/// / gain, to 3 m, then the hover collective m g / gain for 5 s.
 fn gentle_take_off(gain: f32) -> (Plant, bool) {
     let mut p = Plant::new(gain, 0.0, POSITION);
     p.step(Some((false, 0.0, Switch3::Low)));
@@ -343,8 +316,6 @@ fn gentle_take_off(gain: f32) -> (Plant, bool) {
     (p, latch)
 }
 
-/// At real gain 1.46 a gentle take-off never sets the 0.714 latch but sets the low mark ("ever airborne"), and a stick
-/// loss in that hover gives LAND (CRSF, T3), not STOP; the vehicle stays armed and in the air for 2 s.
 #[test]
 fn n14_low_mark_sets_at_gain_1_46_and_a_stick_loss_there_lands() {
     let (mut p, latch) = gentle_take_off(1.46);
@@ -360,7 +331,6 @@ fn n14_low_mark_sets_at_gain_1_46_and_a_stick_loss_there_lands() {
     }
 }
 
-/// An allocator that is the card's with its thrust flags forced: (`thrust_low`, `thrust_high`)
 struct SatAlloc {
     inner: CardAllocator,
     force: (bool, bool),
@@ -375,8 +345,6 @@ impl Allocator for SatAlloc {
     }
 }
 
-/// A step whose allocation has `thrust_low` or `thrust_high` leaves H and its qualifying time unchanged; the next step
-/// without them learns again.
 #[test]
 fn n14_saturation_gates_block_learning() {
     let cell: &'static Cell<NavState> = std::boxed::Box::leak(std::boxed::Box::new(Cell::new(nav_at(-10.0, POSITION))));
@@ -405,8 +373,6 @@ fn n14_saturation_gates_block_learning() {
     }
 }
 
-/// The card check (no behaviour): `card_check_pct` is `None` until H is valid, `None` at 11 % off, the percent at
-/// 13 % off (either side); the text.
 #[test]
 fn n14_card_check_fires_at_13_percent_not_at_11() {
     let mut p = Plant::new(1.0, 0.0, POSITION);

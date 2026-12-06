@@ -1,15 +1,3 @@
-//! ESC telemetry logic for the flight core's `esc` task: pure functions and plain data. No HAL, no
-//! clock of its own (every function is given `now_us`), no logging, no lock.
-//!
-//! The task, per exchange: [`Esc::frames`] chooses the four frames, the driver exchanges them,
-//! [`Esc::record`] folds the four captures in and the task publishes [`Esc::status`]; the wait for
-//! the next exchange uses [`next_deadline`]. The status type [`EscStatus`] is `fw_core::esc`'s (core
-//! 0's builders live there); it is re-exported here.
-//!
-//! A frame is [`Value::Stop`]; or, for a command-13 burst on one line,
-//! [`Command::ExtendedTelemetryOn`]; or, on the one line of a motor-test spin, a throttle built by
-//! `capped` (the motor test's only `Throttle` constructor); or, on all four lines, the throttles of
-//! the flight command while [`hold`] keeps it spinning (built only by `crate::gate`).
 
 use crate::gate::{FLIGHT_GAP_DISARM_US, MotorCommand};
 use dshot::{Command, LineCapture, LineFrame, Reply, Throttle, Value};
@@ -18,22 +6,14 @@ pub use fw_core::esc::{
     TEST_PUSH_MARGIN_US, TestCause, TestCmd, TestEnding, TestSpin, line_of_element,
 };
 
-/// The exchange period: 1 kHz, in us.
 pub const PERIOD_US: u64 = 1_000;
 
-/// Consecutive command-13 frames of one burst (Betaflight's repeat count; the ESC needs 6).
 pub const BURST_FRAMES: u8 = 10;
 
-/// A line must have answered continuously this long, and given no extended reply this long, before
-/// a burst starts; after a burst the line is held off this long, in us.
 pub const BURST_GATE_US: u64 = 1_000_000;
 
-/// Longest age of a flight command still sent, us: eight IMU periods (about 2 ms of normal age; the ESC's own
-/// timeout is 510 ms).
 pub const MOTOR_HOLD_MAX_US: u64 = 10_000;
 
-/// The command to send at `now_us`: `cmd` while `now_us - t_us <= MOTOR_HOLD_MAX_US`, else STOP. The
-/// initial `flight::OUT` (t_us 0, STOP) gives STOP, so "no command yet" needs no case of its own.
 pub fn hold(t_us: u64, cmd: MotorCommand, now_us: u64) -> MotorCommand {
     if now_us.saturating_sub(t_us) > MOTOR_HOLD_MAX_US {
         MotorCommand::STOP
@@ -42,26 +22,18 @@ pub fn hold(t_us: u64, cmd: MotorCommand, now_us: u64) -> MotorCommand {
     }
 }
 
-/// Whether `cmd`, stamped `t_us`, spins and is older than `FLIGHT_GAP_DISARM_US` at `now_us`: the ESC task then
-/// clears `ARMED`.
 pub fn stale_spin(t_us: u64, cmd: MotorCommand, now_us: u64) -> bool {
     cmd.throttles().is_some() && now_us.saturating_sub(t_us) > FLIGHT_GAP_DISARM_US
 }
 
-/// The fields of one ESC log record (`fw_core::dflog::encode_esc`), by DShot line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LogFields {
-    /// Raw eRPM of the latest capture; 0 if the line has not reported one.
     pub erpm: [u32; LINES],
-    /// Volts in centivolts (mV / 10, saturating at `i16::MAX`); 0 if not reported.
     pub volts_cv: [i16; LINES],
-    /// Degrees Celsius; 0 if not reported.
     pub temp_c: [u8; LINES],
-    /// Bit i (i < 4): line i captured an eRPM after `since_us`; bit 4: this exchange sent the flight throttles.
     pub flags: u8,
 }
 
-/// The ESC record's fields from `status`; `since_us` is the time of the previous ESC record. Pure.
 #[expect(clippy::indexing_slicing, reason = "the arrays have 4 entries and every index is below 4")]
 pub fn log_fields(status: &EscStatus, since_us: u64) -> LogFields {
     let mut f = LogFields {
@@ -87,8 +59,6 @@ pub fn log_fields(status: &EscStatus, since_us: u64) -> LogFields {
     f
 }
 
-/// The deadline of the exchange after the one due at `deadline_us`, given `now_us` (the time the task looks at the
-/// clock): `deadline + 1000 us`.
 pub fn next_deadline(deadline_us: u64, now_us: u64) -> u64 {
     let next = deadline_us.saturating_add(PERIOD_US);
     if now_us.saturating_sub(next) > PERIOD_US {
@@ -100,22 +70,16 @@ pub fn next_deadline(deadline_us: u64, now_us: u64) -> u64 {
 
 #[derive(Clone, Copy)]
 struct Burst {
-    /// Command frames still to send.
     left: u8,
-    /// No new burst before this time, us.
     holdoff_until_us: u64,
 }
 
 #[derive(Clone, Copy)]
 struct Test {
-    /// The `seq` of the latest command seen.
     seq: u32,
-    /// That command gets no throttle frame again (it ended, or it is a stop).
     done: bool,
 }
 
-/// The ESC task's state: the counters and latest values, the burst state of each line and the
-/// motor test's.
 pub struct Esc {
     status: EscStatus,
     bursts: [Burst; LINES],
@@ -129,7 +93,6 @@ impl Default for Esc {
 }
 
 impl Esc {
-    /// Nothing seen, no burst running.
     pub const fn new() -> Self {
         Self {
             status: EscStatus::INITIAL,
@@ -141,30 +104,24 @@ impl Esc {
         }
     }
 
-    /// The board's task could not read the flight command for this exchange (counts it, saturating).
     pub fn flight_read_failed(&mut self) {
         self.status.flight_read_failures = self.status.flight_read_failures.saturating_add(1);
     }
 
-    /// The status to publish.
     pub fn status(&self) -> &EscStatus {
         &self.status
     }
 
-    /// The start sequence begins (counts it).
     pub fn start_begin(&mut self) {
         self.status.starts = self.status.starts.saturating_add(1);
         self.status.start_running = true;
     }
 
-    /// The start sequence ended at `now_us`.
     pub fn start_end(&mut self, now_us: u64) {
         self.status.start_running = false;
         self.status.start_ended_us = Some(now_us);
     }
 
-    /// The four frames of the exchange at `now_us`, by driver line, given the latest motor-test
-    /// command `test` and the latest flight command `flight` (its step time, us, and the command).
     pub fn frames(
         &mut self,
         now_us: u64,
@@ -220,8 +177,6 @@ impl Esc {
         out
     }
 
-    /// The throttle and its driver line for the exchange at `now_us`, if `test` keeps a spin active, and the spin status
-    /// and ending.
     fn spin(&mut self, now_us: u64, test: TestCmd) -> Option<(usize, Throttle)> {
         if test.seq != self.test.seq {
             if self.status.test_spin.is_some() {
@@ -272,7 +227,6 @@ impl Esc {
         Some((line, throttle))
     }
 
-    /// Ends the running spin (or, when none runs, refuses `test`) for `cause` at `now_us`.
     fn end(&mut self, test: TestCmd, cause: TestCause, now_us: u64) {
         self.test.done = true;
         let (seq, line, level, first_us) = match self.status.test_spin.take() {
@@ -289,8 +243,6 @@ impl Esc {
         });
     }
 
-    /// Folds one exchange (finished at `now_us`, `duration_us` long) into the counters and latest
-    /// values.
     pub fn record(&mut self, now_us: u64, duration_us: u32, captures: &[LineCapture; LINES]) {
         let s = &mut self.status;
         if s.exchanges > 0 {
@@ -323,8 +275,6 @@ impl Esc {
     }
 }
 
-/// The motor test's only throttle constructor (the flight command's is the gate's). A level above [`TEST_CAP`] (or outside
-/// 1..=2000) is refused.
 fn capped(level: u16) -> Option<Throttle> {
     if !within_cap(level) {
         return None;
@@ -332,13 +282,10 @@ fn capped(level: u16) -> Option<Throttle> {
     Throttle::new(level)
 }
 
-/// Whether a level is at or below the cap.
 const fn within_cap(level: u16) -> bool {
     level <= TEST_CAP
 }
 
-/// Whether a frame pushed `elapsed_us` after the start of its spin stays within
-/// `limit_us`, with the margin for the push.
 const fn within_limit(elapsed_us: u64, limit_us: u64) -> bool {
     elapsed_us.saturating_add(TEST_PUSH_MARGIN_US) <= limit_us
 }
@@ -394,7 +341,6 @@ mod tests {
 
     const EDT: Value = Value::Command(Command::ExtendedTelemetryOn);
 
-    /// The initial flight command (`flight::OUT` before the first step).
     const NO_FLIGHT: (u64, MotorCommand) = (0, MotorCommand::STOP);
 
     #[test]
@@ -405,13 +351,13 @@ mod tests {
             (f.erpm, f.volts_cv, f.temp_c, f.flags),
             ([0; 4], [0; 4], [0; 4], 0)
         );
-        st.lines[0].erpm = Some((12_345, 5_000)); // after since: fresh
-        st.lines[1].erpm = Some((777, 4_000)); // at since: not fresh
-        st.lines[2].erpm = Some((0, 3_000)); // a stopped motor reported 0, older
-        st.lines[3].erpm = None; // never reported
+        st.lines[0].erpm = Some((12_345, 5_000));
+        st.lines[1].erpm = Some((777, 4_000));
+        st.lines[2].erpm = Some((0, 3_000));
+        st.lines[3].erpm = None;
         st.lines[0].voltage_mv = Some((16_840, 1));
-        st.lines[1].voltage_mv = Some((9, 1)); // 0.009 V rounds down to 0
-        st.lines[2].voltage_mv = Some((4_000_000, 1)); // saturates
+        st.lines[1].voltage_mv = Some((9, 1));
+        st.lines[2].voltage_mv = Some((4_000_000, 1));
         st.lines[0].temperature_c = Some((42, 1));
         st.lines[3].temperature_c = Some((255, 1));
         let f = log_fields(&st, 4_000);
@@ -428,7 +374,6 @@ mod tests {
         assert_eq!(log_fields(&st, 9_000).flags, 0);
     }
 
-    /// One exchange at `t_ms` milliseconds; returns the frames sent.
     fn step(esc: &mut Esc, t_ms: u64, caps: [LineCapture; LINES]) -> [LineFrame; LINES] {
         let now = t_ms * 1000;
         let frames = esc.frames(now, TestCmd::INITIAL, NO_FLIGHT);
@@ -448,7 +393,6 @@ mod tests {
 
     type Caps<'a> = &'a dyn Fn(u64) -> [LineCapture; LINES];
 
-    /// Runs exchanges `from..to` ms, recording the exchange times of every command-13 frame per line.
     fn run(esc: &mut Esc, bursts: &mut [Vec<u64>; LINES], from: u64, to: u64, caps: Caps) {
         for t in from..to {
             let frames = step(esc, t, caps(t));
@@ -461,7 +405,6 @@ mod tests {
         }
     }
 
-    /// `next += 1000`; more than one period behind: `next = now`.
     #[test]
     fn deadline_advances_by_one_period_and_a_stall_gives_one_late_frame() {
         let mut next = 5_000;
@@ -477,7 +420,6 @@ mod tests {
         assert_eq!(next_deadline(next, next + 145), stalled_now + 1000);
     }
 
-    /// Nothing stops on errors; only Stop comes out.
     #[test]
     fn ten_thousand_non_replies_keep_the_frames_coming_and_stop_stays_stop() {
         let mut esc = Esc::new();
@@ -504,7 +446,6 @@ mod tests {
         }
     }
 
-    /// The burst gate, the hold-off, the restart after a dropout, no burst while extended replies arrive.
     #[test]
     fn the_edt_burst_follows_the_gate() {
         let mut esc = Esc::new();
@@ -596,8 +537,6 @@ mod tests {
         }
     }
 
-    /// The line and level of the throttle frame, checking the motor-test frame rules: at most one throttle frame, never
-    /// above the cap, and only Stop beside it.
     fn throttle_of(frames: &[LineFrame; LINES]) -> Option<(usize, u16)> {
         let mut found = None;
         for (l, f) in frames.iter().enumerate() {
@@ -616,7 +555,6 @@ mod tests {
         found
     }
 
-    /// One exchange at `now_us` with the command `test`, every line answering stopped.
     fn exchange(esc: &mut Esc, now_us: u64, test: TestCmd) -> Option<(usize, u16)> {
         let frames = esc.frames(now_us, test, NO_FLIGHT);
         esc.record(now_us, 145, &[stopped(); LINES]);
@@ -641,7 +579,6 @@ mod tests {
         })
     }
 
-    /// A level above the cap gives Stop and a Cap ending; `capped` never builds above the cap.
     #[test]
     fn a_level_above_the_cap_gives_stop_and_a_cap_ending() {
         for level in 0..=u16::MAX {
@@ -685,8 +622,6 @@ mod tests {
         assert_eq!((s.test_spin, s.throttle_frames), (None, 1));
     }
 
-    /// Runs exchanges `from..to` ms with `test`, recording the times of command-13 frames per line and of throttle frames
-    /// with their line.
     fn run_cmd(
         esc: &mut Esc,
         from: u64,
@@ -710,8 +645,6 @@ mod tests {
         }
     }
 
-    /// One throttle frame, Stop on the other three, no command 13 during a spin; a running EDT burst is cut, held off 1 s
-    /// from the cut, and the burst gate resumes after the spin.
     #[test]
     fn a_spin_sends_one_throttle_frame_and_cuts_the_edt_burst() {
         let mut esc = Esc::new();
@@ -755,7 +688,6 @@ mod tests {
         );
     }
 
-    /// A spin ends on the task's clock at min(until, first + 3 s) with no further command.
     #[test]
     fn a_spin_ends_at_its_until_or_three_seconds_after_its_first_frame() {
         let mut esc = Esc::new();
@@ -795,7 +727,6 @@ mod tests {
         assert_eq!((s.test_spin, s.throttle_frames), (None, 2));
     }
 
-    /// A stop ends a spin at the next exchange; a new seq on another line replaces it and gets its own 3 s count.
     #[test]
     fn a_stop_ends_a_spin_and_a_new_seq_replaces_it() {
         let mut esc = Esc::new();
@@ -847,7 +778,6 @@ mod tests {
         );
     }
 
-    /// A fresh command passes, one older than the limit is Stop, the initial cell is Stop.
     #[test]
     fn hold_passes_a_fresh_command_and_stops_a_stale_one() {
         let spin = MotorCommand::spinning([120, 250, 400, 1000]);
@@ -866,7 +796,6 @@ mod tests {
         assert!(!stale_spin(0, MotorCommand::STOP, 50_000_000));
     }
 
-    /// A spinning flight command gives its throttles on all four lines, cuts the EDT burst and ends a running motor test as `Replaced`.
     #[test]
     fn a_spinning_flight_command_takes_all_four_lines() {
         let mut esc = Esc::new();
@@ -932,8 +861,6 @@ mod tests {
         assert_eq!(throttle_of(&esc.frames(3_002_000, test, stale)), None);
     }
 
-    /// A 50 ms clock jump: the next frame is throttle if the spin still holds, Stop if it expired meanwhile; one frame
-    /// per exchange, no catch-up.
     #[test]
     fn a_clock_jump_gives_stop_if_expired_and_no_catch_up() {
         let mut esc = Esc::new();

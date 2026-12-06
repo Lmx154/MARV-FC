@@ -1,6 +1,3 @@
-//! Host tests of the mode switch, the effective mode and (from the second stage) altitude hold . The estimator is a
-//! fake that returns the state the test sets, so each test chooses what the estimate covers.
-
 extern crate std;
 
 use super::*;
@@ -9,13 +6,10 @@ use crate::imu::{ImuReading, ImuSample};
 use crate::pid::CascadedPid;
 use core::cell::Cell;
 
-/// The step period of these tests, us.
 pub(super) const DT_US: u64 = 1_250;
 
-/// An estimator that returns the state in its cell, stamped with the step time.
 pub(super) struct Fake<'a>(pub &'a Cell<NavState>);
 
-/// The fake's NED origin (read only by AUTO's mission facts and entry)
 pub(super) const ORIGIN: crate::gnc::GeoPoint = crate::gnc::GeoPoint { lat_e7: 473_977_420, lon_e7: 85_455_940, alt_mm: 488_000 };
 
 impl Estimator for Fake<'_> {
@@ -31,21 +25,18 @@ impl Estimator for Fake<'_> {
 
 pub(super) type TestFlight<'a> = Flight<Fake<'a>, CascadedPid, CardAllocator>;
 
-/// What Angle needs.
 pub(super) const ANGLE: Valid = Valid {
     tilt: true,
     rates: true,
     ..Valid::NONE
 };
 
-/// What Altitude needs.
 pub(super) const ALTITUDE: Valid = Valid {
     velocity_d: true,
     position_d: true,
     ..ANGLE
 };
 
-/// Level, at rest, at height `down_m` (down positive), with `valid`.
 pub(super) fn nav_at(down_m: f32, valid: Valid) -> NavState {
     NavState {
         t_us: 0,
@@ -72,7 +63,6 @@ pub(super) fn flight<'a>(
     )
 }
 
-/// A stick report with the arm switch, the throttle stick and the mode switch; the other sticks centred.
 pub(super) fn report(t_us: u64, arm: bool, throttle: f32, switch6: Switch3) -> RcSample {
     RcSample {
         sticks: Sticks {
@@ -109,7 +99,6 @@ pub(super) fn input(t_us: u64, rc: Option<RcSample>) -> FlightInputs {
     }
 }
 
-/// One step at `t_us` with a fresh report (so RC loss never fires and the switch and sticks update)
 pub(super) fn step_rc(
     f: &mut TestFlight,
     t_us: u64,
@@ -120,7 +109,6 @@ pub(super) fn step_rc(
     f.step(&input(t_us, Some(report(t_us, arm, throttle, switch6))))
 }
 
-/// The mode byte MOT carries in the flight records of `out`.
 pub(super) fn mot_mode_byte(out: &StepOut) -> u8 {
     let mut buf = [0u8; 256];
     let len = encode_step(out, &mut buf);
@@ -193,7 +181,6 @@ fn before_the_first_report_the_mode_is_angle_and_the_last_switch_holds() {
     assert_eq!((out.selected, out.mode), (Mode::Angle, Mode::Angle));
 }
 
-/// Negative control: a Flight whose effective mode ignores coverage is Altitude where the rule says Angle.
 #[test]
 fn the_coverage_switch_changes_the_effective_mode() {
     static H: Handshake = Handshake::new();
@@ -252,11 +239,8 @@ fn mode_is_written_at_the_first_step_and_at_every_change_of_either() {
     assert_eq!(encode_mode(&out, &mut [0u8; 12]), 0);
 }
 
-// ---- Altitude hold: the shaper, the loop around it, the log record ----
-
 use marv_card::MASS as CARD_MASS;
 
-/// Arms (switch cycle off then on, throttle `throttle`) with the mode switch at `switch6`; returns the last output.
 fn arm(f: &mut TestFlight, t: &mut u64, switch6: Switch3, throttle: f32) -> StepOut {
     let mut out = None;
     for on in [false, true] {
@@ -272,7 +256,6 @@ fn near(a: f32, b: f32, tol: f32) {
     assert!((a - b).abs() <= tol, "{a} vs {b} (tol {tol})");
 }
 
-/// Reads a layout field (f32 at byte `at`) from an encoded record.
 fn f32_at(b: &[u8], at: usize) -> f32 {
     f32::from_le_bytes(b[at..at + 4].try_into().unwrap())
 }
@@ -454,7 +437,6 @@ fn armed_in_altitude_with_the_stick_low_the_first_thrust_is_bounded_then_falls_t
     }
 }
 
-/// On the fake estimator: the failures found (empty when every part holds)
 fn i6_failures(ignore: bool) -> std::vec::Vec<&'static str> {
     static H0: Handshake = Handshake::new();
     static H1: Handshake = Handshake::new();
@@ -533,7 +515,6 @@ fn i6_the_effective_mode_never_exceeds_coverage() {
     assert!(bad.is_empty(), "{bad:?}");
 }
 
-/// Negative control: a Flight that ignores coverage fails.
 #[test]
 fn i6_control_ignoring_coverage_fails() {
     let bad = i6_failures(true);
@@ -541,8 +522,6 @@ fn i6_control_ignoring_coverage_fails() {
     assert!(bad.contains(&"effective Angle from the step the flag drops"));
 }
 
-/// In the air (the latch set) RC loss leaves PILOT for LAND at the first step past the timeout, in
-/// Altitude exactly as in Angle, the gate armed and the motors running (before N2 both stopped there)
 #[test]
 fn rc_loss_in_altitude_lands_after_the_timeout_exactly_as_in_angle() {
     let tuning = Tuning::DEFAULT;
@@ -576,8 +555,6 @@ fn rc_loss_in_altitude_lands_after_the_timeout_exactly_as_in_angle() {
     assert_eq!((angle, altitude), (expected, expected));
 }
 
-/// A 1-D point mass on the vertical axis, the plant of the closed-loop tests: thrust scale `scale`.
-/// `scale` x the commanded thrust), level, perfect estimate.
 fn fly(
     scale: f32,
     tuning: &Tuning,

@@ -1,21 +1,13 @@
-//! The allocator from the vehicle card: thrust and torques to four DShot levels. Rotor thrusts T = MIX * [thrust, t_x,
-//! t_y, t_z] (card constants, rows = DShot lines), each kept in [T_lo, T_hi]; yaw is given up first, then roll and
-//! pitch; the collective is only ever lowered, at the top (no airmode). Units: N, N.m, rad/s.
-
 use crate::gnc::{Allocation, Allocator, MotorLevels, Saturation, ThrustTorque};
 use marv_card::{IDLE_LEVEL, K_F, LEVEL_MAX, LEVEL_MIN, MAX_ROTOR_SPEED, MIX, SPEED_AT_LEVEL_MIN};
 
-/// The allocator built from the card's `const` data.
 #[derive(Clone, Copy, Debug)]
 pub struct CardAllocator {
-    /// Lowest rotor thrust, N: the thrust at `IDLE_LEVEL`.
     t_lo: f32,
-    /// Highest rotor thrust, N: the thrust at `MAX_ROTOR_SPEED`.
     t_hi: f32,
 }
 
 impl CardAllocator {
-    /// The per-rotor thrust bounds from the card: T_lo = K_F w(IDLE_LEVEL)^2, T_hi = K_F w_max^2, N.
     pub fn new() -> Self {
         let idle = speed(IDLE_LEVEL);
         CardAllocator {
@@ -24,18 +16,14 @@ impl CardAllocator {
         }
     }
 
-    /// The collective's physical range, N: the idle floor 4 T_lo (below it `thrust_low`) and full thrust 4 T_hi (above it
-    /// `thrust_high`).
     pub fn collective_range(&self) -> (f32, f32) {
         (4.0 * self.t_lo, 4.0 * self.t_hi)
     }
 
-    /// Rotor thrusts by DShot line, N, each in [T_lo, T_hi], and what could not be met.
     fn thrusts(&self, demand: &ThrustTorque) -> ([f32; 4], Saturation) {
         let (lo, hi) = (self.t_lo, self.t_hi);
         let [tx, ty, tz] = demand.torque_nm;
 
-        // 1. Collective inside what four rotors can give.
         let c = demand.thrust_n.max(4.0 * lo).min(4.0 * hi);
         let thrust_low = c > demand.thrust_n;
         let mut thrust_high = c < demand.thrust_n;
@@ -70,11 +58,9 @@ impl CardAllocator {
             *ui += d;
         }
 
-        // 3. Yaw: the largest share e that keeps every rotor inside [T_lo, T_hi].
         let yaw = MIX.map(|[.., m_z]| m_z * tz);
         let e = largest_fit(&u, &yaw, lo, hi, 1.0);
 
-        // 4. Clamp (float rounding only).
         for (ui, yi) in u.iter_mut().zip(yaw) {
             *ui = (*ui + e * yi).max(lo).min(hi);
         }
@@ -107,26 +93,20 @@ impl Allocator for CardAllocator {
     }
 }
 
-/// The plant's level-to-speed map, rad/s: linear from (LEVEL_MIN, SPEED_AT_LEVEL_MIN) to (LEVEL_MAX,
-/// MAX_ROTOR_SPEED).
 fn speed(level: u16) -> f32 {
     let span =
         (f32::from(level) - f32::from(LEVEL_MIN)) / (f32::from(LEVEL_MAX) - f32::from(LEVEL_MIN));
     SPEED_AT_LEVEL_MIN + span * (MAX_ROTOR_SPEED - SPEED_AT_LEVEL_MIN)
 }
 
-/// [IDLE_LEVEL, LEVEL_MAX]. A NaN thrust gives IDLE_LEVEL.
 fn level(thrust_n: f32) -> u16 {
     let w = libm::sqrtf(thrust_n / K_F);
     let span = (w - SPEED_AT_LEVEL_MIN) / (MAX_ROTOR_SPEED - SPEED_AT_LEVEL_MIN);
     let l =
         libm::roundf(f32::from(LEVEL_MIN) + span * (f32::from(LEVEL_MAX) - f32::from(LEVEL_MIN)));
-    // The card's build.rs fails unless IDLE_LEVEL <= LEVEL_MAX, so clamp cannot panic.
     (l as u16).clamp(IDLE_LEVEL, LEVEL_MAX)
 }
 
-/// The largest s in [0, cap] with lo <= base_i + s * delta_i <= hi on every line; 0 when no s fits (then nothing of
-/// delta is applied).
 fn largest_fit(base: &[f32; 4], delta: &[f32; 4], lo: f32, hi: f32, cap: f32) -> f32 {
     let (mut s_min, mut s_max) = (0.0f32, cap);
     for (&b, &dl) in base.iter().zip(delta) {

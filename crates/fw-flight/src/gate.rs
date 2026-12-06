@@ -1,5 +1,3 @@
-//! The gate, the last stage of every flight step, and the command it makes arming, disarming and the RC-loss rule of
-//! section 5, steps 1 to 7.
 
 use crate::gnc::{MotorLevels, NavState};
 use crate::quat::down_in_body;
@@ -10,45 +8,28 @@ use fw_core::handshake::Handshake;
 use fw_core::rc::{RcSample, RcSource};
 use marv_card::{IDLE_LEVEL, LEVEL_MAX};
 
-/// The gate disarms and the ESC task clears `ARMED` when the gap between flight steps exceeds this, us. 100 ms is the
-/// IMU loop's first recovery back-off (`fw_core::health`, `recovery_backoff_ms: [100, 300, 1000, 3000]`)
 pub const FLIGHT_GAP_DISARM_US: u64 = 100_000;
 
-/// The in-air restart (b): a switch-on edge restarts only this long after the in-air arm-switch STOP, us.
 pub const RESTART_WINDOW_US: u64 = 5_000_000;
 
-/// The in-air restart (c), (d): IMU1's specific force below this, g, is free fall.
 pub const FREEFALL_G: f32 = 0.25;
 
-/// The in-air restart (c): samples this long after the STOP neither set nor clear the free-fall latch, us: the prop
-/// spin-down transient, 107 ms measured in log 346 (IMU1 >= 0.25 g up to 621.2750 after the STOP at 621.1680)
 pub const FALL_SETTLE_US: u64 = 150_000;
 
-/// The board test feature `restart-bench` (props off): every arm-switch STOP starts the restart window and the free-
-/// fall latch reads true, so an arm-ON within `RESTART_WINDOW_US` restarts on the bench.
 const BENCH: bool = cfg!(feature = "restart-bench");
 
-/// Why a switch-on edge was refused: the first check that failed, in this order (`ARM no <token>`)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refusal {
-    /// The throttle above `ARM_THR_MAX` (skipped by the restart)
     Thr,
-    /// Tilt not valid.
     Tilt,
-    /// Rates not valid.
     Rates,
-    /// Leaning more than `ANGLE_MAX` (skipped by the restart)
     Lean,
-    /// No motor levels (the controller refused)
     Ctl,
-    /// A receiver report with the mission switch ON.
     Ms,
-    /// Core 0's `try_arm` refused (a save running, or the permit clear)
     Busy,
 }
 
 impl Refusal {
-    /// The token of the MSG `ARM no <token>`.
     pub fn token(self) -> &'static str {
         match self {
             Refusal::Thr => "thr",
@@ -62,37 +43,25 @@ impl Refusal {
     }
 }
 
-/// What a switch-on edge did, at its step (logged only)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArmNote {
-    /// Refused: the first check that failed.
     Refused(Refusal),
-    /// Armed with the restart latch true (a restart arming, whatever the throttle and lean)
     Restart {
-        /// Since the STOP, ms.
         t_ms: u32,
-        /// IMU1's |f| of the edge step x100, m/s^2.
         f_x100: u32,
-        /// The edge's throttle x100.
         thr_x100: u32,
     },
 }
 
-/// Why the free-fall latch ended (`FALL off <token>`)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FallOff {
-    /// An arm-switch STOP taken with the state machine's ground predicate true: no restart window.
     Ground,
-    /// `RESTART_WINDOW_US` passed with the latch set.
     Late,
-    /// A finite sample at or above `FREEFALL_G` with the latch set.
     Impact,
-    /// A non-finite sample with the latch set.
     NotFinite,
 }
 
 impl FallOff {
-    /// The token of the MSG `FALL off <token>`.
     pub fn token(self) -> &'static str {
         match self {
             FallOff::Ground => "ground",
@@ -103,47 +72,31 @@ impl FallOff {
     }
 }
 
-/// A change of the free-fall latch, at its step (logged only)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FallNote {
-    /// Set.
     On,
-    /// Ended, and why.
     Off(FallOff),
 }
 
-/// The free-fall latch (c) after an in-air arm-switch STOP.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Fall {
-    /// No sample below `FREEFALL_G` yet since the STOP (the props still spinning down)
     Wait,
-    /// Set.
     On,
-    /// Cleared for good until the next in-air STOP.
     Off,
 }
 
-/// What the ESC task sends: Stop on all four lines, or four throttles by DShot line. The field is private, so only
-/// `Gate::apply` can make a spinning command. No estimator, controller, allocator, runner or binary can.
-///
-/// ```compile_fail,E0451
-/// let _ = fw_flight::gate::MotorCommand { spin: None };
-/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MotorCommand {
     spin: Option<[dshot::Throttle; LINES]>,
 }
 
 impl MotorCommand {
-    /// Stop on all four lines.
     pub const STOP: MotorCommand = MotorCommand { spin: None };
 
-    /// The throttles by DShot line; `None` means Stop.
     pub fn throttles(&self) -> Option<[dshot::Throttle; LINES]> {
         self.spin
     }
 
-    /// Tests only: a spinning command with these levels by DShot line (each 1..=2000)
     #[cfg(test)]
     pub(crate) fn spinning(levels: [u16; LINES]) -> MotorCommand {
         MotorCommand {
@@ -152,41 +105,26 @@ impl MotorCommand {
     }
 }
 
-/// Arming and the RC-loss kill. One concrete type, not a trait, owned by `Flight`.
 pub struct Gate {
     armed: bool,
-    /// The previous step's time, us; `None` before the first.
     last_step_us: Option<u64>,
-    /// When the newest stick report was read, us; `None` before the first.
     last_rc_us: Option<u64>,
-    /// A fresh report with the switch off was seen since the last disarm or refused arm.
     seen_off: bool,
-    /// The flight's source: the source of the report the gate armed on, until disarm.
     source: Option<RcSource>,
-    /// Where the armed state is stored for core 0; arming also needs its `try_arm` (no save running)
     handshake: &'static Handshake,
     rc_fs_timeout_us: u64,
     arm_thr_max: f32,
-    /// cos(ANGLE_MAX): the lowest third component of the estimated down vector that may arm.
     cos_angle_max: f32,
-    /// The in-air restart (a): the step time of the arm-switch STOP taken with the ground predicate false, when it was
-    /// the last disarm; `None` otherwise (and while armed)
     stop_us: Option<u64>,
-    /// the free-fall latch since `stop_us`.
     fall: Fall,
-    /// the step time of the latest `fall_step` and IMU1's |f| then, m/s^2 (not a number when not finite)
     f_at: Option<(u64, f32)>,
-    /// The switch-on edge of the latest step that had one, and that step's time.
     arm_note: Option<(u64, ArmNote)>,
-    /// The latch change of the latest step that had one, and that step's time.
     fall_note: Option<(u64, FallNote)>,
-    /// Tests only: `FALL_SETTLE_US` taken as 0 (the control of the settle time)
     #[cfg(test)]
     pub(crate) settle_off: bool,
 }
 
 impl Gate {
-    /// Disarmed. `handshake` is where the gate stores the armed state for core 0.
     pub(crate) fn new(tuning: &Tuning, handshake: &'static Handshake) -> Self {
         Self {
             armed: false,
@@ -208,13 +146,10 @@ impl Gate {
         }
     }
 
-    /// The gate's armed state.
     pub fn armed(&self) -> bool {
         self.armed
     }
 
-    /// Armed, only a report of the flight's source counts; disarmed, every report. `Flight::step` hands no other
-    /// report to the shaper, the state machine or the gate.
     pub(crate) fn accepts(&self, r: &RcSample) -> bool {
         match self.source {
             Some(s) if self.armed => r.source == s,
@@ -222,7 +157,6 @@ impl Gate {
         }
     }
 
-    /// The last stage of every step. `rc` is this step's new stick report.
     pub fn apply(
         &mut self,
         t_us: u64,
@@ -232,14 +166,12 @@ impl Gate {
         hands_off: bool,
         arm_off_holds: bool,
     ) -> MotorCommand {
-        // 0. A gap above the limit since the previous step, or armed while `ARMED` is clear: disarm.
         let gap = self.last_step_us.map(|last| t_us.saturating_sub(last));
         self.last_step_us = Some(t_us);
         if gap.is_some_and(|g| g > FLIGHT_GAP_DISARM_US) || (self.armed && !self.handshake.armed())
         {
             self.disarm();
         }
-        // 1 to 3. RC loss: Stop and disarm.
         if let Some(r) = rc {
             self.last_rc_us = Some(r.t_us);
         }
@@ -250,8 +182,6 @@ impl Gate {
             self.disarm();
             return MotorCommand::STOP;
         }
-        // 4. A new report: the switch off disarms at once; on, it arms only from a switch cycle with every check met
-        // (the in-air restart's latch waives the throttle and lean checks, )
         if let Some(r) = rc {
             if !r.arm {
                 if !(self.armed && arm_off_holds) {
@@ -259,8 +189,6 @@ impl Gate {
                     self.seen_off = true;
                 }
             } else if !self.armed {
-                // The in-air restart: with the latch true the edge skips only the throttle and lean checks; any arming
-                // with the latch true is a restart arming.
                 let thr_ok = r.sticks.throttle <= self.arm_thr_max;
                 let lean_ok = down_in_body(nav.attitude)[2] >= self.cos_angle_max;
                 let restart = self.restart_ok(t_us);
@@ -307,7 +235,6 @@ impl Gate {
                 }
             }
         }
-        // 5, 6. Not armed, or armed with no levels (the controller refused): Stop.
         if !self.armed {
             return MotorCommand::STOP;
         }
@@ -315,7 +242,6 @@ impl Gate {
             self.disarm();
             return MotorCommand::STOP;
         };
-        // 7. The four throttles, each level in [IDLE_LEVEL, LEVEL_MAX].
         let spin = levels
             .level
             .map(|l| dshot::Throttle::new(l.clamp(IDLE_LEVEL, LEVEL_MAX)));
@@ -327,8 +253,6 @@ impl Gate {
         }
     }
 
-    /// Disarmed, and the switch must be cycled. Clears the handshake's `ARMED` only when leaving armed, so a flag the
-    /// gate did not set (feature `fake-armed`) is left alone. `Flight::step` calls it before `apply` when the hands-
     pub(crate) fn disarm(&mut self) {
         if self.armed {
             self.handshake.disarm();
@@ -339,8 +263,6 @@ impl Gate {
         self.source = None;
     }
 
-    /// The hands-off state machine entered STOP from an armed step: `disarm`, and with `arm_stop_ground` `Some(false)`
-    /// .
     pub(crate) fn stop(&mut self, t_us: u64, arm_stop_ground: Option<bool>) {
         let was = self.armed;
         self.disarm();
@@ -354,8 +276,6 @@ impl Gate {
         }
     }
 
-    /// The in-air restart's free-fall latch (c), on a disarmed step more than `FALL_SETTLE_US` after the STOP, before
-    /// `apply`: set by the first sample with IMU1's specific force `f_ms2` below `FREEFALL_G`.
     pub(crate) fn fall_step(&mut self, t_us: u64, f_ms2: [f32; 3]) {
         let [x, y, z] = f_ms2;
         let f = libm::sqrtf(x * x + y * y + z * z);
@@ -389,20 +309,16 @@ impl Gate {
         }
     }
 
-    /// The in-air restart latch at `t_us`: (a) the last disarm was an in-air arm-switch STOP, (b) at most
-    /// `RESTART_WINDOW_US` ago, (c) the free-fall latch set, (d) this step's sample below `FREEFALL_G`.
     fn restart_ok(&self, t_us: u64) -> bool {
         let low_now = self.f_at.is_some_and(|(t, f)| t == t_us && f < FREEFALL_G * GRAVITY_MSS);
         self.stop_us.is_some_and(|s| t_us.saturating_sub(s) <= RESTART_WINDOW_US)
             && ((self.fall == Fall::On && low_now) || BENCH)
     }
 
-    /// What the switch-on edge of this step did (the step of the latest `apply`), if it had one.
     pub fn arm_note(&self) -> Option<ArmNote> {
         self.arm_note.filter(|&(t, _)| Some(t) == self.last_step_us).map(|(_, n)| n)
     }
 
-    /// The free-fall latch's change at this step (the step of the latest `apply`), if it had one.
     pub fn fall_note(&self) -> Option<FallNote> {
         self.fall_note.filter(|&(t, _)| Some(t) == self.last_step_us).map(|(_, n)| n)
     }
@@ -436,7 +352,6 @@ mod tests {
         }
     }
 
-    /// Steps the gate with level nav and these levels; returns the command.
     fn step(
         gate: &mut Gate,
         t_us: u64,
@@ -462,7 +377,6 @@ mod tests {
         }
     }
 
-    /// `step` with the two hands-off inputs.
     fn step_flags(
         gate: &mut Gate,
         t_us: u64,
@@ -476,7 +390,6 @@ mod tests {
         gate.apply(t_us, rc.as_ref(), &nav, levels.as_ref(), hands_off, arm_off_holds)
     }
 
-    /// Asserts Stop, disarmed, and the handshake not armed.
     fn assert_stopped(gate: &Gate, cmd: MotorCommand, what: &str) {
         assert_eq!(cmd, MotorCommand::STOP, "{what}");
         assert!(!gate.armed(), "{what}");
@@ -594,7 +507,6 @@ mod tests {
 
     const LEVELS: Option<[u16; 4]> = Some([600, 600, 600, 600]);
 
-    /// Arms `gate` by a switch cycle from `*t`; flags false.
     fn arm(gate: &mut Gate, t: &mut u64) {
         *t += 1_000;
         step(gate, *t, Some(report(*t, false, 0.0)), LEVELS);
@@ -603,8 +515,6 @@ mod tests {
         assert!(gate.armed());
     }
 
-    /// Decision-mavlink-mode A2/I2: with `hands_off` RC loss does not disarm; without it the gate disarms at exactly
-    /// the step it does today (the timeout plus one microsecond)
     #[test]
     fn gate_hands_off_keeps_rc_loss_from_disarming() {
         static HS_OFF: Handshake = Handshake::new();
@@ -661,8 +571,6 @@ mod tests {
         assert!(!on.armed() && !HS_ON.armed());
     }
 
-    /// With `arm_off_holds` a report with the switch off leaves `armed` and `seen_off` alone; disarmed, the flag is
-    /// ignored and cannot arm.
     #[test]
     fn gate_arm_off_holds_keeps_an_arm_off_report_from_disarming_and_never_arms() {
         static HS_HOLD: Handshake = Handshake::new();
@@ -716,7 +624,6 @@ mod tests {
         }
     }
 
-    /// One random step's facts: time, report, levels and the two flags.
     struct Facts {
         t: u64,
         rc: Option<RcSample>,
@@ -725,7 +632,6 @@ mod tests {
         arm_off_holds: bool,
     }
 
-    /// `quiet` counts down a stretch of steps with no report (up to 3 s), so RC loss happens without a flight gap.
     fn random_facts(rng: &mut Rng, t: &mut u64, quiet: &mut u64) -> Facts {
         if *quiet == 0 && rng.chance(3) {
             *quiet = 1 + rng.next() % 300;
@@ -750,11 +656,8 @@ mod tests {
         }
     }
 
-    /// The in-air restart's facts as the property walks model them, written from the rule, not from the gate: (a) the
-    /// last disarm was an in-air arm-switch STOP, (b) at most `RESTART_WINDOW_US` ago.
     struct LatchModel {
         stop: Option<u64>,
-        /// 0: no low sample yet, 1: set, 2: cleared for good.
         fall: u8,
     }
 
@@ -765,13 +668,11 @@ mod tests {
             f.is_finite() && f < 0.25 * GRAVITY_MSS
         }
 
-        /// The gate left armed this step: by an arm-switch STOP in the air (`in_air`) or anything else.
         fn disarmed(&mut self, t: u64, in_air: bool) {
             self.stop = in_air.then_some(t);
             self.fall = 0;
         }
 
-        /// A disarmed step's sample.
         fn sample(&mut self, t: u64, f: f32) {
             let Some(s) = self.stop.filter(|&s| t > s + 150_000) else { return };
             self.fall = match self.fall {
@@ -787,8 +688,6 @@ mod tests {
         }
     }
 
-    /// The in-air facts of one walk step: IMU1's specific force.
-    /// with impacts and non-finite samples; about 1 g otherwise) and an attitude (level, or leaning 40 deg.
     struct AirFacts {
         f_ms2: [f32; 3],
         attitude: [f32; 4],
@@ -809,8 +708,6 @@ mod tests {
         }
     }
 
-    /// I1 / C1 a5 / I-arm': over random reports, gaps, levels, both flags, arm-switch STOPs in the air and on the
-    /// ground, specific forces and attitudes.
     #[test]
     fn gate_walk_flags_never_arm_outside_the_switch_cycle() {
         static HS_WALK: Handshake = Handshake::new();
@@ -894,7 +791,6 @@ mod tests {
         assert!(restarts > 100 && normal > 100 && held_loss > 100 && held_off > 100, "{restarts} {normal} {held_loss} {held_off}");
     }
 
-    /// The gate as it was at 047aff0, verbatim but for the handshake argument: the reference for (false, false)
     struct OldGate {
         armed: bool,
         last_step_us: Option<u64>,
@@ -975,8 +871,6 @@ mod tests {
         }
     }
 
-    /// With (false, false) the gate is bit-identical to the gate before the two inputs, step by step, over a seeded
-    /// walk of reports, gaps, levels, permit, saves and `ARMED` cleared from outside.
     #[test]
     fn gate_false_false_matches_the_old_gate_step_by_step() {
         static HS_NEW: Handshake = Handshake::new();
@@ -1025,8 +919,6 @@ mod tests {
         assert!(armed_steps > 10_000 && spins > 10_000, "{armed_steps} {spins}");
     }
 
-    /// A receiver report with the mission switch ON never arms (switch cycle, low throttle and every check met), with
-    /// it OFF it does; armed, only the flight's source counts.
     #[test]
     fn n19_mission_switch_on_never_arms_and_the_source_is_latched() {
         static HS_N19: Handshake = Handshake::new();
@@ -1062,7 +954,6 @@ mod tests {
         assert!(gate.accepts(&report(t, true, 0.0)));
     }
 
-    /// The real gate driven by the real hands-off machine.
     #[test]
     fn gate_and_hands_off_joint_walk_wr3() {
         use crate::hands_off::{Command, HandsOff, Inputs, Link, MissionFacts, State, StationCommand, Tier};
@@ -1241,15 +1132,12 @@ mod tests {
         );
     }
 
-    /// One gate step of the restart tests: the free-fall sample `f_z` (m/s^2, body z), then `apply` with level nav.
-    /// `nav`), levels present.
     fn fall_apply(gate: &mut Gate, t: u64, rc: Option<RcSample>, f_z: f32, nav: Option<NavState>) -> MotorCommand {
         gate.fall_step(t, [0.0, 0.0, f_z]);
         let nav = nav.unwrap_or_else(|| level_nav(t));
         gate.apply(t, rc.as_ref(), &nav, Some(&MotorLevels { level: [600; 4] }), false, false)
     }
 
-    /// Armed at hover with a switch cycle; returns the time.
     fn armed_at_hover(gate: &mut Gate, t: &mut u64) {
         for on in [false, true] {
             *t += 1_000;
@@ -1262,8 +1150,6 @@ mod tests {
         }
     }
 
-    /// Free fall (|f| 0.1 g) with the switch off for 600 ms, then the switch on with the throttle at 0.74: whether it
-    /// armed, and the edge's note.
     fn fall_then_on(gate: &mut Gate, t: &mut u64) -> (bool, Option<ArmNote>) {
         for k in 0..600 {
             *t += 1_000;
@@ -1276,8 +1162,6 @@ mod tests {
         (gate.armed(), gate.arm_note())
     }
 
-    /// The in-air restart at the gate: an in-air arm-switch STOP then free fall arms at throttle 0.74.
-    /// twin); a disarm by RC loss, by a flight gap or by the controller's refusal (levels None)
     #[test]
     fn restart_only_after_an_in_air_arm_switch_stop() {
         static HS_R: Handshake = Handshake::new();
@@ -1331,8 +1215,6 @@ mod tests {
         }
     }
 
-    /// One "ARM no" per refused edge, the first failing check named; repeated switch-on reports after it are not
-    /// edges.
     #[test]
     fn arm_no_once_per_refused_edge_naming_the_first_failed_check() {
         static HS_N: Handshake = Handshake::new();

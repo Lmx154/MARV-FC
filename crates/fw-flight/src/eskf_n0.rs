@@ -1,66 +1,36 @@
-//! Arithmetic of the 15-state error-state Kalman filter jobs, single precision, written to be timed from
-//! SRAM on the flight core by the bench binary `src/bin/eskf_bench.rs` and checked here on the host.
-//! Not called by the flight step.
-//!
-//! Error state: attitude error (NED frame), velocity, position, gyro bias, accelerometer
-//! bias, 3 entries each. Quaternions are `[w, x, y, z]`, body to NED.
-//! Jobs: [`nominal_step`] on every IMU sample; [`covariance_predict`] (the
-//! structured P <- F P F^T + Q; [`covariance_predict_dense`] is the naive dense form, for comparison);
-//! one scalar fusion, [`fuse`] (dense H row) or [`fuse_position`] (H has a single 1).
 #![allow(clippy::indexing_slicing, clippy::needless_range_loop, reason = "fixed-size filter arrays indexed by constants and bounded loops")]
 
 use fw_core::calib::GRAVITY_MSS;
 use libm::{cosf, sinf, sqrtf};
 
-/// Error-state length.
 pub const N: usize = 15;
-/// First index of the attitude error.
 pub const ATT: usize = 0;
-/// First index of the velocity error.
 pub const VEL: usize = 3;
-/// First index of the position error.
 pub const POS: usize = 6;
-/// First index of the gyro bias error.
 pub const GYRO_BIAS: usize = 9;
-/// First index of the accelerometer bias error.
 pub const ACCEL_BIAS: usize = 12;
 
-/// The covariance: dense, symmetric.
 pub type Cov = [[f32; N]; N];
 
-/// The nominal state, and the velocity increment summed for the next covariance propagation.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Nominal {
-    /// Attitude, body to NED, `[w, x, y, z]`.
     pub q: [f32; 4],
-    /// Velocity NED, m/s.
     pub v: [f32; 3],
-    /// Position NED, m.
     pub p: [f32; 3],
-    /// Gyro bias, rad/s.
     pub bg: [f32; 3],
-    /// Accelerometer bias, m/s^2.
     pub ba: [f32; 3],
-    /// Bias-corrected specific force times dt, body frame, summed since the last propagation, m/s.
     pub dvel: [f32; 3],
-    /// Time summed since the last propagation, s.
     pub dt_sum: f32,
 }
 
-/// Process noise densities (variance per second).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Noise {
-    /// Angular random walk squared, rad^2/s.
     pub gyro: f32,
-    /// Velocity random walk squared, (m/s)^2/s.
     pub accel: f32,
-    /// Gyro bias random walk squared, (rad/s)^2/s.
     pub gyro_bias: f32,
-    /// Accelerometer bias random walk squared, (m/s^2)^2/s.
     pub accel_bias: f32,
 }
 
-/// Hamilton product `a * b`.
 #[inline(always)]
 fn qmul(a: &[f32; 4], b: &[f32; 4]) -> [f32; 4] {
     [
@@ -77,7 +47,6 @@ fn normalized(q: [f32; 4]) -> [f32; 4] {
     [q[0] * inv, q[1] * inv, q[2] * inv, q[3] * inv]
 }
 
-/// The rotation matrix of `q` (body to NED).
 #[inline(always)]
 pub fn rotation(q: &[f32; 4]) -> [[f32; 3]; 3] {
     let [w, x, y, z] = *q;
@@ -93,9 +62,6 @@ fn dot3(a: &[f32; 3], b: &[f32; 3]) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
-/// The nominal propagation of one IMU sample: the quaternion from the bias-corrected gyro (exact axis-angle increment,
-/// libm `sinf`/`cosf`), the bias-corrected specific force rotated to NED plus gravity, velocity and (trapezoidal)
-/// position integration.
 #[inline(never)]
 pub fn nominal_step(n: &mut Nominal, gyro: &[f32; 3], accel: &[f32; 3], dt: f32) {
     let da = [
@@ -123,8 +89,6 @@ pub fn nominal_step(n: &mut Nominal, gyro: &[f32; 3], accel: &[f32; 3], dt: f32)
     n.dt_sum += dt;
 }
 
-/// The blocks of F = I + blocks: `rdt` = -R dt (attitude <- gyro bias and velocity <- accelerometer
-/// bias), `skew` = -[R dvel]x (velocity <- attitude).
 #[inline(always)]
 fn blocks(q: &[f32; 4], dvel: &[f32; 3], dt: f32) -> ([[f32; 3]; 3], [[f32; 3]; 3]) {
     let r = rotation(q);
@@ -149,7 +113,6 @@ fn add_q(p: &mut Cov, dt: f32, noise: &Noise) {
     }
 }
 
-/// P <- F P F^T + Q over `dt` (the time summed since the last propagation), using the structure of F.
 #[inline(never)]
 pub fn covariance_predict(p: &mut Cov, q: &[f32; 4], dvel: &[f32; 3], dt: f32, noise: &Noise) {
     let (rdt, skew) = blocks(q, dvel, dt);
@@ -189,8 +152,6 @@ pub fn covariance_predict(p: &mut Cov, q: &[f32; 4], dvel: &[f32; 3], dt: f32, n
     add_q(p, dt, noise);
 }
 
-/// The same propagation as [`covariance_predict`], naive: F built dense, then two dense 15x15
-/// products (F P, then (F P) F^T), then Q. For comparison only.
 #[inline(never)]
 pub fn covariance_predict_dense(p: &mut Cov, q: &[f32; 4], dvel: &[f32; 3], dt: f32, noise: &Noise) {
     let (rdt, skew) = blocks(q, dvel, dt);
@@ -228,7 +189,6 @@ pub fn covariance_predict_dense(p: &mut Cov, q: &[f32; 4], dvel: &[f32; 3], dt: 
     add_q(p, dt, noise);
 }
 
-/// The error-state injection: attitude by a left (NED-frame) small-angle quaternion, normalised; the others added.
 #[inline(always)]
 fn inject(n: &mut Nominal, dx: &[f32; N]) {
     let dq = [1.0, 0.5 * dx[ATT], 0.5 * dx[ATT + 1], 0.5 * dx[ATT + 2]];
@@ -241,7 +201,6 @@ fn inject(n: &mut Nominal, dx: &[f32; N]) {
     }
 }
 
-/// The rest of a scalar fusion once P H^T and the innovation variance `s` are known: gate, K = P H^T / s, the injection, and P <- P - K (H P) with the upper triangle mirrored and the diagonal held at or above 0.
 #[inline(always)]
 fn finish(n: &mut Nominal, p: &mut Cov, ph: &[f32; N], s: f32, innov: f32, gate: f32) -> bool {
     if s.is_nan() || s <= 0.0 || innov * innov > gate * gate * s {
@@ -268,8 +227,6 @@ fn finish(n: &mut Nominal, p: &mut Cov, ph: &[f32; N], s: f32, innov: f32, gate:
     true
 }
 
-/// One scalar fusion with a general (dense) measurement row `h`: innovation `innov` (measured minus
-/// predicted), variance `var`, gate `gate` in sigmas. False (nothing changed) when gated out.
 #[inline(never)]
 pub fn fuse(n: &mut Nominal, p: &mut Cov, h: &[f32; N], innov: f32, var: f32, gate: f32) -> bool {
     let mut ph = [0.0f32; N];
@@ -287,8 +244,6 @@ pub fn fuse(n: &mut Nominal, p: &mut Cov, h: &[f32; N], innov: f32, var: f32, ga
     finish(n, p, &ph, s, innov, gate)
 }
 
-/// One scalar fusion of a position component (`axis` 0 N, 1 E, 2 D: H has a single 1 at
-/// `POS + axis`): P H^T is that column of P (its row, by symmetry), H P H^T its diagonal entry.
 #[inline(never)]
 pub fn fuse_position(n: &mut Nominal, p: &mut Cov, axis: usize, innov: f32, var: f32, gate: f32) -> bool {
     let k = POS + (axis % 3);
@@ -314,7 +269,6 @@ mod tests {
 
     const NOISE: Noise = Noise { gyro: 1e-6, accel: 2.5e-3, gyro_bias: 1e-8, accel_bias: 9e-6 };
 
-    /// A symmetric positive definite P with realistic scales: L L^T + diag, rows scaled.
     fn random_p(rng: &mut Rng) -> Cov {
         let scale = [0.05f32, 0.05, 0.1, 0.3, 0.3, 0.3, 3.0, 3.0, 5.0, 1e-3, 1e-3, 1e-3, 0.03, 0.03, 0.03];
         let mut l = [[0.0f32; N]; N];
@@ -350,7 +304,6 @@ mod tests {
         }
     }
 
-    /// |a - b| <= tol (|b| + 1e-3 max|b|), element by element.
     fn assert_close(a: &[f32], b: &[f32], tol: f32, what: &str) -> f32 {
         let max = b.iter().fold(0.0f32, |m, x| m.max(x.abs()));
         let mut worst = 0.0f32;
@@ -387,8 +340,6 @@ mod tests {
         std::println!("structured vs dense: worst relative difference {worst:e}");
     }
 
-    /// The textbook scalar update: K = P H^T / (H P H^T + R), P = (I - K H) P with full products, then (P + P^T) / 2 and
-    /// the diagonal floor; dx = K innovation.
     fn textbook(p: &Cov, h: &[f32; N], innov: f32, var: f32) -> (Cov, [f32; N]) {
         let mut ph = [0.0f32; N];
         for i in 0..N {

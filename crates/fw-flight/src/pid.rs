@@ -1,7 +1,3 @@
-//! The controller: an attitude P loop feeding a PID rate loop per axis, and, for `Setpoint::Altitude` and
-//! `Setpoint::Position`, a vertical loop that makes the collective; for `Setpoint::Position` also a horizontal
-//! position P, velocity PI loop whose acceleration is turned into a tilt.
-//! Torques in N.m about FRD, rates in rad/s, collective thrust in N. No feed-forward in the attitude and rate loops.
 
 use crate::gnc::{Controller, NavState, RateLog, Refused, Saturation, Setpoint, ThrustTorque};
 use crate::mahony::DT_MAX_US;
@@ -12,7 +8,6 @@ use fw_core::calib::GRAVITY_MSS;
 use fw_core::esc::LINES;
 use marv_card::MASS;
 
-/// The thrust multiplier clamp(gain cos, 0, 1) / clamp(cos, cos_min, 1) for a tilt whose cosine is `cos`.
 fn tilt_factor(cos: f32, cos_min: f32, gain: f32) -> f32 {
     let inverted = (gain * cos).clamp(0.0, 1.0);
     let lift = if cos < cos_min {
@@ -25,20 +20,13 @@ fn tilt_factor(cos: f32, cos_min: f32, gain: f32) -> f32 {
     inverted / lift
 }
 
-/// One rate-loop axis: gains and its memory.
 #[derive(Clone, Copy, Debug)]
 struct Axis {
-    /// P, N.m/(rad/s).
     kp: f32,
-    /// I, N.m/rad.
     ki: f32,
-    /// D, N.m.s/rad.
     kd: f32,
-    /// Integrator limit, N.m.
     imax: f32,
-    /// The integrator, N.m.
     i: f32,
-    /// The D filter's output, the PT1 of the measured rate, rad/s.
     m: f32,
 }
 
@@ -54,7 +42,6 @@ impl Axis {
         }
     }
 
-    /// The terms [P, I, D], N.m, for rate error `err` and measured `rate` over `dt_s`; the torque is their sum. `first`: first step after a reset; `limited`: this axis's flag from the previous allocation; `ground`: the integrator is 0.
     fn step(
         &mut self,
         err: f32,
@@ -65,7 +52,6 @@ impl Axis {
         ground: bool,
         fltd_hz: f32,
     ) -> [f32; 3] {
-        // D on the filtered measurement, not the error.
         let m = if first {
             rate
         } else {
@@ -77,7 +63,6 @@ impl Axis {
             0.0
         };
         self.m = m;
-        // I: keep i' unless the axis is limited and i' grows in magnitude, then clamp (ArduPilot's rule).
         if ground {
             self.i = 0.0;
         } else {
@@ -91,7 +76,6 @@ impl Axis {
     }
 }
 
-/// `v` scaled to length `limit` if it is longer; true when it was.
 fn limit_length(v: [f32; 2], limit: f32) -> ([f32; 2], bool) {
     let n = libm::sqrtf(v[0] * v[0] + v[1] * v[1]);
     if n > limit {
@@ -102,84 +86,48 @@ fn limit_length(v: [f32; 2], limit: f32) -> ([f32; 2], bool) {
     }
 }
 
-/// The cascaded PID: accepts `Setpoint::Rates`, `Attitude`, `Altitude` and `Position`, refuses the rest.
 #[derive(Clone, Copy, Debug)]
 pub struct CascadedPid {
-    /// Angle P for roll and pitch, 1/s.
     k_rp: f32,
-    /// Angle P for yaw, 1/s.
     k_y: f32,
-    /// D filter cut-off, Hz.
     fltd_hz: f32,
-    /// The collective below which the vehicle counts as on the ground, N (`ground_thrust_g` x m g).
     ground_thrust_n: f32,
-    /// Roll, pitch, yaw.
     axes: [Axis; 3],
-    /// The previous step's `nav.t_us`; `None` after `reset`.
     t_prev_us: Option<u64>,
-    /// Height error to climb-rate setpoint, 1/s.
     posz_p: f32,
-    /// Climb-rate error to acceleration, (m/s^2)/(m/s).
     velz_p: f32,
-    /// Climb-rate error integral to acceleration, (m/s^2)/m.
     velz_i: f32,
-    /// Limit of the vertical integrator, m/s^2.
     velz_imax: f32,
-    /// Largest climb-rate setpoint (up), m/s.
     speed_up_ms: f32,
-    /// Largest descent-rate setpoint (down), m/s.
     speed_dn_ms: f32,
-    /// The smallest cos(tilt) of the tilt compensation (`thr_tilt_cos_min`).
     tilt_cos_min: f32,
-    /// The factor on cos(tilt) in the tilt compensation's numerator (`thr_inverted_gain`).
     tilt_inverted_gain: f32,
-    /// The largest collective the vertical loop asks for, N: the same maximum Angle's stick map reaches.
     thrust_full_n: f32,
-    /// The vertical integrator, m/s^2, down positive (NED), like the acceleration it adds to.
     alt_i: f32,
-    /// The previous setpoint was `Altitude` or `Position`: the integrator is live.
     alt_active: bool,
-    /// Position error to velocity setpoint, 1/s.
     posxy_p: f32,
-    /// Velocity error to horizontal acceleration, (m/s^2)/(m/s).
     velxy_p: f32,
-    /// Velocity error integral to horizontal acceleration, (m/s^2)/m.
     velxy_i: f32,
-    /// The largest horizontal velocity setpoint, m/s (`Controller::set_speed_limit_xy`).
     speed_xy_ms: f32,
-    /// The largest tilt, rad (`angle_max_rad`).
     angle_max_rad: f32,
-    /// The largest horizontal acceleration and the limit of the horizontal integrator, m/s^2: g tan(angle_max_rad).
     a_max: f32,
-    /// The horizontal integrator, m/s^2, north and east.
     xy_i: [f32; 2],
-    /// The previous setpoint was `Position`: the horizontal integrator is live. False after `reset` and after any other
-    /// setpoint.
     pos_active: bool,
-    /// The attitude setpoint of the latest `Position` update, [0; 4] after any other update.
     q_sp_pos: [f32; 4],
-    /// The RPM notch on the measured rates.
     notch: Notch,
-    /// The notch switch of the latest `set_rotor_hz`.
     notch_on: bool,
-    /// The rate loop of the latest `update`, with the latest rotor frequencies and switch.
     rate_log: RateLog,
-    /// Tests only: the anti-windup rule is off.
     #[cfg(test)]
     pub(crate) antiwindup_off: bool,
-    /// Tests only: a `Position` setpoint clears the vertical integrator's live flag, as any other setpoint does.
     #[cfg(test)]
     pub(crate) position_clears_alt_active: bool,
-    /// Tests only: the rotation from north-east to the heading frame has the opposite sign.
     #[cfg(test)]
     pub(crate) rotation_flipped: bool,
-    /// Tests only: the horizontal integrator is not zeroed at the entry.
     #[cfg(test)]
     pub(crate) entry_keeps_integrator: bool,
 }
 
 impl CascadedPid {
-    /// Gains, limits and the D filter from `tuning`; integrators zero.
     pub fn new(tuning: &Tuning, fs_hz: f32) -> Self {
         let [p0, p1, p2] = tuning.atc_rat_p;
         let [i0, i1, i2] = tuning.atc_rat_i;
@@ -230,8 +178,6 @@ impl CascadedPid {
         }
     }
 
-    /// The collective of altitude hold, N. Signs: NED, down positive for height D, climb rate vD, acceleration a_d and
-    /// the integrator; the thrust is positive up.
     fn vertical_thrust(
         &mut self,
         nav: &NavState,
@@ -267,25 +213,21 @@ impl CascadedPid {
         thrust_n
     }
 
-    /// Tests only: the vertical integrator, m/s^2.
     #[cfg(test)]
     pub(crate) fn vertical_integrator(&self) -> f32 {
         self.alt_i
     }
 
-    /// Tests only: the largest horizontal velocity setpoint in force, m/s.
     #[cfg(test)]
     pub(crate) fn speed_limit_xy(&self) -> f32 {
         self.speed_xy_ms
     }
 
-    /// Tests only: the horizontal integrator, m/s^2, north and east.
     #[cfg(test)]
     pub(crate) fn horizontal_integrator(&self) -> [f32; 2] {
         self.xy_i
     }
 
-    /// The attitude setpoint of position hold from `target`, `v_ff`, `a_ff` (NED position, velocity and NE acceleration feed-forward) and `heading_rad`; `entry`: the first `Position` setpoint, the integrator is 0 and does not advance.
     fn horizontal(
         &mut self,
         nav: &NavState,
@@ -346,8 +288,6 @@ impl CascadedPid {
         mul([libm::cosf(h), 0.0, 0.0, libm::sinf(h)], tilt)
     }
 
-    /// Body rate setpoint, rad/s, from an attitude setpoint: q_e = conj(q) (x) q_sp with w >= 0, e = 2 [x, y, z], rate =
-    /// [K_rp e_x, K_rp e_y, K_y e_z] + heading_rate * (NED down in the body).
     fn attitude_to_rates(&self, q: [f32; 4], q_sp: [f32; 4], heading_rate_rads: f32) -> [f32; 3] {
         let mut q_e = mul(conj(q), q_sp);
         if q_e[0] < 0.0 {
@@ -659,7 +599,6 @@ mod tests {
     }
 
 
-    /// Level, at height `d` and climb rate `v_d` (both down positive), Altitude covered.
     fn alt_nav(t_us: u64, d: f32, v_d: f32) -> NavState {
         let mut n = nav(t_us);
         n.position_m = [0.0, 0.0, d];
@@ -669,7 +608,6 @@ mod tests {
         n
     }
 
-    /// Altitude setpoint at target `down_m`, level, with the feed-forward `v_ff` (down positive).
     fn alt(down_m: f32, v_ff: f32) -> Setpoint {
         Setpoint::Altitude {
             attitude: [1.0, 0.0, 0.0, 0.0],
@@ -687,7 +625,6 @@ mod tests {
         }
     }
 
-    /// Runs `steps` Altitude steps at target D = 0 on a vehicle at D = 0 with climb rate `v_d`. Returns (integrator, last thrust N).
     fn run_alt(pid: &mut CascadedPid, v_ff: f32, v_d: f32, sat: Saturation, steps: u32) -> (f32, f32) {
         let mut thrust = 0.0;
         for k in 0..=steps {
@@ -836,10 +773,8 @@ mod tests {
         assert!(pid.axes[0].i > 0.0);
     }
 
-    /// The linear rotor drag of the real vehicle, N/(m/s) (the simulator card's air axis).
     const DRAG_N_PER_MS: f32 = 0.197;
 
-    /// All fields valid, level at heading `yaw`, at `p` (NED, m) with velocity `v` (NED, m/s).
     fn pnav(t_us: u64, p: [f32; 3], v: [f32; 3], yaw: f32) -> NavState {
         let mut n = nav(t_us);
         n.attitude = [libm::cosf(yaw / 2.0), 0.0, 0.0, libm::sinf(yaw / 2.0)];
@@ -868,7 +803,6 @@ mod tests {
         }
     }
 
-    /// The horizontal acceleration (north, east) m/s^2 of a point mass held by an attitude exactly `q`: g tan(tilt) along the thrust vector's horizontal part.
     fn accel_ne(q: [f32; 4]) -> [f32; 2] {
         let [w, x, y, z] = q;
         let col = [2.0 * (x * z + w * y), 2.0 * (y * z - w * x), w * w - x * x - y * y + z * z];
@@ -880,8 +814,6 @@ mod tests {
         libm::acosf((w * w - x * x - y * y + z * z).min(1.0))
     }
 
-    /// A point mass on a plane under the controller: ideal attitude (the vehicle takes the attitude setpoint at once),
-    /// the vertical axis held, plus `extra(v)` the acceleration of the air on the mass.
     fn point_mass(
         pid: &mut CascadedPid,
         yaw: f32,
@@ -914,7 +846,6 @@ mod tests {
         3.0 * core::f32::consts::FRAC_PI_2,
     ];
 
-    /// The acceleration from the tilt is the commanded one for every heading and direction, with the Angle stick's sign convention.
     #[test]
     fn n5_the_tilt_gives_the_commanded_acceleration_at_every_heading() {
         let t = Tuning::DEFAULT;
@@ -941,8 +872,6 @@ mod tests {
         }
     }
 
-    /// A point mass 2 m from the target at each of the four headings converges; with the rotation's sign flipped it
-    /// diverges at 90 and 270 degrees.
     #[test]
     fn n5_a_point_mass_converges_from_2_m_at_every_heading_and_the_flipped_rotation_diverges() {
         let t = Tuning::DEFAULT;
@@ -964,7 +893,6 @@ mod tests {
         }
     }
 
-    /// A point mass with the vehicle's linear drag in a steady wind.
     #[test]
     fn n5_p1_drag_and_steady_wind_the_offset_without_the_integrator_and_zero_with_it() {
         let t = Tuning::DEFAULT;
@@ -994,8 +922,6 @@ mod tests {
         assert!((a - b).abs() <= tol, "{a} vs {b} (tol {tol})");
     }
 
-    /// The tilt never exceeds `angle_max_rad`, the horizontal integrator never exceeds `a_max`, and it does not grow
-    /// while the acceleration is clipped (control: the rule off lets it grow to the limit).
     #[test]
     fn n4_tilt_integrator_limit_and_anti_windup() {
         let t = Tuning::DEFAULT;
@@ -1046,7 +972,6 @@ mod tests {
         assert!(worst <= t.angle_max_rad + 1e-5, "{worst}");
     }
 
-    /// The velocity setpoint is limited to the speed in force (`set_speed_limit_xy`).
     #[test]
     fn the_velocity_setpoint_is_limited_to_the_speed_in_force() {
         let t = Tuning::DEFAULT;
@@ -1060,8 +985,6 @@ mod tests {
         }
     }
 
-    /// The first Position setpoint after any other one, or a reset, starts the horizontal integrator at 0 and does not
-    /// advance it in that step (control: the integrator kept at the entry).
     #[test]
     fn n2_the_entry_zeroes_the_horizontal_integrator_and_does_not_advance_it() {
         let t = Tuning::DEFAULT;
@@ -1098,7 +1021,6 @@ mod tests {
         }
     }
 
-    /// Changing between Altitude and Position, either way, leaves the vertical integrator and the thrust bit-identical to staying in Altitude.
     #[test]
     fn n3_altitude_and_position_share_the_vertical_loop_bit_for_bit() {
         let t = Tuning::DEFAULT;
@@ -1126,7 +1048,6 @@ mod tests {
         assert!(!run(true), "control: clearing the flag must make them differ");
     }
 
-    /// The Position setpoint's collective is the vertical loop's, as in Altitude, and the ground rule still applies.
     #[test]
     fn position_with_a_far_target_height_asks_the_same_thrust_as_altitude() {
         let t = Tuning::DEFAULT;
@@ -1138,7 +1059,6 @@ mod tests {
         assert_eq!(ra.thrust_n.to_bits(), rp.thrust_n.to_bits());
     }
 
-    /// A deterministic rate sequence with 120 Hz content, noise, and signed zeros: step `k` of 800 Hz.
     fn noisy_rates(k: u32, seed: &mut u32) -> [f32; 3] {
         let mut noise = || {
             *seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
@@ -1152,7 +1072,6 @@ mod tests {
         [0.3 * libm::sinf(2.0 * t) + tone + 0.05 * noise(), 0.2 * noise() + tone, 0.1 * noise()]
     }
 
-    /// Runs `steps` of the noisy rates through `pid` with a roll rate setpoint, returning the torques and the rates the loop used.
     fn run_noisy(pid: &mut CascadedPid, steps: u32, each: impl Fn(&mut CascadedPid)) -> Vec<([f32; 3], [f32; 3])> {
         let mut seed = 7;
         let mut out = Vec::new();
@@ -1167,8 +1086,6 @@ mod tests {
         out
     }
 
-    /// With the switch off, with no usable eRPM, with every h f1 below 50 Hz, with an eRPM of 0: the torques and the rate
-    /// the loop used are bit-identical to the controller that never had the notch set.
     #[test]
     fn a_notch_with_no_weight_leaves_the_torques_bit_identical() {
         let t = Tuning::DEFAULT;
@@ -1189,7 +1106,6 @@ mod tests {
         assert!(!same([Some(100.0), None, None, None], true), "control: one live line must differ");
     }
 
-    /// `rate_log` carries the usable frequencies, the switch, the setpoint and the three terms, which sum to the torque.
     #[test]
     fn rate_log_reports_the_frequencies_the_switch_and_the_loop() {
         let t = Tuning::DEFAULT;

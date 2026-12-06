@@ -1,6 +1,3 @@
-//! Host tests of the gain parameters at the step level: the defaults change nothing, a set takes effect at the next
-//! arming only, an out-of-range set is refused.
-
 extern crate std;
 
 use super::althold_tests::{ANGLE, DT_US, TestFlight, flight, input, nav_at};
@@ -12,22 +9,16 @@ use fw_core::rc::{RcSample, Sticks};
 use std::string::String;
 use std::vec::Vec;
 
-/// Steps of the script, with the arm switch on from step 3 to 699 and again from 720 to 1399.
 const STEPS: usize = 1_450;
-/// The first step with the arm switch off after the first armed span.
 const DISARM_AT: usize = 700;
-/// The first step of the second armed span.
 const REARM_AT: usize = 720;
 
 fn arm_switch(k: usize) -> bool {
     (3..DISARM_AT).contains(&k) || (REARM_AT..1_400).contains(&k)
 }
 
-/// One step's output as text, its encoded records, and the gains in force after it.
 type Record = (String, Vec<u8>, Gains);
 
-/// A scripted flight: `STEPS` steps with two armed spans, moving rates and a moving roll stick; `hook(k, flight)` runs
-/// before step `k`.
 fn script(mut hook: impl FnMut(usize, &mut TestFlight)) -> Vec<Record> {
     let h: &'static Handshake = std::boxed::Box::leak(std::boxed::Box::new(Handshake::new()));
     h.set_permit(true);
@@ -73,7 +64,6 @@ fn script(mut hook: impl FnMut(usize, &mut TestFlight)) -> Vec<Record> {
     out
 }
 
-/// The step outputs and records of two runs, without the gains in force.
 fn same_outputs(a: &[Record], b: &[Record], range: core::ops::Range<usize>) -> bool {
     range.into_iter().all(|k| a[k].0 == b[k].0 && a[k].1 == b[k].1)
 }
@@ -88,7 +78,6 @@ fn rll_p(factor: f32) -> Gains {
     g
 }
 
-/// The script has two armed spans with a real demand.
 fn check_script_is_not_vacuous(base: &[Record]) {
     let armed = |range: core::ops::Range<usize>| range.filter(|&k| base[k].0.contains("armed: true")).count();
     assert!(armed(100..DISARM_AT) > 500, "{}", armed(100..DISARM_AT));
@@ -196,8 +185,6 @@ fn the_ends_of_every_range_are_accepted() {
     assert_eq!(f.gains_in_force(), Gains::MAX);
 }
 
-/// A controller driven through `steps` of attitude and rate setpoints with moving rates; the torques, the thrust and
-/// the rate log of every step as text.
 fn drive(pid: &mut CascadedPid, steps: usize, mut hook: impl FnMut(usize, &mut CascadedPid)) -> Vec<String> {
     let sat = Saturation { roll: false, pitch: false, yaw: false, thrust_low: false, thrust_high: false };
     let mut seed = 9u32;
@@ -225,7 +212,6 @@ fn drive(pid: &mut CascadedPid, steps: usize, mut hook: impl FnMut(usize, &mut C
         .collect()
 }
 
-/// A tuned set that moves gain `i` by 1.4 (inside every range), or all 14 for `None`.
 fn tuned_set(i: Option<usize>) -> Gains {
     let mut g = defaults();
     for (j, v) in g.0.iter_mut().enumerate() {
@@ -265,11 +251,8 @@ fn set_gains_leaves_the_integrators_and_the_filter_memories_alone() {
     assert_eq!(base, every);
 }
 
-/// The digest of `script` (every step's `Debug` text and its step block); the step before the hands-off wiring gave the
-/// same but for the notch flag (its notch was off).
 const SCRIPT_GOLDEN: u64 = 0x65ad_e085_2fcf_c4b6;
 
-/// The scripted flight's digest is the golden.
 #[test]
 fn the_script_digest_is_the_golden() {
     let mut h = 0xcbf2_9ce4_8422_2325u64;

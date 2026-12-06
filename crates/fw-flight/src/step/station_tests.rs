@@ -1,6 +1,3 @@
-//! Host tests of the station-command seam (`Flight::set_command`, `Flight::take_command_result`) with the real mailbox
-//! a command reaches the state machine on the step that takes it.
-
 extern crate std;
 
 use super::althold_tests::{ALTITUDE, ANGLE, DT_US, TestFlight, flight, input, nav_at};
@@ -23,7 +20,6 @@ fn handshake() -> &'static Handshake {
     h
 }
 
-/// A receiver report, the mission switch OFF.
 fn rc(t: u64, arm: bool, throttle: f32) -> RcSample {
     RcSample {
         sticks: Sticks { roll: 0.0, pitch: 0.0, throttle, yaw: 0.0 },
@@ -35,7 +31,6 @@ fn rc(t: u64, arm: bool, throttle: f32) -> RcSample {
     }
 }
 
-/// The board's step: the waiting request, the step, its answer (`crate::flight::Stepper::sample`'s order)
 fn board_step(f: &mut TestFlight, m: &Mailbox, t: u64, report: Option<RcSample>) -> StepOut {
     let taken = station::take(m);
     if let Some((_, c)) = taken {
@@ -114,8 +109,6 @@ impl Lcg {
     }
 }
 
-/// N: no command stops the motors. A random walk.
-/// the station heard on the radio link) with one of the five commands on a random link at 5 % of the steps.
 #[test]
 fn n_no_command_in_any_state_disarms_or_stops_the_motors() {
     let mut accepted = std::collections::BTreeMap::<(u8, u8), u32>::new();

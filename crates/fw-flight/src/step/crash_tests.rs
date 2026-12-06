@@ -1,30 +1,22 @@
-//! Host tests of crash rule K in shadow: the real step with the fake estimator of `althold_tests`,
-//! sticks present on every step (Angle, switch Low)
-
 extern crate std;
 
 use super::althold_tests::{ALTITUDE, ANGLE, DT_US, TestFlight, flight, input, nav_at};
 use super::*;
 use core::cell::Cell;
 
-/// Steps in the 2.0 s at `DT_US`.
-/// builds)
 const TRIGGER_STEPS: u32 = (2_000_000 / DT_US) as u32;
 
-/// Velocity NE and D valid besides Angle's needs.
 const VELOCITY: Valid = Valid {
     velocity_ne: true,
     ..ALTITUDE
 };
 
-/// Everything Position needs.
 const POSITION: Valid = Valid {
     heading: true,
     position_ne: true,
     ..VELOCITY
 };
 
-/// A roll of `deg` degrees about the body x axis.
 fn roll(deg: f32) -> [f32; 4] {
     let h = deg.to_radians() / 2.0;
     [libm::cosf(h), libm::sinf(h), 0.0, 0.0]
@@ -34,14 +26,11 @@ struct Crash {
     f: TestFlight<'static>,
     cell: &'static Cell<NavState>,
     t: u64,
-    /// Added to the specific force at rest, NED, m/s^2: the filtered acceleration's input.
     extra_ned: [f32; 3],
-    /// The mode switch of every report (Low: Angle)
     switch6: Switch3,
 }
 
 impl Crash {
-    /// Armed with the throttle at 0 on the ground, coverage `valid`.
     fn armed(valid: Valid) -> Crash {
         let cell: &'static Cell<NavState> = std::boxed::Box::leak(std::boxed::Box::new(Cell::new(nav_at(-10.0, valid))));
         let h: &'static Handshake = std::boxed::Box::leak(std::boxed::Box::new(Handshake::new()));
@@ -54,7 +43,6 @@ impl Crash {
         c
     }
 
-    /// As `armed`, then 0.5 s level at half throttle: ever airborne.
     fn flown(valid: Valid) -> Crash {
         let mut c = Crash::armed(valid);
         for _ in 0..400 {
@@ -64,7 +52,6 @@ impl Crash {
         c
     }
 
-    /// One step, arm ON: the estimate's attitude `q`, sticks [roll, pitch, throttle]; K's status after it.
     fn fly(&mut self, q: [f32; 4], sticks: [f32; 3]) -> CrashStatus {
         let o = self.step(q, sticks, true);
         assert!(o.armed && o.motors.throttles().is_some() && self.f.hands_off_state() == State::Pilot, "K stops nothing");
@@ -95,13 +82,11 @@ impl Crash {
         self.cell.set(n);
     }
 
-    /// `steps` steps at attitude `q` and sticks `sticks`; whether K would fire after any of them.
     fn fires_within(&mut self, steps: u32, q: [f32; 4], sticks: [f32; 3]) -> bool {
         (0..steps).fold(false, |any, _| self.fly(q, sticks).would_fire() || any)
     }
 }
 
-/// The named cosines are those of ArduPilot's 15 and 30 deg.
 #[test]
 fn k_constants_are_arducopters() {
     assert!((CRASH_COS_LEAN_MIN - libm::cosf(15f32.to_radians())).abs() < 1e-7);
@@ -109,8 +94,6 @@ fn k_constants_are_arducopters() {
     assert_eq!((CRASH_TRIGGER_US, CRASH_ACCEL_MAX_MSS, CRASH_SPEED_MAX_MS), (2_000_000, 3.0, 10.0));
 }
 
-/// Upside down at rest after a flight (lean 180, the setpoint level, the throttle still at half so TD's (a) fails): K
-/// would fire after exactly 2.0 s of steps, not after 1.99 s; with the four terms set.
 #[test]
 fn k_upside_down_fires_at_2_0_s_not_at_1_99_s() {
     let mut c = Crash::flown(ANGLE);
@@ -126,8 +109,6 @@ fn k_upside_down_fires_at_2_0_s_not_at_1_99_s() {
     assert!(c.fly(roll(180.0), [0.0, 0.0, 0.5]).would_fire(), "stays");
 }
 
-/// On its side (90 deg) and caught tilted 40 deg against something, the controller commanding level and no
-/// acceleration: K would fire at 2.0 s; with the velocity valid and at rest too.
 #[test]
 fn k_on_its_side_and_caught_tilted_40_deg_fire() {
     for (deg, valid) in [(90.0, ANGLE), (40.0, ANGLE), (-40.0, VELOCITY), (90.0, VELOCITY)] {
@@ -156,8 +137,6 @@ fn k_on_its_side_and_caught_tilted_40_deg_fire() {
     }
 }
 
-/// Each term alone false keeps K from firing (4 s of steps, the timer at 0): lean 10 deg with the setpoint at -30
-/// (error 40); lean 20 deg tracking a 20 deg setpoint; the filtered acceleration at 3.5 m/s^2; |v| 10.5 m/s valid.
 #[test]
 fn k_each_term_alone_blocks_it() {
     let block = |c: &mut Crash, q: [f32; 4], sticks: [f32; 3], what: &str| {
@@ -198,7 +177,6 @@ fn k_each_term_alone_blocks_it() {
     assert!(c.fires_within(TRIGGER_STEPS, roll(90.0), [0.0, 0.0, 0.5]), "velocity not valid fires");
 }
 
-/// One step with a term false restarts the timer: after it, a full 2.0 s is needed again.
 #[test]
 fn k_a_one_step_break_restarts_the_timer() {
     let mut c = Crash::flown(ANGLE);
@@ -209,8 +187,6 @@ fn k_a_one_step_break_restarts_the_timer() {
     assert!(c.fly(roll(90.0), [0.0, 0.0, 0.5]).would_fire(), "2.0 s after the break");
 }
 
-/// Never before the first airborne latch since arming.
-/// does not hold), upside down for 4 s; never while TD is held (after a flight.
 #[test]
 fn k_never_before_ever_airborne_never_while_td_held_nor_without_tilt() {
     let mut c = Crash::armed(ANGLE);
@@ -245,8 +221,6 @@ fn k_never_before_ever_airborne_never_while_td_held_nor_without_tilt() {
     }
 }
 
-/// Recoverable manoeuvres do not fire: Angle at the 30 deg limit tracking its setpoint for 5 s.
-/// lean, acceleration and speed hold; the error is 0)
 #[test]
 fn k_recoverable_manoeuvres_do_not_fire() {
     let mut c = Crash::flown(ANGLE);
@@ -267,8 +241,6 @@ fn k_recoverable_manoeuvres_do_not_fire() {
     }
 }
 
-/// K touches no output: a non-finite estimate or acceleration gives false terms, and a crash that would fire leaves
-/// The step's outputs equal to those of the same flight with K's terms forced false.
 #[test]
 fn k_non_finite_inputs_are_false_and_k_changes_no_output() {
     let nav = |q: [f32; 4], v: [f32; 3]| NavState { attitude: q, velocity_ms: v, ..nav_at(0.0, VELOCITY) };
@@ -292,8 +264,6 @@ fn k_non_finite_inputs_are_false_and_k_changes_no_output() {
     assert!(a.f.crash_would_fire() && !b.f.crash_would_fire());
 }
 
-/// The board's K MSG (`crash_msg`): nothing while K would not fire and none was logged, "K 1 1111" at the step it
-/// would fire, nothing while it stays, "K 0" at the step it clears.
 #[test]
 fn k_msg_is_edge_triggered_and_absent_from_a_flight_that_never_fires() {
     let s = |held_us: u64| CrashStatus { lean: true, error: true, accel: true, speed: true, held_us };

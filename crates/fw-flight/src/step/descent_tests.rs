@@ -1,13 +1,9 @@
-//! Host tests of the vertical descent laws on a vertical point mass with a lag: LAND's E2 stages from a hover.
-//! item 3) and the descent review's cases on quadratic drag.
-
 extern crate std;
 
 use super::althold_tests::{DT_US, TestFlight, flight, input, nav_at, report};
 use super::*;
 use core::cell::Cell;
 
-/// Everything Position needs.
 const POSITION: Valid = Valid {
     heading: true,
     velocity_ne: true,
@@ -21,8 +17,6 @@ fn handshake() -> &'static Handshake {
     h
 }
 
-/// The vertical point mass: thrust `gain` x the commanded collective through a first-order motor lag `tau` (s), linear
-/// drag `k` (1/s) and quadratic drag `kq` (1/m), the ground at d = 0 (no bounce)
 struct Plant {
     f: TestFlight<'static>,
     cell: &'static Cell<NavState>,
@@ -36,11 +30,8 @@ struct Plant {
     demand: f32,
     thrust: f32,
     vd_frozen: Option<f32>,
-    /// The station is heard on the radio link at every step.
     station: bool,
-    /// The height estimate's error, m down (the estimate is d + this)
     d_off: f32,
-    /// Where the reports come from.
     source: fw_core::rc::RcSource,
 }
 
@@ -56,12 +47,10 @@ impl Plant {
         self.d >= 0.0
     }
 
-    /// Net acceleration down, m/s^2.
     fn accel(&self) -> f32 {
         GRAVITY_MSS - (self.gain * self.thrust / MASS + self.k * self.v + self.kq * self.v * libm::fabsf(self.v))
     }
 
-    /// One step: the plant moves under the lagged collective, then the flight steps with report `rc`.
     fn step(&mut self, rc: Option<(bool, f32, Switch3)>) -> StepOut {
         let dt = DT_US as f32 * 1e-6;
         self.thrust += if self.tau > 0.0 { (self.demand - self.thrust) * (dt / self.tau).min(1.0) } else { self.demand - self.thrust };
@@ -89,7 +78,6 @@ impl Plant {
         o
     }
 
-    /// Armed on the ground in Position, a climb at full stick to `h` m, then `hover_s` of hover at mid stick.
     fn hover_at(&mut self, h: f32, hover_s: f32) {
         self.step(Some((false, 0.0, Switch3::Middle)));
         self.step(Some((true, 0.0, Switch3::Middle)));
@@ -102,13 +90,10 @@ impl Plant {
     }
 }
 
-/// The plant of the LAND tests: gain 1, a 50 ms motor lag, the linear drag of `n14_tests` (0.197 / 0.914 1/s)
 fn land_plant() -> Plant {
     Plant::new(1.0, 0.05, 0.197 / 0.914, 0.0)
 }
 
-/// LAND's descent from its entry to 0.3 m above the ground.
-/// from the entry to 2 m below it, mean rate from 2 m below the entry to 11 m.
 struct Descent {
     h0: f32,
     rise: f32,
@@ -155,8 +140,6 @@ fn descend(p: &mut Plant) -> Descent {
     Descent { h0, rise, t_2m, mean: (h0 - 2.0 - 11.0) / (t_11 - t_2m), dv_high, dv_low, dthrust, rate_max }
 }
 
-/// A 10 s hover at 5 m in Position on a MAVLink flight, the station heard, the square uploaded with return height `top`;
-/// the sticks lost (HOLD), 1 s later Return at home: the climb in place to `top`, Home, LAND.
 fn return_at_home(top: f32) -> Plant {
     use crate::hands_off::{Command, Link, StationCommand};
     let mut p = land_plant();
@@ -182,7 +165,6 @@ fn return_at_home(top: f32) -> Plant {
     p
 }
 
-/// A 10 s hover at `h` m in Position on a CRSF flight, then the sticks lost: LAND at once.
 fn pilot_hover_lost(h: f32) -> Plant {
     let mut p = land_plant();
     p.hover_at(h, 10.0);
@@ -192,8 +174,6 @@ fn pilot_hover_lost(h: f32) -> Plant {
     p
 }
 
-/// LAND from a hover at 20 m and at 50 m on a plant with a lag, after RETURN's climb in place at home and
-/// after a stick loss: no climb after the entry (at most 0.3 m above it), 2 m below the entry within 3 s.
 #[test]
 fn fx2_land_from_a_hover_at_20_and_50_m_reaches_e2s_first_stage() {
     for (name, top) in [("RETURN at home", 20.0f32), ("RETURN at home", 50.0), ("stick loss", 20.0), ("stick loss", 50.0)] {
@@ -210,8 +190,6 @@ fn fx2_land_from_a_hover_at_20_and_50_m_reaches_e2s_first_stage() {
     }
 }
 
-/// LAND from a 5 m hover is unchanged: the stage rate is 0.5 m/s throughout (from v_D 0 at the entry), no
-/// rise.
 #[test]
 fn fx2_land_from_5_m_descends_at_0_5_m_s() {
     let mut p = pilot_hover_lost(5.0);
@@ -220,16 +198,12 @@ fn fx2_land_from_5_m_descends_at_0_5_m_s() {
     assert!(r.rate_max <= LAND_SPEED_MS && r.rise <= 0.1);
 }
 
-/// The quadratic-drag plant of section 48: no linear drag, a 50 ms motor lag, gain `gain`, and kq such that the
-/// terminal fall at the allocator's idle floor is 15 m/s: kq = (g - gain floor / m) / 15^2 (1/m)
 fn quadratic_plant(gain: f32) -> Plant {
     let mut p = Plant::new(gain, 0.05, 0.0, 0.0);
     p.kq = (GRAVITY_MSS - gain * p.f.floor_n / MASS) / (15.0 * 15.0);
     p
 }
 
-/// A pilot throttle chop in Angle of 5 s from 60 m, then a stick loss (CRSF): the
-/// accepted residual.
 #[test]
 fn fx2_quadratic_drag_throttle_chop_5_s_from_60_m_then_stick_loss() {
   for chop_s in [5.0f32, 3.0] {
@@ -269,8 +243,6 @@ fn fx2_quadratic_drag_throttle_chop_5_s_from_60_m_then_stick_loss() {
   }
 }
 
-/// BLIND entered from a 5 m/s descent.
-/// and the height lost together; from 150 m so that 10 s of BLIND fit): the probe aborts, no stop in the air.
 #[test]
 fn fx2_quadratic_drag_blind_from_a_5_m_s_descent() {
     let mut p = quadratic_plant(1.0);
@@ -307,8 +279,6 @@ fn fx2_quadratic_drag_blind_from_a_5_m_s_descent() {
     assert!(c_max <= c0 + 1e-3, "{c_max} {c0}");
 }
 
-/// LAND from a hover at 20 m with the v_D estimate frozen at a faulty value from the stick loss on +3
-/// m/s (down, the loop adds thrust) and -3 m/s (up, the loop commands the idle floor)
 #[test]
 fn fx2_quadratic_drag_land_with_v_d_frozen() {
     for vd in [3.0f32, -3.0] {
@@ -341,8 +311,6 @@ fn fx2_quadratic_drag_land_with_v_d_frozen() {
     }
 }
 
-/// A gentle take-off in Angle at thrust gain 1.46 never sets the 0.714 latch; the stick
-/// loss on a CRSF flight (station heard) lands without a stop.
 #[test]
 fn fx2_hover_below_the_latch_hold_and_land_fly_altitude() {
     let mut p = Plant::new(1.46, 0.0, 0.0, 0.0);
@@ -377,8 +345,6 @@ fn fx2_hover_below_the_latch_hold_and_land_fly_altitude() {
     assert_eq!(modes.get(1), Some(&(State::Land, Mode::Altitude)), "{modes:?}");
 }
 
-/// The modelled clear agrees with the real one, deterministically.
-/// it without requiring it)
 #[test]
 fn fx2_wr1_modelled_clear_agrees_with_the_real_one() {
     let mut results = std::vec::Vec::new();
@@ -433,8 +399,6 @@ fn fx2_wr1_modelled_clear_agrees_with_the_real_one() {
     assert!(results[1].0 == (true, State::Hold) && results[1].1 > 1, "the latch still set: armed until it clears itself");
 }
 
-/// LAND from its entry to the motors stopped.
-/// a 5 s window from then to contact, m; the largest true descent rate after the stop, m/s.
 struct LandRun {
     stopped_s: f32,
     min_drop_5s: f32,
@@ -480,8 +444,6 @@ fn land_to_stop(p: &mut Plant, max_s: f32, mut each: impl FnMut(&mut Plant, f32)
     LandRun { stopped_s: stopped.unwrap_or(f32::NAN), min_drop_5s: min_drop, v_max, v_min, contact_s: contact, stop_after_s: k as f32 * dt - contact }
 }
 
-/// The chop case of N18 (c) on the quadratic-drag plant: 3 s at throttle 0 in Angle from a 60 m hover, the sticks lost
-/// at about 31 m falling at 15 m/s (CRSF: LAND)
 fn chop_land(seat_off: bool) -> LandRun {
     let mut p = quadratic_plant(1.0);
     p.f.shaper.seat_off = seat_off;
@@ -498,8 +460,6 @@ fn chop_land(seat_off: bool) -> LandRun {
     land_to_stop(&mut p, 120.0, |_, _| {})
 }
 
-/// After the chop LAND stops the fall, descends at no more than 1.5 m/s, never hovers.
-/// window until contact), and TD stops the motors on the ground.
 #[test]
 fn n18_chop_then_stick_loss_land_stops_the_fall_descends_and_td_stops() {
     let r = chop_land(false);
@@ -510,15 +470,12 @@ fn n18_chop_then_stick_loss_land_stops_the_fall_descends_and_td_stops() {
     assert!(r.min_drop_5s >= 1.0 && r.v_max <= LAND_SPEED_HIGH_MS + 0.15, "{} {}", r.min_drop_5s, r.v_max);
 }
 
-/// Control: the seat removed, the chop case hovers (no STOP within 120 s)
 #[test]
 #[should_panic(expected = "no STOP within")]
 fn n18_control_without_the_seat_the_chop_case_hovers() {
     chop_land(true);
 }
 
-/// LAND entered while descending at 3 m/s and at 6 m/s.
-/// that holds that speed against the drag, then the sticks lost): v_D never negative from 1 s after the entry.
 #[test]
 fn n18_land_entered_descending_at_3_and_6_m_s_never_climbs() {
     for v_entry in [3.0f32, 6.0] {
@@ -541,8 +498,6 @@ fn n18_land_entered_descending_at_3_and_6_m_s_never_climbs() {
     }
 }
 
-/// A 2 m downward step of the height estimate during LAND at 15 m (from a 20 m hover, CRSF): no climb back
-/// (true v_D never negative after the step), the descent continues, touchdown, TD STOP.
 #[test]
 fn n18_a_2_m_downward_step_of_the_estimate_in_land_does_not_climb_back() {
     let mut p = land_plant();
@@ -565,8 +520,6 @@ fn n18_a_2_m_downward_step_of_the_estimate_in_land_does_not_climb_back() {
     assert!(at.is_some() && v_after >= 0.0, "{v_after}");
 }
 
-/// RETURN at home climbing to 20 m; from the first step the guidance reports Home the v_D estimate reads -0.8 m/s
-/// (above `HOME_VD_MAX_MS`)
 fn home_wait_with_v_d_held(wait_off: bool) -> Option<f32> {
     use crate::hands_off::{Command, Link, StationCommand};
     let mut p = land_plant();
@@ -601,8 +554,6 @@ fn home_wait_with_v_d_held(wait_off: bool) -> Option<f32> {
     None
 }
 
-/// With v_D held at -0.8 m/s after arrival, LAND comes `HOME_WAIT_US` (3.0 s) after Home, within one step; control:
-/// the bound removed, no LAND in 20 s.
 #[test]
 fn fx4_home_wait_is_bounded_at_3_s() {
     let t = home_wait_with_v_d_held(false);
@@ -613,7 +564,6 @@ fn fx4_home_wait_is_bounded_at_3_s() {
     assert_eq!(off, None);
 }
 
-/// LAND in the 0.5 m/s stage at about 4.3 m; the height estimate reads 1.0 m lower for one step.
 #[test]
 fn fx4_a_one_step_1_m_downward_spike_of_the_estimate_in_land() {
     let mut p = pilot_hover_lost(5.0);
@@ -641,8 +591,6 @@ fn fx4_a_one_step_1_m_downward_spike_of_the_estimate_in_land() {
     assert!(v_max <= limit + 0.05 && (0.7..=1.3).contains(&extra) && last_off <= 3.0 && !floor, "{v_max} {extra} {last_off} {floor}");
 }
 
-/// Estimate noise uniform +-0.2 m at every step for 10 s in LAND's 0.5 m/s stage (from about 10 m): the mean and the
-/// largest true descent rate reported; the largest at or below the down-speed limit.
 #[test]
 fn fx4_estimate_noise_0_2_m_in_lands_slow_stage() {
     let mut p = pilot_hover_lost(10.0);

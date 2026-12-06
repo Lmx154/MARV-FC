@@ -1,5 +1,3 @@
-//! Host tests of `LegGuidance`.
-
 extern crate std;
 
 use super::*;
@@ -8,12 +6,10 @@ use std::vec::Vec;
 
 const A: f32 = Tuning::GUIDANCE_ACC_MS2;
 const DT: f32 = 0.01;
-/// Invented, in an ocean: lat 2.5 deg, lon -140 deg, 40 m.
 const ORIGIN: GeoPoint = GeoPoint { lat_e7: 25_000_000, lon_e7: -1_400_000_000, alt_mm: 40_000 };
 const HOME: Home = Home { ne: [0.0, 0.0], d: 0.0 };
 const R: f32 = 2.0;
 
-/// The point `n_m` north and `e_m` east of `origin` (an f64 inverse written for the tests, not `ned_from_geo`).
 fn geo_at(n_m: f64, e_m: f64) -> (i32, i32) {
     let f = f64::from(crate::eskf::WGS84_F);
     let a = f64::from(crate::eskf::WGS84_A_M);
@@ -27,7 +23,6 @@ fn geo_at(n_m: f64, e_m: f64) -> (i32, i32) {
     )
 }
 
-/// A mission of (north, east, z above home) waypoints, return height 25 m.
 fn mission(wps: &[(f64, f64, f32)], radius_m: f32) -> GdnTargets {
     let mut t = GdnTargets { count: wps.len() as u8, radius_m, targets: [(0, 0); GDN_TARGETS], alts_m: [0.0; GDN_TARGETS], return_m: 25.0, plan_id: 1, heights_ok: true, alt_max_m: fw_core::mission::ALT_MAX_DEFAULT };
     for (k, &(n, e, z)) in wps.iter().enumerate() {
@@ -46,27 +41,20 @@ fn wp(g: &LegGuidance, k: usize) -> [f32; 3] {
     g.wp[k]
 }
 
-/// How the test vehicle moves: (position, velocity) from the output.
 #[derive(Clone, Copy)]
 enum Vehicle {
-    /// Exactly at the carrot (horizontal and vertical).
     Follow,
-    /// Never moves.
     Still,
-    /// First-order lag toward the carrot, time constant 1 s, horizontal; vertical at the carrot.
     Lag,
-    /// Point mass: velocity command = carrot velocity + 0.95 /s position error, capped at `cap`, acceleration <= 3 m/s^2.
     PointMass(f32),
 }
 
 struct Run {
     outs: Vec<LegOut>,
-    /// The vehicle's horizontal distance to each waypoint at its Arrived/Done event.
     arrivals: Vec<(LegEvent, f32)>,
     e_max: f32,
 }
 
-/// Steps `g` from `p0` until a terminal event or `max` steps. The lead cap uses `lead_s` 1.0.
 fn fly(g: &mut LegGuidance, p0: [f32; 3], veh: Vehicle, max: usize) -> Run {
     let (mut p, mut v) = (p0, [0.0f32; 3]);
     let mut run = Run { outs: Vec::new(), arrivals: Vec::new(), e_max: 0.0 };
@@ -112,7 +100,6 @@ fn fly(g: &mut LegGuidance, p0: [f32; 3], veh: Vehicle, max: usize) -> Run {
     run
 }
 
-/// The first leg starts at the vehicle, also when the start index is not 0 (not at the previous waypoint).
 #[test]
 fn first_leg_is_anchored_at_the_vehicle() {
     let m = mission(&[(30.0, 0.0, 10.0), (30.0, 30.0, 10.0), (0.0, 30.0, 10.0)], R);
@@ -129,7 +116,6 @@ fn first_leg_is_anchored_at_the_vehicle() {
     assert_eq!(g.step(DT, [0.0; 3], true, true).phase, LegPhase::Idle);
 }
 
-/// The trapezoid: acceleration 3 m/s^2, cruise at the speed in force, a stop exactly at the waypoint.
 #[test]
 fn carrot_speed_profile_accelerates_cruises_and_stops_at_the_waypoint() {
     for cruise in [3.0f32, 5.0] {
@@ -160,7 +146,6 @@ fn carrot_speed_profile_accelerates_cruises_and_stops_at_the_waypoint() {
     }
 }
 
-/// With the vehicle held still: the carrot stops at E_MAX ahead; e never exceeds E_MAX + v dt.
 #[test]
 fn lag_rule_stops_the_carrot_at_e_max_from_a_still_vehicle() {
     for cruise in [3.0f32, 5.0] {
@@ -175,7 +160,6 @@ fn lag_rule_stops_the_carrot_at_e_max_from_a_still_vehicle() {
     }
 }
 
-/// With a first-order lag of 1 s: e stays below 2.0 m on a 50 m leg and around a 90 deg corner, at 3 and 5 m/s.
 #[test]
 fn lag_rule_keeps_a_lagging_vehicle_within_e_max() {
     for cruise in [3.0f32, 5.0] {
@@ -191,8 +175,6 @@ fn lag_rule_keeps_a_lagging_vehicle_within_e_max() {
     }
 }
 
-/// Vertical: climb at up to 3.0 m/s, descent at up to 1.5 m/s (ramped at `LEG_ACC_Z_MSS`), horizontal and
-/// vertical together; arrival only when both are done.
 #[test]
 fn vertical_carrot_rates_and_arrival_needs_both_axes() {
     let m = mission(&[(10.0, 0.0, 35.0), (70.0, 0.0, 32.0)], R);
@@ -217,7 +199,6 @@ fn vertical_carrot_rates_and_arrival_needs_both_axes() {
     assert_eq!(run.arrivals.len(), 2);
 }
 
-/// The vertical carrot stops while the vehicle is outside the lead cap; the horizontal goes on.
 #[test]
 fn vertical_carrot_stops_without_lead() {
     let m = mission(&[(50.0, 0.0, 30.0)], R);
@@ -251,9 +232,6 @@ fn vertical_carrot_stops_without_lead() {
     assert!(!g.lead_ok(f32::NAN, 1.0));
 }
 
-/// The vertical carrot's rate per step of `run` against the goal heights `goals` (m down, in order): |d rate| <= a dt
-/// (the snap step, from within `LEG_SNAP_M`, at most sqrt(2 a LEG_SNAP_M) + a dt), the climb and descent caps, rate <=
-/// sqrt(2 a r) + a dt with r the distance left, every goal reached exactly with rate 0.
 fn check_vertical(outs: &[LegOut], goals: &[f32]) -> f32 {
     let (a, eps) = (LEG_ACC_Z_MSS, 1e-4);
     let (mut prev, mut k, mut snap_dv) = (0.0f32, 0usize, 0.0f32);
@@ -280,8 +258,6 @@ fn check_vertical(outs: &[LegOut], goals: &[f32]) -> f32 {
     snap_dv
 }
 
-/// The vertical carrot is acceleration limited at `LEG_ACC_Z_MSS`, capped at 3.0 up and 1.5 down, brakes into D_k
-/// and reaches it exactly at rest: a 30 m climb, a 3 m descent, a 1 m climb (never at the cap) and RETURN's climb.
 #[test]
 fn vertical_carrot_is_acceleration_limited() {
     let m = mission(&[(10.0, 0.0, 35.0), (70.0, 0.0, 32.0), (70.0, 10.0, 33.0)], R);
@@ -301,8 +277,6 @@ fn vertical_carrot_is_acceleration_limited() {
     std::eprintln!("vertical carrot: largest snap-step d rate {snap_auto:.4} (AUTO), {snap_ret:.4} (RETURN) m/s");
 }
 
-/// The vertical rate is 0 again at `enter` and `enter_return`: the first step after either, entered mid-climb at
-/// 3.0 m/s, moves the rate by a dt from rest.
 #[test]
 fn vertical_rate_restarts_from_rest_at_entry() {
     let m = mission(&[(10.0, 0.0, 35.0)], R);
@@ -326,8 +300,6 @@ fn vertical_rate_restarts_from_rest_at_entry() {
     }
 }
 
-/// The vertical feed-forward over `outs` (one run from entry): within +-`LEG_ACC_Z_MSS`, the change of the published
-/// rate over the step except at a snap to D_k (there the change before the snap, within the bound), 0 at Done and Home.
 fn check_accel(outs: &[LegOut]) -> f32 {
     let (a, eps) = (LEG_ACC_Z_MSS, 1e-3);
     let (mut prev, mut naive_snap, mut snaps) = (0.0f32, 0.0f32, 0);
@@ -349,8 +321,6 @@ fn check_accel(outs: &[LegOut]) -> f32 {
     naive_snap
 }
 
-/// The vertical carrot's acceleration is its rate's change before the snap, within +-`LEG_ACC_Z_MSS`, and 0 at Done and
-/// Home, over the climbs and the descent of an AUTO run and RETURN's climb.
 #[test]
 fn vertical_accel_is_the_rate_change_before_the_snap_within_the_bound() {
     let m = mission(&[(10.0, 0.0, 35.0), (70.0, 0.0, 32.0), (70.0, 10.0, 33.0)], R);
@@ -372,8 +342,6 @@ fn vertical_accel_is_the_rate_change_before_the_snap_within_the_bound() {
     assert!(naive_auto > 2.0 * LEG_ACC_Z_MSS && naive_ret > 2.0 * LEG_ACC_Z_MSS);
 }
 
-/// The acceleration is 0 while the carrot is held (invalid or non-finite position), outside the lead cap and for a dt of
-/// 0 or not usable.
 #[test]
 fn vertical_accel_is_zero_when_held_and_restarts_at_entry() {
     let m = mission(&[(50.0, 0.0, 30.0)], R);
@@ -418,8 +386,6 @@ fn vertical_accel_is_zero_when_held_and_restarts_at_entry() {
     assert_eq!(g.step(DT, p, true, true).accel_d_mss, 0.0);
 }
 
-/// Closed loop: the 25 m Start climb (5 -> 30 m in place) flown by `CascadedPid`'s altitude loop on a level vertical
-/// point mass (a = g - thrust / m, 800 Hz).
 #[test]
 fn closed_loop_vertical_lead_while_braking_shrinks_with_the_accel_feed_forward() {
     use crate::gnc::{Controller, Saturation, Valid};
@@ -470,7 +436,6 @@ fn closed_loop_vertical_lead_while_braking_shrinks_with_the_accel_feed_forward()
     assert!(lead < 0.25 * lead0 && over < 0.25 * over0, "{lead} {over}");
 }
 
-/// 16 waypoints run to Done, each Arrived once and in order; the carrot frozen at the last one and its height.
 #[test]
 fn sixteen_waypoints_run_to_done() {
     let wps: Vec<(f64, f64, f32)> = (0..16).map(|k| (f64::from(k / 4) * 20.0 + 5.0, f64::from(k % 4) * 15.0 - 20.0, 10.0 + (k % 3) as f32)).collect();
@@ -491,7 +456,6 @@ fn sixteen_waypoints_run_to_done() {
     }
 }
 
-/// Re-entry resumes the active index with a new first leg from the vehicle.
 #[test]
 fn resume_starts_a_new_first_leg_from_the_vehicle() {
     let m = mission(&[(30.0, 0.0, 10.0), (30.0, 30.0, 10.0), (0.0, 30.0, 10.0)], R);
@@ -519,7 +483,6 @@ fn resume_starts_a_new_first_leg_from_the_vehicle() {
     assert_eq!(events, [LegEvent::Arrived(1), LegEvent::Done]);
 }
 
-/// Already above H_r there is no climb; the leg to home starts at once at the present height.
 #[test]
 fn return_from_above_the_return_height_does_not_climb() {
     let mut g = LegGuidance::new();
@@ -530,13 +493,11 @@ fn return_from_above_the_return_height_does_not_climb() {
     assert!(run.outs.iter().all(|x| x.down_m == -30.0));
     let last = run.outs.last().unwrap();
     assert_eq!(last.event, LegEvent::Home);
-    // Home once the carrot is at rest at home (the step after it got there).
     let prev = run.outs[run.outs.len() - 2];
     assert_eq!((prev.position_ne, prev.velocity_ne, prev.event), (HOME.ne, [0.0; 2], LegEvent::None));
     assert!(run.outs[run.outs.len() - 3].position_ne != HOME.ne);
     assert_eq!(last.position_ne, HOME.ne);
     assert_eq!(g.step(DT, [0.0, 0.0, -30.0], true, true).event, LegEvent::Home);
-    // Control: arrival at the radius alone fires with the carrot still moving.
     g.arrive_at_radius = true;
     assert!(g.enter_return([40.0, 30.0, -30.0], HOME, 20.0, R, 3.0));
     let run = fly(&mut g, [40.0, 30.0, -30.0], Vehicle::Follow, 20_000);
@@ -545,8 +506,6 @@ fn return_from_above_the_return_height_does_not_climb() {
     assert!(dist <= R && dist > R - 3.0 * DT - 1e-3, "{dist}");
 }
 
-/// Below H_r it climbs in place at up to 3.0 m/s first (ramped at `LEG_ACC_Z_MSS`); the horizontal carrot
-/// does not move until the vertical is at H_r.
 #[test]
 fn return_from_below_climbs_in_place_first() {
     let home = Home { ne: [-10.0, 5.0], d: -2.0 };
@@ -572,7 +531,6 @@ fn return_from_below_climbs_in_place_first() {
     }
 }
 
-/// Two identical waypoints: no division by zero, the zero-length leg is arrived at on the next step.
 #[test]
 fn zero_length_leg_arrives_at_once() {
     let m = mission(&[(20.0, 0.0, 10.0), (20.0, 0.0, 10.0), (20.0, 20.0, 10.0)], R);
@@ -592,7 +550,6 @@ fn zero_length_leg_arrives_at_once() {
     assert_eq!(g.step(DT, p, true, true).event, LegEvent::Done);
 }
 
-/// A non-finite or invalid position holds the carrot and is flagged; nothing non-finite comes out of any input.
 #[test]
 fn non_finite_input_holds_the_carrot() {
     let m = mission(&[(50.0, 0.0, 30.0)], R);
@@ -639,8 +596,6 @@ fn non_finite_input_holds_the_carrot() {
     }
 }
 
-/// Closed loop: a point mass (velocity = feed-forward + 0.95 /s x error, capped at 3 m/s, 3 m/s^2) flies a 30 m square
-/// at 3 m/s and reaches every waypoint within GDN_RADIUS.
 #[test]
 fn closed_loop_square_reaches_every_waypoint() {
     let m = mission(&[(30.0, 0.0, 10.0), (30.0, 30.0, 10.0), (0.0, 30.0, 10.0), (0.0, 0.0, 10.0)], R);
@@ -656,8 +611,6 @@ fn closed_loop_square_reaches_every_waypoint() {
     assert!(run.e_max <= LAG_E_MAX_M + 3.0 * DT, "{}", run.e_max);
 }
 
-/// Field log 346 (M3 480.3-482.7 s): the vehicle passed the carrot at 4.75 m/s; with the lag scale on the unsigned
-/// distance the carrot stopped and the vehicle braked and reversed. Ahead of the carrot the scale is 1.
 #[test]
 fn vehicle_ahead_of_the_carrot_does_not_stall_it() {
     let run = |unsigned: bool| {
@@ -669,7 +622,6 @@ fn vehicle_ahead_of_the_carrot_does_not_stall_it() {
         while o.velocity_ne[0] < 5.0 {
             o = g.step(DT, [o.position_ne[0], o.position_ne[1], -10.0], true, true);
         }
-        // Point mass as in `fly`, 2.5 m ahead of the carrot and 0.5 m to the side, at 4.75 m/s.
         let (mut p, mut v) = ([o.position_ne[0] + 2.5, 0.5], [4.75f32, 0.0]);
         let (mut carrot_min, mut veh_min) = (f32::MAX, f32::MAX);
         for _ in 0..300 {
@@ -693,15 +645,12 @@ fn vehicle_ahead_of_the_carrot_does_not_stall_it() {
     assert!(carrot0 < 0.01 && veh0 <= 0.0, "{carrot0} {veh0}");
 }
 
-/// The field rectangle (29 x 19 m, back to the start), heights 10 m.
 const RECT: [(f64, f64, f32); 4] = [(29.0, 0.0, 10.0), (29.0, 19.0, 10.0), (0.0, 19.0, 10.0), (0.0, 0.0, 10.0)];
 
 fn dv(a: [f32; 2], b: [f32; 2]) -> [f32; 2] {
     [a[0] - b[0], a[1] - b[1]]
 }
 
-/// The horizontal acceleration against the published velocity's own difference: equal off the snap steps, within the
-/// bound everywhere, 0 at Done and Home. Returns the largest |difference| / dt at a snap step.
 fn check_accel_ne(outs: &[LegOut]) -> f32 {
     let (mut prev, mut naive_snap, mut snaps) = ([0.0f32; 2], 0.0f32, 0);
     for (i, o) in outs.iter().enumerate() {
@@ -724,8 +673,6 @@ fn check_accel_ne(outs: &[LegOut]) -> f32 {
     naive_snap
 }
 
-/// M3 B2: the horizontal carrot's acceleration is its speed's change before the snap, within `GUIDANCE_ACC_MS2`, also
-/// on the switch and snap steps, over the rectangle at 5 and 3 m/s and RETURN's leg.
 #[test]
 fn horizontal_accel_is_the_speed_change_before_the_snap_within_the_bound() {
     let mut naive = std::vec::Vec::new();
@@ -747,7 +694,6 @@ fn horizontal_accel_is_the_speed_change_before_the_snap_within_the_bound() {
     assert!(naive.iter().all(|&x| x > A), "control: {naive:?}");
 }
 
-/// The horizontal acceleration is 0 while held, for a dt of 0 or not usable, at Done and in RETURN's climb.
 #[test]
 fn horizontal_accel_is_zero_when_held_done_climbing_or_dt_unusable() {
     let mut g = LegGuidance::new();
@@ -779,9 +725,6 @@ fn horizontal_accel_is_zero_when_held_done_climbing_or_dt_unusable() {
     }
 }
 
-/// M3 B1: Arrived, Done and Home only with the carrot at rest at the waypoint (the step before published it there with
-/// velocity 0), so the switch changes the published velocity by at most a dt; the point mass of `fly` at 5 and 3 m/s
-/// over the rectangle and RETURN. Control: arrival at the radius alone switches with the carrot moving.
 #[test]
 fn arrival_needs_the_carrot_at_rest_and_the_switch_keeps_the_velocity_continuous() {
     let switches = |at_radius: bool| {
@@ -827,10 +770,6 @@ fn arrival_needs_the_carrot_at_rest_and_the_switch_keeps_the_velocity_continuous
     assert!(radius.iter().any(|&(_, _, step)| step > 10.0 * A * DT), "control: {radius:?}");
 }
 
-/// Closed loop, M3: the rectangle flown by `CascadedPid`'s horizontal loop on a point mass that holds the attitude
-/// setpoint exactly (a = g tan(tilt), 800 Hz), at 5 and 3 m/s. Per corner: overshoot past the waypoint along the
-/// incoming leg (the last one after Done for 5 s) and the peak tilt. Controls: arrival at the radius without the
-/// acceleration feed-forward (before M3), and the gate alone (B1).
 #[test]
 fn closed_loop_corner_overshoot_drops_with_the_arrival_gate_and_the_accel_feed_forward() {
     use crate::gnc::{Controller, Saturation, Valid};
@@ -900,7 +839,6 @@ fn closed_loop_corner_overshoot_drops_with_the_arrival_gate_and_the_accel_feed_f
         );
         assert!(worst(o0) > 0.1 && worst(o1) > worst(o0), "control: {o0:?} {o1:?}");
         assert!(worst(o2) < 0.5 * worst(o0), "{o2:?} against {o0:?}");
-        // The feed-forward alone tilts by atan(a / g); at 5 m/s the corners tilted more before M3.
         assert!(t2 < libm::atanf(A / fw_core::calib::GRAVITY_MSS).to_degrees() + 1.0 && (cruise < 5.0 || t2 < t0), "{t2} against {t0}");
     }
 }

@@ -1,6 +1,3 @@
-//! Host tests of AUTO on the real step: the mission facts from the pushed target set, Start, the leg law and its
-//! exits.
-
 extern crate std;
 
 use super::althold_tests::{ALTITUDE, DT_US, ORIGIN, TestFlight, flight, input};
@@ -21,16 +18,12 @@ fn handshake() -> &'static Handshake {
     h
 }
 
-/// Latitude and longitude (1e-7 degree) of the point `n`, `e` metres from the fake's origin.
-/// in the differences)
 pub(super) fn geo(n: f32, e: f32) -> (i32, i32) {
     let probe = ned_from_geo(&ORIGIN, &GeoPoint { lat_e7: ORIGIN.lat_e7 + 100_000, lon_e7: ORIGIN.lon_e7 + 100_000, alt_mm: ORIGIN.alt_mm });
     let (kn, ke) = (probe[0] / 100_000.0, probe[1] / 100_000.0);
     (ORIGIN.lat_e7 + libm::roundf(n / kn) as i32, ORIGIN.lon_e7 + libm::roundf(e / ke) as i32)
 }
 
-/// The uploaded mission of waypoints (north, east, z above home), GDN_RADIUS `radius_m`, return height
-/// 20 m, heights checked by core 0.
 pub(super) fn mission(wps: &[(f32, f32, f32)], radius_m: f32, plan_id: u32) -> GdnTargets {
     let mut m = GdnTargets { heights_ok: true, return_m: 20.0, plan_id, radius_m, count: wps.len() as u8, ..MISSION_OFF };
     for (k, &(n, e, z)) in wps.iter().enumerate() {
@@ -40,26 +33,20 @@ pub(super) fn mission(wps: &[(f32, f32, f32)], radius_m: f32, plan_id: u32) -> G
     m
 }
 
-/// The 30 m square at 10, 15, 10, 10 m.
 pub(super) fn square() -> GdnTargets {
     mission(&[(30.0, 0.0, 10.0), (30.0, 30.0, 15.0), (0.0, 30.0, 10.0), (0.0, 0.0, 10.0)], 2.0, 0x5157_0001)
 }
 
-/// The nose at 30 degrees.
 const YAW_RAD: f32 = 0.523_598_8;
 
-/// A flight on the fake estimator: armed on the ground at the origin (home N 0, E 0, D 0), lifted, put 10 m up, the
-/// sticks lost on T3' on a MAVLink flight.
 struct Run {
     f: TestFlight<'static>,
     cell: &'static Cell<NavState>,
     t: u64,
     station: bool,
-    /// The plant's steady push, m/s^2 north and east.
     push: [f32; 2],
     last: Option<StepOut>,
     source: fw_core::rc::RcSource,
-    /// The next `quiet` step carries the mission-switch report.
     confirm: bool,
 }
 
@@ -68,8 +55,6 @@ impl Run {
         Run::with(speed_ms, set, true, true)
     }
 
-    /// As `new`; without `home` the NE position is not valid until after take-off (no home); with `mavlink` false
-    /// a CRSF flight, and the stick loss gives LAND.
     fn with(speed_ms: f32, set: Option<GdnTargets>, home: bool, mavlink: bool) -> Run {
         let valid = if home { POSITION } else { Valid { position_ne: false, velocity_ne: false, ..POSITION } };
         let mut nav = super::althold_tests::nav_at(0.0, valid);
@@ -113,7 +98,6 @@ impl Run {
         self.f.step(&input(t, Some(report)))
     }
 
-    /// One step without a report and without the plant.
     fn quiet(&mut self) -> StepOut {
         self.t += DT_US;
         if self.station {
@@ -136,7 +120,6 @@ impl Run {
         o
     }
 
-    /// The plant moved by the previous step's output, then one step without a report.
     fn fly(&mut self) -> StepOut {
         let dt = DT_US as f32 * 1e-6;
         let mut n = self.cell.get();
@@ -179,15 +162,12 @@ impl Run {
     }
 }
 
-/// The horizontal acceleration (north, east) of a point mass held at the weight's vertical share by attitude `q`.
 fn accel_ne(q: [f32; 4]) -> [f32; 2] {
     let [w, x, y, z] = q;
     let col = [2.0 * (x * z + w * y), 2.0 * (y * z - w * x), w * w - x * x - y * y + z * z];
     [-GRAVITY_MSS * col[0] / col[2], -GRAVITY_MSS * col[1] / col[2]]
 }
 
-/// Item 1: the facts come from the pushed set. An empty set is no mission; a height outside the limits, then no list,
-/// reach Start's checks in their order.
 #[test]
 fn mission_facts_from_the_pushed_set_reach_start() {
     let mut r = Run::new(3.0, Some(MISSION_OFF));
@@ -242,8 +222,6 @@ fn without_a_home_or_an_origin_there_is_no_waypoint_distance() {
     assert_eq!(mission_facts(&square(), Some(home), None, true).max_waypoint_distance_m, None);
 }
 
-/// Horizontal distance of the vehicle from the waypoint put at (n, e), m: from where it lands after `geo`'s rounding
-/// to 1e-7 degree (up to about 1 cm), as the guidance converts it.
 fn dist_from(r: &Run, n: f32, e: f32) -> f32 {
     let (lat_e7, lon_e7) = geo(n, e);
     let [wn, we, _] = ned_from_geo(&ORIGIN, &GeoPoint { lat_e7, lon_e7, alt_mm: ORIGIN.alt_mm });
@@ -251,7 +229,6 @@ fn dist_from(r: &Run, n: f32, e: f32) -> f32 {
     libm::hypotf(p[0] - wn, p[1] - we)
 }
 
-/// The heading of a Position setpoint.
 fn heading(o: &StepOut) -> Option<f32> {
     match o.setpoint {
         Setpoint::Position { heading_rad, heading_rate_rads, .. } => {
@@ -262,8 +239,6 @@ fn heading(o: &StepOut) -> Option<f32> {
     }
 }
 
-/// (a) The 30 m square at 3 m/s, heights 10, 15, 10, 10 m: Start in HOLD gives AUTO; each waypoint is reached within
-/// GDN_RADIUS at its height; after the last, HOLD there with the place dropped; e stays below X.
 #[test]
 fn a_square_at_3_m_s_flies_every_waypoint_and_holds_at_the_last() {
     let wps = [(30.0, 0.0, 10.0f32), (30.0, 30.0, 15.0), (0.0, 30.0, 10.0), (0.0, 0.0, 10.0)];
@@ -313,8 +288,6 @@ fn a_square_at_3_m_s_flies_every_waypoint_and_holds_at_the_last() {
     assert_eq!(r.f.leg_active(), Some(0));
 }
 
-/// The square with GDN_RADIUS 10 m at 3 m/s (X 7 m): the arrival radius in force is min(10, X - 3.0) = 4
-/// m.
 #[test]
 fn fx2_a_square_with_gdn_radius_10_m_at_3_m_s_completes_with_e_below_x() {
     let wps = [(30.0, 0.0, 10.0f32), (30.0, 30.0, 15.0), (0.0, 30.0, 10.0), (0.0, 0.0, 10.0)];
@@ -347,8 +320,6 @@ fn fx2_a_square_with_gdn_radius_10_m_at_3_m_s_completes_with_e_below_x() {
     assert_eq!(r.state(), State::Hold);
 }
 
-/// The guidance's vertical carrot: on the square's leg from 15 m down to 10 m the vehicle is put 2.5 m below
-/// the descending carrot mid-descent.
 #[test]
 fn n18_auto_vehicle_below_a_descending_carrot_climbs_back_and_the_leg_completes() {
     let mut r = Run::new(3.0, Some(square()));
@@ -381,8 +352,6 @@ fn n18_auto_vehicle_below_a_descending_carrot_climbs_back_and_the_leg_completes(
     assert_eq!(r.state(), State::Hold);
 }
 
-/// (b) Pause mid-leg holds with the place kept; Start resumes the same waypoint on a new first leg from the vehicle;
-/// Abort holds with the place dropped and Start begins at waypoint 0.
 #[test]
 fn b_pause_resumes_the_same_waypoint_from_the_vehicle_and_abort_starts_over() {
     let mut r = Run::new(3.0, Some(square()));
@@ -417,7 +386,6 @@ fn b_pause_resumes_the_same_waypoint_from_the_vehicle_and_abort_starts_over() {
     assert_eq!((r.state(), r.f.leg_active()), (State::Auto, Some(0)));
 }
 
-/// (g) Start's answers on the real step: each case the first check that fails, in the state machine's order.
 #[test]
 fn g_start_denied_with_its_reason() {
     let deny = |r: &mut Run| r.command(Command::Start);
@@ -455,7 +423,6 @@ fn g_start_denied_with_its_reason() {
     assert_eq!(deny(&mut r), CommandResult::Denied(DenyReason::HandsOffDisabled), "CRSF");
 }
 
-/// A run in AUTO on the square, 3 s after Start.
 fn in_auto() -> Run {
     let mut r = Run::new(3.0, Some(square()));
     assert_eq!(r.command(Command::Start), CommandResult::Accepted);
@@ -466,8 +433,6 @@ fn in_auto() -> Run {
     r
 }
 
-/// (c) A new plan id in AUTO gives HOLD at that step with the place dropped; Start then begins at waypoint 0 of the
-/// new list.
 #[test]
 fn c_a_new_plan_in_auto_holds_with_the_place_dropped() {
     let mut r = in_auto();
@@ -487,8 +452,6 @@ fn c_a_new_plan_in_auto_holds_with_the_place_dropped() {
     assert_eq!(r.f.leg_active(), Some(0));
 }
 
-/// (d) No station heartbeat for STATION_LOST_US (10 s) in AUTO: HOLD with the place kept.
-/// waypoint)
 #[test]
 fn d_station_lost_in_auto_holds_with_the_place_kept() {
     let mut r = in_auto();
@@ -510,8 +473,6 @@ fn d_station_lost_in_auto_holds_with_the_place_kept() {
     assert!(wp.is_some());
 }
 
-/// The log's facts on the real step (logged only): the reason of each AUTO exit as the board's HO MSG writes it, the
-/// station HEARTBEAT time it was given, and the plan id and waypoints the state machine sees.
 #[test]
 fn auto_exits_give_their_reason_and_the_plan_seen_follows_the_set() {
     let ho = |r: &Run| {
@@ -550,8 +511,6 @@ fn auto_exits_give_their_reason_and_the_plan_seen_follows_the_set() {
     assert_eq!(r.f.plan_seen(), (None, 0));
 }
 
-/// (e) A plant that cannot follow (a steady push of 15 m/s^2 south, more than the tilt limit gives): e grows to E_MAX
-/// and the carrot stops; the vehicle is pushed on.
 #[test]
 fn e_a_vehicle_that_cannot_follow_stops_the_carrot_then_lands_braking() {
     let mut r = in_auto();
@@ -591,8 +550,6 @@ fn e_a_vehicle_that_cannot_follow_stops_the_carrot_then_lands_braking() {
     }
 }
 
-/// (f) T3' lost in AUTO gives LAND after the debounce; the height lost gives BLIND; a stick report with the mission
-/// switch OFF, arm ON and Position hands back to PILOT; the motors run throughout.
 #[test]
 fn f_t3_lost_lands_height_lost_blind_and_sticks_take_over() {
     let mut r = in_auto();
@@ -618,15 +575,10 @@ fn f_t3_lost_lands_height_lost_blind_and_sticks_take_over() {
     assert_eq!((r.state(), r.f.leg_active()), (State::Pilot, None));
 }
 
-// ---- RETURN ----
-
-/// Height above home (D 0), m.
 fn height(r: &Run) -> f32 {
     -r.cell.get().position_m[2]
 }
 
-/// (a) Return in AUTO mid-leg at 10 m, return height 20 m: the climb in place to 20 m, the leg home, LAND at home
-/// within GDN_RADIUS holding position, the descent at 1.5 m/s above 10 m and 0.5 m/s below.
 #[test]
 fn ra_return_in_auto_climbs_in_place_flies_home_lands_and_td_stops() {
     let mut r = Run::new(3.0, Some(square()));
@@ -690,8 +642,6 @@ fn ra_return_in_auto_climbs_in_place_flies_home_lands_and_td_stops() {
     assert!(touch <= 2.0 && r.state() == State::Stop);
 }
 
-/// (b) Already above the return height (return 12 m, the vehicle at 15 m): no climb, the height is kept on the leg
-/// home.
 #[test]
 fn rb_above_the_return_height_no_climb_and_the_height_is_kept() {
     let mut m = square();
@@ -716,8 +666,6 @@ fn rb_above_the_return_height_no_climb_and_the_height_is_kept() {
     assert!(hi - lo < 0.05 && dist_from(&r, 0.0, 0.0) <= 2.0, "{lo} {hi}");
 }
 
-/// On the real step: a stored return height of 60 m with GDN_ALT_MAX 40 m in the pushed set: Return at 10
-/// m climbs in place to 40 m, not 60 m.
 #[test]
 fn fx3_return_climbs_to_gdn_alt_max_not_the_stored_height() {
     let mut m = square();
@@ -742,7 +690,6 @@ fn fx3_return_climbs_to_gdn_alt_max_not_the_stored_height() {
     assert!(libm::fabsf(carrot - 40.0) < 1e-3 && libm::fabsf(top - 40.0) < 0.1, "{carrot} {top}");
 }
 
-/// Steps flown until the state leaves `from` (at most `max_s` seconds); the time, s.
 fn until_not(r: &mut Run, from: State, max_s: f32) -> f32 {
     let mut steps = 0u32;
     while r.state() == from {
@@ -754,7 +701,6 @@ fn until_not(r: &mut Run, from: State, max_s: f32) -> f32 {
     steps as f32 * DT_US as f32 * 1e-6
 }
 
-/// (c) Link loss: sticks and station heartbeat both gone in HOLD: RETURN just past 10 s with home, LAND without.
 #[test]
 fn rc_link_loss_in_hold_returns_with_home_lands_without_and_auto_holds_at_station_loss_then_returns_the_next_step() {
     let mut r = Run::new(3.0, Some(square()));
@@ -779,8 +725,6 @@ fn rc_link_loss_in_hold_returns_with_home_lands_without_and_auto_holds_at_statio
     assert!((b - dt).abs() < 0.5 * dt, "RETURN one step after HOLD: {b}");
 }
 
-/// (d) Fresh sticks in RETURN on a MAVLink flight: the mission switch OFF out of Position gives TAKEOVER, then in
-/// Position PILOT.
 #[test]
 fn rd_fresh_sticks_in_return_take_over_and_the_lock_hands_over() {
     let mut r = Run::new(3.0, Some(square()));
@@ -798,8 +742,6 @@ fn rd_fresh_sticks_in_return_take_over_and_the_lock_hands_over() {
     assert_eq!(r.state(), State::Pilot);
 }
 
-/// (e) In RETURN: a push the plant cannot follow on the leg home, and a push during the climb, each trip the track
-/// fault (e past X) and land braking; T3' lost lands; the height lost gives BLIND. Never a stop.
 #[test]
 fn re_track_fault_lands_braking_t3_lost_lands_height_lost_blind() {
     let returning = |climb: bool| {
@@ -852,8 +794,6 @@ fn re_track_fault_lands_braking_t3_lost_lands_height_lost_blind() {
     assert_eq!(r.state(), State::Blind);
 }
 
-/// (f) Return's answers as built: on USB NotRadioLink; CRSF HandsOffDisabled; no home NoHome; in LAND
-/// NotInThisState; in RETURN ACCEPTED (no effect); Start in RETURN NotInThisState.
 #[test]
 fn rf_return_denied_with_its_reason() {
     let mut r = Run::new(3.0, Some(square()));
@@ -875,8 +815,6 @@ fn rf_return_denied_with_its_reason() {
     assert_eq!(r.state(), State::Return);
 }
 
-/// On a CRSF flight a stick loss in the air lands, and with neither sticks nor station for 15 s it never becomes
-/// RETURN.
 #[test]
 fn rh_crsf_stick_loss_lands_never_returns() {
     let mut r = Run::with(3.0, Some(square()), true, false);
@@ -888,10 +826,6 @@ fn rh_crsf_stick_loss_lands_never_returns() {
     }
 }
 
-// ---- BATT-M: the battery monitor's byte on the real step (`Flight::set_battery_cell`, as the board's Stepper) ----
-
-/// The byte core 0 hands over (`batt_fs`): the monitor's `cell` and, when it knows the battery is not critical,
-/// `CELL_KNOWN_OK`.
 fn monitor_cell(m: &mut fw_core::battery::Monitor, cfg: &fw_core::battery::Config, t_us: u64, volts: Option<f32>, age_ms: u64) -> u8 {
     let t_ms = t_us / 1000 + 10_000;
     let sample = volts.map(|v| fw_core::battery::Sample { volts: v, t_ms: t_ms - age_ms });
@@ -899,8 +833,6 @@ fn monitor_cell(m: &mut fw_core::battery::Monitor, cfg: &fw_core::battery::Confi
     u.cell | if m.known_not_critical() { fw_core::battery::CELL_KNOWN_OK } else { 0 }
 }
 
-/// Start's battery check from the monitor.
-/// `Monitor::known_not_critical`): 12 s in HOLD with the monitor stepped at 10 Hz, then Start.
 #[test]
 fn batt_m_start_needs_the_battery_known_not_critical() {
     use fw_core::battery::{Config, Level, Monitor};
@@ -942,8 +874,6 @@ fn batt_m_start_needs_the_battery_known_not_critical() {
     }
 }
 
-/// In AUTO: CRITICAL from the monitor's byte mid-leg gives LAND at the next step, holding position.
-/// M/s), the stages, TD stops the motors on the ground and nothing stops them in the air.
 #[test]
 fn batt_m_auto_critical_lands_holding_position_and_td_stops() {
     let run = |cell: Option<u8>| {
@@ -986,7 +916,6 @@ fn batt_m_auto_critical_lands_holding_position_and_td_stops() {
     assert_eq!(run(Some((fw_core::battery::Level::Critical as u8) | fw_core::battery::CELL_DESCEND)), raw, "action 1");
 }
 
-/// In AUTO: LOW from the monitor's byte gives RETURN at the next step, "HO 5 RETURN batt-low".
 #[test]
 fn batt_m_auto_low_returns_home() {
     let mut r = in_auto();
@@ -997,8 +926,6 @@ fn batt_m_auto_low_returns_home() {
     assert_eq!(core::str::from_utf8(&m[..n]).unwrap(), "HO 5 RETURN batt-low");
 }
 
-/// `home_origin` (the board's HOME_POSITION): home and the origin while home is set; none without home or after
-/// the disarm.
 #[test]
 fn home_origin_while_home_is_set_and_none_after_disarm() {
     let mut r = in_auto();
@@ -1014,8 +941,6 @@ fn home_origin_while_home_is_set_and_none_after_disarm() {
     assert_eq!(r.f.home_origin(), None);
 }
 
-/// The hand-back (column 2: the mission switch OFF, arm ON, Position, centred sticks) from AUTO at 3 m/s and from
-/// LAND: PILOT at that step; the vehicle brakes and holds.
 #[test]
 fn n19_hand_back_from_auto_at_3_m_s_and_from_land_brakes_and_holds() {
     let t = Tuning::DEFAULT;
@@ -1059,8 +984,6 @@ fn n19_hand_back_from_auto_at_3_m_s_and_from_land_brakes_and_holds() {
     }
 }
 
-/// In AUTO, the stick reports lost for 3 s (more than 1.0 s, less than STATION_LOST_US, 10 s),
-/// then the first fresh report: the mission switch ON with arm ON carries AUTO on at the same waypoint.
 #[test]
 fn n19_the_first_report_after_a_stick_loss_in_auto_is_its_own_column() {
     assert!(2_400 * DT_US > Tuning::DEFAULT.rc_fs_timeout_us && 2_400 * DT_US < hands_off::STATION_LOST_US);
@@ -1085,8 +1008,6 @@ fn n19_the_first_report_after_a_stick_loss_in_auto_is_its_own_column() {
     }
 }
 
-/// M3 B2: the horizontal acceleration feed-forward is the guidance's in AUTO and RETURN and 0 from every other producer
-/// (the hover in PILOT, HOLD, LAND); the square, HOLD, then RETURN and LAND to the stop.
 #[test]
 fn horizontal_accel_feed_forward_only_from_the_legs() {
     let mut r = Run::new(5.0, Some(square()));

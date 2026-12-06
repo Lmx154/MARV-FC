@@ -1,6 +1,3 @@
-//! Host tests of position hold at the step level.
-//! And the log fill)
-
 extern crate std;
 
 use super::althold_tests::{ALTITUDE, DT_US, TestFlight, flight, input, mot_mode_byte, nav_at, step_rc};
@@ -8,7 +5,6 @@ use super::*;
 use core::cell::Cell;
 use std::vec::Vec;
 
-/// Everything Position needs.
 const POSITION: Valid = Valid {
     heading: true,
     velocity_ne: true,
@@ -16,7 +12,6 @@ const POSITION: Valid = Valid {
     ..ALTITUDE
 };
 
-/// Level at heading `yaw`, at (n, e, d) with velocity `v`, with `valid`.
 fn pnav(n: f32, e: f32, d: f32, v: [f32; 3], yaw: f32, valid: Valid) -> NavState {
     NavState {
         t_us: 0,
@@ -29,7 +24,6 @@ fn pnav(n: f32, e: f32, d: f32, v: [f32; 3], yaw: f32, valid: Valid) -> NavState
     }
 }
 
-/// One step with a fresh report carrying all four sticks.
 fn step_sticks(
     f: &mut TestFlight,
     t_us: u64,
@@ -57,7 +51,6 @@ fn step_sticks(
 
 const HOVER: f32 = 0.5;
 
-/// Arms (switch cycle off then on, throttle `throttle`) with the mode switch at `switch6`.
 fn arm(f: &mut TestFlight, t: &mut u64, switch6: Switch3, throttle: f32) -> StepOut {
     let mut out = None;
     for on in [false, true] {
@@ -69,7 +62,6 @@ fn arm(f: &mut TestFlight, t: &mut u64, switch6: Switch3, throttle: f32) -> Step
     out
 }
 
-/// The acceleration (north, east) of a point mass held at the weight's vertical share by attitude `q`.
 fn accel_ne(q: [f32; 4]) -> [f32; 2] {
     let [w, x, y, z] = q;
     let col = [2.0 * (x * z + w * y), 2.0 * (y * z - w * x), w * w - x * x - y * y + z * z];
@@ -92,7 +84,6 @@ fn position_of(out: &StepOut) -> ([f32; 3], [f32; 3], f32) {
     }
 }
 
-/// A flight in the air in Position: two steps with the stick at the hover centre bring it to Position.
 fn airborne<'a>(cell: &'a Cell<NavState>, h: &'static Handshake, tuning: &Tuning, t: &mut u64) -> TestFlight<'a> {
     let mut f = flight(cell, h, tuning);
     f.airborne_forced = true;
@@ -105,10 +96,6 @@ fn airborne<'a>(cell: &'a Cell<NavState>, h: &'static Handshake, tuning: &Tuning
     f
 }
 
-// ---- Position only when covered and airborne ----
-
-/// The coverage part: each flag of `Setpoint::Position.requires()` dropped for one step, in a flight with the latch
-/// forced (disarmed steps, so the flags are the only variable). `ignore_cov` is the negative control.
 fn n1_failures(ignore_cov: bool) -> Vec<&'static str> {
     static H0: Handshake = Handshake::new();
     static H1: Handshake = Handshake::new();
@@ -165,7 +152,6 @@ fn n1_position_only_when_covered() {
     assert!(bad.is_empty(), "{bad:?}");
 }
 
-/// Negative control: coverage ignored.
 #[test]
 fn n1_control_ignoring_coverage_fails() {
     let bad = n1_failures(true);
@@ -173,27 +159,23 @@ fn n1_control_ignoring_coverage_fails() {
     assert!(bad.contains(&"Position never with a flag false"));
 }
 
-/// Sets the fake estimate so that the vertical loop asks `frac` x m g in the next step.
-/// the height at the target, tilt 0)
 fn collective(cell: &Cell<NavState>, f: &TestFlight, frac: f32, ne: [f32; 2], vn: f32, valid: Valid) {
     let i = f.controller.vertical_integrator();
     let vd = -(GRAVITY_MSS * (1.0 - frac) - i) / Tuning::DEFAULT.psc_velz_p;
     cell.set(pnav(ne[0], ne[1], -2.0, [vn, 0.0, vd], 0.0, valid));
 }
 
-/// One armed Position-switch step with the collective `frac` x m g.
 fn armed_step(f: &mut TestFlight, cell: &Cell<NavState>, t: &mut u64, frac: f32) -> StepOut {
     collective(cell, f, frac, [0.0, 0.0], 0.0, POSITION);
     *t += DT_US;
     step_sticks(f, *t, true, [0.0, 0.0, HOVER, 0.0], Switch3::High)
 }
 
-/// The latch table on an armed flight in Position.
 fn n1_latch_failures(timer_off: bool, ignore_cov: bool) -> Vec<&'static str> {
     let h: &'static Handshake = std::boxed::Box::leak(std::boxed::Box::new(Handshake::new()));
     h.set_permit(true);
     let tuning = Tuning::DEFAULT;
-    let land = tuning.land_detect_us / DT_US; // low steps that reach land_detect_us: 800
+    let land = tuning.land_detect_us / DT_US;
     assert_eq!(land * DT_US, tuning.land_detect_us);
     let thirty = 30_000_000 / DT_US;
     let mut bad = Vec::new();
@@ -283,7 +265,6 @@ fn n1_the_airborne_latch_table() {
     assert!(bad.is_empty(), "{bad:?}");
 }
 
-/// Negative control: the timer ignored.
 #[test]
 fn n1_control_ignoring_the_timer_fails() {
     let bad = n1_latch_failures(true, false);
@@ -291,7 +272,6 @@ fn n1_control_ignoring_the_timer_fails() {
     assert!(bad.contains(&"false at land_detect_us"));
 }
 
-/// Negative control: coverage ignored.
 #[test]
 fn n1_control_ignoring_coverage_fails_the_latch_table() {
     let bad = n1_latch_failures(false, true);
@@ -299,10 +279,6 @@ fn n1_control_ignoring_coverage_fails_the_latch_table() {
     assert!(bad.contains(&"never Position while the estimate does not cover it"));
 }
 
-// ---- No blip ----
-
-/// Armed in Position with a velocity error that winds the horizontal integrator and a locked target; the collective:
-/// the weight for 0.25 s, a forced 0.5 s dip to the floor, the weight for 0.25 s.
 fn n1b_run() -> (bool, u32) {
     let mk = || {
         let h: &'static Handshake = std::boxed::Box::leak(std::boxed::Box::new(Handshake::new()));
@@ -357,10 +333,6 @@ fn n1b_a_dip_to_the_floor_and_5_s_at_0_70_mg_keep_position_target_and_integrator
     assert!(same && in_position >= 200 + 400 + 200 + 4_000 - 4);
 }
 
-// ---- Armed in Position on the ground, the landing and the aborted take-off ----
-
-/// (a) Armed in Position at rest on the ground for 30 s with the estimate wandering by 0.5 m, the collective on the
-/// floor: Altitude, the horizontal integrator 0. (b) Then up (airborne), then the floor for `land_detect_us`.
 fn n6_run(timer_off: bool) -> (u32, f32, u32, u32, u32) {
     let h: &'static Handshake = std::boxed::Box::leak(std::boxed::Box::new(Handshake::new()));
     h.set_permit(true);
@@ -434,7 +406,6 @@ fn n6_on_the_ground_airborne_then_landing_and_an_aborted_take_off() {
     assert!(c_pos <= land && c_until > 0 && c_until <= land + 1);
 }
 
-/// Negative control: a latch that never clears fails (b) and (c)
 #[test]
 fn n6_control_a_latch_that_never_clears_fails_the_landing() {
     let (a_pos, _, b_after, c_pos, c_until) = n6_run(true);
@@ -444,7 +415,6 @@ fn n6_control_a_latch_that_never_clears_fails_the_landing() {
     assert_eq!(c_until, 0, "(c) never reaches Altitude");
 }
 
-/// Landed in Angle at part throttle (the latch stays set), then the switch to Position with the stick low; then the vertical loop.
 fn n6d_run() -> (u32, f32) {
     let h: &'static Handshake = std::boxed::Box::leak(std::boxed::Box::new(Handshake::new()));
     h.set_permit(true);
@@ -494,10 +464,6 @@ fn n6d_landed_in_angle_at_part_throttle_then_position_ends_within_3_s() {
     assert!(in_position >= 1 && secs <= 3.0, "{secs}");
 }
 
-// ---- Never Position on the arming step ----
-
-/// Disarmed in Position with the collective up, then the arming step with the throttle at the floor; the latch is
-/// false after every disarmed step. `control`: the latch forced true at every step.
 fn arming_step(control: bool) -> (Mode, bool, Mode) {
     let h: &'static Handshake = std::boxed::Box::leak(std::boxed::Box::new(Handshake::new()));
     h.set_permit(true);
@@ -528,13 +494,10 @@ fn the_first_armed_step_is_never_position_and_the_latch_is_false_after_each_disa
     assert!(arming != Mode::Position && !latch && first != Mode::Position);
 }
 
-/// Negative control: with the latch forced the arming step is Position.
 #[test]
 fn control_with_the_latch_forced_the_arming_step_is_position() {
     assert_eq!(arming_step(true).0, Mode::Position);
 }
-
-// ---- The capture ----
 
 fn n2_failures(any_speed: bool) -> Vec<&'static str> {
     static H0: Handshake = Handshake::new();
@@ -596,7 +559,6 @@ fn n2_the_target_is_the_capture_steps_position_only_when_stopped() {
     assert!(bad.is_empty(), "{bad:?}");
 }
 
-/// Negative control: capture at any speed.
 #[test]
 fn n2_control_capturing_at_any_speed_fails() {
     let bad = n2_failures(true);
@@ -604,10 +566,6 @@ fn n2_control_capturing_at_any_speed_fails() {
     assert!(bad.contains(&"no capture at 3 m/s"));
 }
 
-// ---- Altitude <-> Position continuity ----
-
-/// Two armed flights, one in Altitude all along, one changing between Altitude and Position every 400 steps, with a
-/// throttle excursion and a climb-rate error that winds the vertical integrator.
 fn n3_run(clear_flag: bool) -> (bool, u32, f32) {
     let tuning = Tuning::DEFAULT;
     let mk = || -> &'static Handshake {
@@ -652,7 +610,6 @@ fn n3_altitude_and_position_leave_the_target_height_and_the_vertical_integrator_
     assert!(same);
 }
 
-/// Negative control: the vertical integrator's live flag cleared in Position (what any other setpoint does)
 #[test]
 fn n3_control_clearing_alt_active_in_position_breaks_it() {
     let (same, in_position, _) = n3_run(true);
@@ -686,10 +643,6 @@ fn the_targets_live_only_in_their_modes() {
     assert!(f.shaper.target_ne.is_none() && f.shaper.target_d.is_none());
 }
 
-// ---- Frames, through the shaper and the controller ----
-
-/// Full stick in each of four directions at each of four headings: the velocity feed-forward and the direction of the
-/// Acceleration the tilt gives.
 #[test]
 fn n5_frames_truth_table_four_headings_four_stick_directions() {
     static H: Handshake = Handshake::new();
@@ -752,8 +705,6 @@ fn the_dead_zone_and_the_diagonal_scale() {
     near(n, e, 1e-5);
 }
 
-/// The yaw stick's dead zone is the same in Angle, Altitude and Position: +-0.025 commands exactly zero, full stick
-/// the full rate. `dz` is the control when 0.
 fn yaw_rates(dz: f32, yaw: f32) -> [f32; 3] {
     static H: Handshake = Handshake::new();
     let mut tuning = Tuning::DEFAULT;
@@ -796,10 +747,6 @@ fn the_yaw_dead_zone_is_the_same_in_every_mode() {
     }
 }
 
-// ---- A step with a reset delta is not Position ----
-
-/// Position steady; the step with the NE flags false.
-/// `t5b_the_flags_of_the_fields_a_reset_moved_are_false_for_exactly_that_step`)
 fn n9_failures(ignore_cov: bool) -> Vec<&'static str> {
     static H0: Handshake = Handshake::new();
     static H1: Handshake = Handshake::new();
@@ -842,7 +789,6 @@ fn n9_a_reset_step_is_not_position_and_drops_the_target() {
     assert!(bad.is_empty(), "{bad:?}");
 }
 
-/// Negative control: coverage ignored, the reset step stays Position with the old target.
 #[test]
 fn n9_control_ignoring_coverage_fails() {
     let bad = n9_failures(true);
@@ -850,10 +796,6 @@ fn n9_control_ignoring_coverage_fails() {
     assert!(bad.contains(&"the reset step is not Position"));
 }
 
-// ---- No NE or heading field read while its flag is false ----
-
-/// Two flights fed the same sequence, one with huge finite junk in the NE position and velocity while their flags are
-/// false: their outputs are bit-identical in every selected mode.
 fn n10_same(ignore_cov: bool) -> bool {
     let tuning = Tuning::DEFAULT;
     let flags = Valid { position_ne: false, velocity_ne: false, ..POSITION };
@@ -891,13 +833,10 @@ fn n10_no_ne_field_is_read_while_its_flag_is_false() {
     assert!(n10_same(false));
 }
 
-/// Negative control: with coverage ignored, Position reads the junk.
 #[test]
 fn n10_control_ignoring_coverage_reads_the_junk() {
     assert!(!n10_same(true));
 }
-
-// ---- The speed parameter, latched at arming ----
 
 #[test]
 fn the_speed_parameter_range_is_enforced_by_the_flight_core_too() {
@@ -917,8 +856,6 @@ fn the_speed_parameter_range_is_enforced_by_the_flight_core_too() {
     }
 }
 
-/// The speed in force (shaper and controller) at the end of a script: set 8 while disarmed, arm, try 12 while armed,
-/// disarm, then 12 takes effect at the next arming. `latch_off` is the negative control.
 fn latch_run(latch_off: bool) -> Vec<(&'static str, f32, f32)> {
     let h: &'static Handshake = std::boxed::Box::leak(std::boxed::Box::new(Handshake::new()));
     h.set_permit(true);
@@ -980,7 +917,6 @@ fn the_speed_is_latched_at_arming_and_does_not_change_while_armed() {
     assert_eq!((get("armed again").1, get("armed again").2), (12.0, 12.0));
 }
 
-/// Negative control: with the latch off the value changes in flight.
 #[test]
 fn control_without_the_latch_the_speed_changes_while_armed() {
     let seen = latch_run(true);
@@ -988,8 +924,6 @@ fn control_without_the_latch_the_speed_changes_while_armed() {
     std::println!("{seen:?}");
     assert_eq!(get("12 set while armed").1, 12.0);
 }
-
-// ---- The log ----
 
 #[test]
 fn the_log_in_position_spn_setp_kind_3_and_mot_code_3() {
@@ -1028,8 +962,6 @@ fn the_log_in_position_spn_setp_kind_3_and_mot_code_3() {
     assert!((0..4).all(|i| f32_at(&buf[setp..], 12 + 4 * i) == 0.0));
 }
 
-/// The step's setpoint tilts at most `angle_max_rad`, finite, at every step of a scripted flight with sticks and a
-/// moving estimate (c7's host form)
 #[test]
 fn the_position_tilt_setpoint_never_exceeds_the_limit() {
     static H: Handshake = Handshake::new();

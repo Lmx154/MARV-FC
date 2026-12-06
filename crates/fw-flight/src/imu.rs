@@ -1,13 +1,3 @@
-//! The flight-core IMU device loop. One task per IMU runs [`ImuTask::run`] over an [`ImuAdapter`]: it waits
-//! on `select(data-ready edge, kick)` and never on a timer. The data-ready deadline comes from
-//! core 0 as a CHECK kick ([`ImuCells::request_check`]); the woken task compares the clock with its
-//! last sample and, only if it is late by more than T = max(3 P, 10 ms), makes the one status read.
-//! Everything core 0 needs is published through one [`Seqlock`] ([`ImuStatus`]), written after
-//! every step. Waits only through the [`DelayNs`] passed in, on the start and recovery paths,
-//! counted by [`CountingDelay`]. The configuration is checked incrementally: after every K-th
-//! sample one [`ImuAdapter::verify_step`] (one register), never while a sample is waiting; the loop
-//! never runs a whole-configuration check. No log, no lock, no timer.
-
 use core::future::{Future, poll_fn};
 use core::pin::pin;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -18,138 +8,84 @@ use fw_core::health::{Action, Counters, ErrorKind, Event, Health, Limits, Report
 use fw_core::selftest::{Outcome as SelfTestOutcome, Verdict};
 use fw_core::xcore::{Kick, Seqlock, SeqlockWriter};
 
-/// Kick bit: core 0 sees the last sample older than T.
 pub const REQ_CHECK: u8 = 1;
-/// Kick bit: restart the device, from any state; the request's number is in [`ImuCells`].
 pub const REQ_RESTART: u8 = 2;
-/// Kick bit: apply a new configuration. Reserved: taken and ignored (not built).
 pub const REQ_APPLY: u8 = 4;
-/// Kick bit: self-test the device, then restart it as for [`REQ_RESTART`] under the same number; the request's number is
-/// in [`ImuCells`].
 pub const REQ_SELF_TEST: u8 = 8;
-/// Transitions kept in [`ImuStatus::ring`].
 pub const TRANSITIONS: usize = 4;
 
-/// Floor of the data-ready deadline T = max(3 P, 10 ms).
 const DEADLINE_FLOOR_US: u64 = 10_000;
-/// Longest single back-off wait: progress moves and a RESTART is seen between slices.
 const SLICE_MS: u64 = 100;
-/// Copies a core-0 reader attempts before it gives up for this tick.
 const READ_ATTEMPTS: u32 = 64;
 
-/// The physical values of one sample.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ImuReading {
-    /// Angular rate, rad/s, body frame (FRD), offsets removed.
     pub gyro_rads: [f32; 3],
-    /// Specific force, m/s^2, body frame (FRD), offsets removed: level and at rest z is about -9.81.
     pub accel_ms2: [f32; 3],
-    /// Die temperature, degrees Celsius.
     pub temperature_c: f32,
 }
 
-/// One published sample: values, board time of the read in us, `seq` (+1 per sample).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ImuSample {
-    /// The values.
     pub reading: ImuReading,
-    /// Board time (`now_us`) when the read began.
     pub t_us: u64,
-    /// +1 per published sample.
     pub seq: u32,
 }
 
-/// What the one status read after a late CHECK found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pending {
-    /// A sample is waiting: the edge was missed.
     Data,
-    /// No sample: a deadline miss.
     Nothing,
-    /// The device has been reset.
     PowerOnReset,
 }
 
-/// A failed start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StartFailure {
-    /// The device answered its identity before the start failed.
     pub identified: bool,
 }
 
-/// What a successful verify step found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VerifyStep {
-    /// The register matched; more registers in this pass.
     More,
-    /// The register matched and it was the last of the pass.
     PassComplete,
 }
 
-/// The flight task's latency figures (measured around every poll by the binary).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Latency {
-    /// The longest stretch the task ran without yielding, us, since boot.
     pub max_us: u32,
-    /// The same over the last completed 10 s window, us.
     pub window_us: u32,
-    /// Polls of the task (every poll but the last ends in a yield).
     pub polls: u32,
 }
 
-/// A failed verify step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VerifyError {
-    /// A register differs from the configuration.
     Mismatch,
-    /// The check itself failed.
     Failed(ErrorKind),
 }
 
-/// `DeviceAdapter`: every method except [`data_ready`](Self::data_ready) may use the bus and is always awaited to completion; `Ok` from `start`, `recover` or `restart` only says the bus and device answer, success needs one fresh sample.
 #[allow(async_fn_in_trait, reason = "the adapter is implemented and awaited on one core; no `Send` bound is wanted")]
 pub trait ImuAdapter {
-    /// Waits for the data-ready edge. No bus traffic: it may be dropped at any await.
     async fn data_ready(&mut self);
-    /// Init and configure. Used for a boot and for the start retries; the first start attempt after an
-    /// operator RESTART request uses [`restart`](Self::restart) instead.
     async fn start<D: DelayNs>(&mut self, delay: &mut D) -> Result<(), StartFailure>;
-    /// Reads one sample. `Err(ErrorKind::Por)`: the device reported a power-on reset.
     async fn acquire(&mut self) -> Result<ImuReading, ErrorKind>;
-    /// The one status read after a late CHECK.
     async fn status(&mut self) -> Result<Pending, ErrorKind>;
-    /// One step of the incremental check; [`VerifyStep::PassComplete`] after the last register of a pass.
     async fn verify_step(&mut self) -> Result<VerifyStep, VerifyError>;
-    /// K: one verify step after every K-th sample (at least 1).
     fn verify_every(&self) -> u32;
-    /// True while a sample is waiting (the latched data-ready level). No bus traffic.
     fn data_waiting(&mut self) -> bool;
-    /// Configures the running device with the adapter's configuration.
     async fn apply<D: DelayNs>(&mut self, delay: &mut D) -> Result<(), ErrorKind>;
-    /// Brings the bus and the device back in step without a reset.
     async fn recover<D: DelayNs>(&mut self, delay: &mut D) -> Result<(), ErrorKind>;
-    /// Bus clear where the bus has one, then init and configure. Used by the automatic recovery and
-    /// for the first start attempt after an operator RESTART request.
     async fn restart<D: DelayNs>(&mut self, delay: &mut D) -> Result<(), ErrorKind>;
-    /// The device's built-in self-test with the driver's default settings (the device must lie
-    /// still). The loop then restarts the device as for a RESTART request, whatever this returned.
     async fn self_test<D: DelayNs>(&mut self, delay: &mut D) -> Verdict;
-    /// Adapter operations that went to the bus.
     fn calls(&self) -> u32;
-    /// A fault injection's state word and the time it last changed (us); `(0, 0)` without one.
     fn injection(&self) -> (u32, u64) {
         (0, 0)
     }
-    /// The task's latency figures; all 0 when unmeasured.
     fn latency(&self) -> Latency {
         Latency::default()
     }
 }
 
-/// What the task does with each good sample right after publishing it, synchronously: IMU1's task runs
-/// the flight step, IMU2's passes `()`, which does nothing.
 pub trait SampleSink {
-    /// One good sample, just published. Must not wait.
     fn sample(&mut self, sample: &ImuSample);
 }
 
@@ -157,19 +93,16 @@ impl SampleSink for () {
     fn sample(&mut self, _: &ImuSample) {}
 }
 
-/// A [`DelayNs`] that counts its waits (one per call).
 pub struct CountingDelay<D> {
     inner: D,
     count: u32,
 }
 
 impl<D> CountingDelay<D> {
-    /// Wraps `inner`; the count starts at 0.
     pub const fn new(inner: D) -> Self {
         Self { inner, count: 0 }
     }
 
-    /// Waits so far.
     pub fn count(&self) -> u32 {
         self.count
     }
@@ -192,99 +125,54 @@ impl<D: DelayNs> DelayNs for CountingDelay<D> {
     }
 }
 
-/// One health transition (or report) as the task stepped it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Transition {
-    /// State before the step.
     pub before: State,
-    /// State after the step.
     pub after: State,
-    /// Board time of the step, ms.
     pub at_ms: u64,
-    /// The machine's last error kind then.
     pub error: ErrorKind,
-    /// The report the step returned.
     pub report: Option<Report>,
 }
 
-/// Everything the IMU task publishes to core 0, after every step.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ImuStatus {
-    /// Health state.
     pub state: State,
-    /// Health counters (errors, timeouts, recoveries, attempts, overflows, last error, present).
     pub health: Counters,
-    /// Adapter operations that went to the bus.
     pub calls: u32,
-    /// +1 after every await of the loop.
     pub progress: u32,
-    /// The latest sample.
     pub latest: Option<ImuSample>,
-    /// Samples published.
     pub samples: u32,
-    /// Board time of the latest sample, us.
     pub last_sample_us: Option<u64>,
-    /// Largest interval between two published samples, us.
     pub max_gap_us: u64,
-    /// CHECK kicks that found a sample waiting.
     pub missed_edges: u32,
-    /// CHECK kicks taken.
     pub checks: u32,
-    /// Board time of the latest missed-edge detection, us (0: none).
     pub missed_at_us: u64,
-    /// The sample's age at that detection, us.
     pub missed_late_us: u64,
-    /// Waits through the task's [`CountingDelay`] since boot.
     pub delays: u32,
-    /// Of those, waits since the device first reached Ok (0 in a clean run).
     pub delays_after_start: u32,
-    /// The latest finished restart request: number << 1, bit 0 set when the device reached Ok,
-    /// clear when Failed or Absent (0: none yet; numbers start at 1).
     pub restart_outcome: u32,
-    /// The latest finished self-test (`None` before the first); the restart that follows it
-    /// publishes its outcome in `restart_outcome` under the same number.
     pub self_test: Option<SelfTestOutcome>,
-    /// Number of the latest restart request taken.
     pub restart_taken: u32,
-    /// Board time the restart request was taken, ms.
     pub restart_taken_ms: u64,
-    /// Board time the latest recovery attempt began, ms (0: none).
     pub attempt_ms: u64,
-    /// Board time of the latest failure that a recovery back-off counts from (entering
-    /// Recovering, or a failed attempt), ms.
     pub failure_ms: u64,
-    /// Board time the latest recovery attempt failed, ms (0: none).
     pub attempt_failed_ms: u64,
-    /// Transitions recorded since boot.
     pub transitions: u32,
-    /// The latest transitions: number `n` is at index `n % TRANSITIONS`.
     pub ring: [Option<Transition>; TRANSITIONS],
-    /// The adapter's fault-injection state word (0: none).
     pub inject: u32,
-    /// Board time the injection state last changed, us.
     pub inject_since_us: u64,
-    /// Verify steps taken between samples.
     pub verifies: u32,
-    /// Verify passes completed (every owned register checked once).
     pub verify_passes: u32,
-    /// Duration of the latest verify step, us.
     pub verify_last_us: u32,
-    /// Shortest verify step, us.
     pub verify_min_us: u32,
-    /// Longest verify step, us.
     pub verify_max_us: u32,
-    /// Verify steps after which a sample was already waiting (the data-ready level; no bus read).
     pub verify_pending: u32,
-    /// Intervals between two samples longer than 1.5 P, counted in Ok and Degraded.
     pub long_gaps: u32,
-    /// Of those, intervals that contained a verify step.
     pub long_gaps_after_verify: u32,
-    /// The task's latency figures (`ImuAdapter::latency`).
     pub latency: Latency,
 }
 
 impl ImuStatus {
-    /// Before the task's first step.
     pub const INITIAL: Self = Self {
         state: State::Starting,
         health: Counters {
@@ -336,8 +224,6 @@ impl ImuStatus {
     };
 }
 
-/// The cells between core 0 and one IMU task: the kick (requests and wakes), the number of the
-/// latest restart request, and the published status.
 pub struct ImuCells {
     kick: Kick,
     restart_number: AtomicU32,
@@ -346,7 +232,6 @@ pub struct ImuCells {
 }
 
 impl ImuCells {
-    /// No request, the initial status, the writer not yet taken.
     pub const fn new() -> Self {
         Self {
             kick: Kick::new(),
@@ -356,35 +241,28 @@ impl ImuCells {
         }
     }
 
-    /// Core 0: self-test request `number` (stored before the kick, which publishes it).
     pub fn request_self_test(&self, number: u32) {
         self.self_test_number.store(number, Ordering::Release);
         self.kick.kick(REQ_SELF_TEST);
     }
 
-    /// The number of the latest self-test request.
     pub fn self_test_number(&self) -> u32 {
         self.self_test_number.load(Ordering::Acquire)
     }
 
-    /// Core 0: the last sample is older than T.
     pub fn request_check(&self) {
         self.kick.kick(REQ_CHECK);
     }
 
-    /// Core 0: restart request `number` (stored before the kick, which publishes it).
     pub fn request_restart(&self, number: u32) {
         self.restart_number.store(number, Ordering::Release);
         self.kick.kick(REQ_RESTART);
     }
 
-    /// The number of the latest restart request.
     pub fn restart_number(&self) -> u32 {
         self.restart_number.load(Ordering::Acquire)
     }
 
-    /// Core 0: a consistent copy of the status, or `None` if every bounded attempt overlapped a
-    /// write (try again at the next tick).
     pub fn read(&self) -> Option<ImuStatus> {
         self.status.try_read(READ_ATTEMPTS)
     }
@@ -401,7 +279,6 @@ enum Woken {
     Kick(u8),
 }
 
-/// The edge first: if both are ready the kick's bits stay in the kick for the next wait.
 async fn edge_or_kick<F: Future<Output = ()>>(edge: F, kick: &Kick) -> Woken {
     let mut edge = pin!(edge);
     let mut bits = pin!(kick.wait());
@@ -417,7 +294,6 @@ async fn edge_or_kick<F: Future<Output = ()>>(edge: F, kick: &Kick) -> Woken {
     .await
 }
 
-/// One IMU's flight-core task: its `Health`, its adapter, its published status, its sample sink.
 pub struct ImuTask<'a, A, D, S> {
     cells: &'a ImuCells,
     writer: SeqlockWriter<'a, ImuStatus>,
@@ -441,8 +317,6 @@ pub struct ImuTask<'a, A, D, S> {
 }
 
 impl<'a, A: ImuAdapter, D: DelayNs, S: SampleSink> ImuTask<'a, A, D, S> {
-    /// The task for `cells` (`None` if their writer was taken already), with the nominal sample
-    /// period `period_us` (T = max(3 P, 10 ms)); every good sample goes to `sink` once published.
     pub fn new(
         cells: &'a ImuCells,
         adapter: A,
@@ -479,15 +353,12 @@ impl<'a, A: ImuAdapter, D: DelayNs, S: SampleSink> ImuTask<'a, A, D, S> {
         })
     }
 
-    /// The loop, forever.
     pub async fn run(mut self) -> ! {
         loop {
             self.once().await;
         }
     }
 
-    /// One step: takes the requests, carries out the machine's action, feeds the result back,
-    /// publishes, then hands a new sample to the sink.
     pub async fn once(&mut self) {
         let seq = self.seq;
         self.pending |= self.cells.kick.take();
@@ -554,7 +425,6 @@ impl<'a, A: ImuAdapter, D: DelayNs, S: SampleSink> ImuTask<'a, A, D, S> {
                 } else if self.since_step >= self.adapter.verify_every()
                     && !self.adapter.data_waiting()
                 {
-                    // A sample waiting is read first (the branch below); then the step.
                     self.since_step = 0;
                     let result = self.adapter.verify_step().await;
                     self.bump();
@@ -668,7 +538,6 @@ impl<'a, A: ImuAdapter, D: DelayNs, S: SampleSink> ImuTask<'a, A, D, S> {
         self.writer.write(self.status);
     }
 
-    /// One wait for data-ready or a kick, and what follows it.
     async fn sample(&mut self) -> Event {
         if self.take(REQ_CHECK) {
             return self.check().await;
@@ -689,8 +558,6 @@ impl<'a, A: ImuAdapter, D: DelayNs, S: SampleSink> ImuTask<'a, A, D, S> {
         }
     }
 
-    /// Core 0 thinks the task is late: one status read if the last sample (or the last status
-    /// read) is older than T.
     async fn check(&mut self) -> Event {
         self.status.checks = self.status.checks.wrapping_add(1);
         let now = (self.now_us)();
@@ -714,8 +581,6 @@ impl<'a, A: ImuAdapter, D: DelayNs, S: SampleSink> ImuTask<'a, A, D, S> {
         }
     }
 
-    /// After a start, `recover` or `restart` that returned `Ok`: one fresh sample, or a failure
-    /// when a kick finds no edge for longer than T.
     async fn fresh_sample(&mut self) -> bool {
         let begun = (self.now_us)();
         loop {
@@ -735,8 +600,6 @@ impl<'a, A: ImuAdapter, D: DelayNs, S: SampleSink> ImuTask<'a, A, D, S> {
         }
     }
 
-    /// A SELF-TEST request: the adapter's test (no sample is read meanwhile), its outcome published
-    /// under request `number`.
     async fn self_test(&mut self, number: u32) {
         let begun = (self.now_us)();
         let verdict = self.adapter.self_test(&mut self.delay).await;
@@ -750,7 +613,6 @@ impl<'a, A: ImuAdapter, D: DelayNs, S: SampleSink> ImuTask<'a, A, D, S> {
         self.publish();
     }
 
-    /// Records the duration of the verify step that began at `begun` (us).
     fn note_verify(&mut self, begun: u64) {
         let took = u32::try_from((self.now_us)().saturating_sub(begun)).unwrap_or(u32::MAX);
         let s = &mut self.status;
@@ -765,7 +627,6 @@ impl<'a, A: ImuAdapter, D: DelayNs, S: SampleSink> ImuTask<'a, A, D, S> {
         self.verified = true;
     }
 
-    /// Reads and publishes one sample.
     async fn read(&mut self) -> Event {
         let t_us = (self.now_us)();
         match self.adapter.acquire().await {
@@ -800,7 +661,6 @@ impl<'a, A: ImuAdapter, D: DelayNs, S: SampleSink> ImuTask<'a, A, D, S> {
         }
     }
 
-    /// A back-off wait through the delay, in slices; ends early on a RESTART request.
     async fn wait_until(&mut self, until_ms: u64) {
         loop {
             let now = self.now_ms();
@@ -850,32 +710,24 @@ mod tests {
         acquire_fails: bool,
         recover_ok: bool,
         restart_ok: bool,
-        /// Registers per verify pass (N) and samples per step (K).
         steps_n: u32,
         every: u32,
         step_index: u32,
         steps: u32,
-        /// The step index that answers "mismatch" (once) or a bus error (once).
         mismatch_at: Option<u32>,
         bus_error_at: Option<u32>,
         applies: u32,
-        /// The data-ready level: a sample is waiting.
         waiting: bool,
-        /// Each good acquire leaves the next sample waiting, every other time.
         toggle_waiting: bool,
         steps_while_waiting: u32,
-        /// A step longer than one period: the next sample is waiting when it returns.
         slow_step: bool,
         calls: u32,
         starts: u32,
         restarts: u32,
-        /// What the self-test answers and how long it takes (us); like the ICM-45686's test it leaves the device stopped
-        /// (no data-ready) until a start or a restart.
         self_test_verdict: Verdict,
         self_test_us: u64,
         self_tests: u32,
         stopped: bool,
-        /// Core 0's CHECK kick while the test runs.
         check_during_test: Option<&'static ImuCells>,
         status_calls: u32,
     }
@@ -1017,7 +869,6 @@ mod tests {
         }
     }
 
-    /// Advances the fake clock by the requested time.
     struct FakeDelay;
 
     impl DelayNs for FakeDelay {
@@ -1071,7 +922,6 @@ mod tests {
         (cells, task, fake)
     }
 
-    /// Polls one step once; `true` if it completed.
     fn step(task: &mut Task) -> bool {
         let mut fut = pin!(task.once());
         let mut cx = Context::from_waker(Waker::noop());
@@ -1092,7 +942,6 @@ mod tests {
         (cells, task, fake)
     }
 
-    /// The stream stops; a CHECK kick after `late_us`.
     fn late_check(cells: &ImuCells, task: &mut Task, fake: &Rc<RefCell<Fake>>, late_us: u64) {
         fake.borrow_mut().producing = false;
         advance(late_us);
@@ -1421,7 +1270,6 @@ mod tests {
 
     use fw_core::selftest::axes;
 
-    /// The action's final result is FAILED and the device came back Ok.
     fn ends_failed_with_the_device_ok(done: &ImuStatus, number: u32) {
         let outcome = done.self_test.expect("the test's outcome");
         assert_eq!(
@@ -1437,7 +1285,6 @@ mod tests {
         assert_ne!(outcome.result(true), pass.result(true));
     }
 
-    /// Self-test request `number` on a running device, stepped until the restart that follows has published its outcome, then 20 more steps. Returns the status after the outcome and at the end.
     fn self_test_run(
         cells: &ImuCells,
         task: &mut Task,

@@ -1,6 +1,3 @@
-//! Host tests of the shadow motor learner in the step (M3): nothing it computes reaches the step's outputs, the pack
-//! voltage's age and range pause it, and the Position refusal and its text.
-
 extern crate std;
 
 use super::althold_tests::{ALTITUDE, ANGLE, DT_US, TestFlight, flight, input, nav_at, report};
@@ -10,34 +7,22 @@ use core::cell::Cell;
 use std::string::String;
 use std::vec::Vec;
 
-/// eRPM of `omega` rad/s with 14 poles.
 fn erpm_of(omega: f32) -> u32 {
     (omega * 60.0 / core::f32::consts::TAU * 7.0) as u32
 }
 
-/// What the learner gets besides the flight's own inputs.
 #[derive(Clone, Copy)]
 enum Variant {
-    /// A fresh, valid pack voltage.
     Volts,
-    /// No pack voltage: the learner's own input blanked.
     Blank,
-    /// The learner not run at all.
     Off,
-    /// A pack voltage `age` us old.
     Aged(u64),
-    /// A pack voltage of this many volts, fresh.
     At(f32),
-    /// A fresh, valid pack voltage, the learner started from a saved map (M5).
     Saved,
 }
 
-/// Everything one step put out that leaves the step, as text and bytes: the StepOut, its flight records, the hands-off
-/// state and reason, the low-battery descent, the command answer and the would-fire of K.
 type Trace = Vec<(String, Vec<u8>, String)>;
 
-/// Arms, flies Angle at throttle 0.6, then Altitude, then Position on an estimate without heading, then disarms; each
-/// line's eRPM is 1.05 x the card prior's speed at the previous step's command at 15 V, 0.5 ms old.
 fn fly(variant: Variant) -> (Trace, TestFlight<'static>) {
     let h: &'static Handshake = std::boxed::Box::leak(std::boxed::Box::new(Handshake::new()));
     h.set_permit(true);
@@ -66,7 +51,6 @@ fn fly(variant: Variant) -> (Trace, TestFlight<'static>) {
     for (n, arm, thr, sw) in phases {
         for _ in 0..n {
             t += DT_US;
-            // Slow motion of the estimate so the controllers' integrators and the vertical loop are live.
             let s = t as f32 * 1e-6;
             let mut nav = nav_at(-1.0 + 0.2 * libm::sinf(0.7 * s), ALTITUDE);
             nav.velocity_ms[2] = 0.14 * libm::cosf(0.7 * s);
@@ -103,7 +87,6 @@ fn fly(variant: Variant) -> (Trace, TestFlight<'static>) {
     (trace, f)
 }
 
-/// A saved map with covered knots at 1.08 x the prior around the hover levels, as a save after a flight writes it.
 fn saved_map() -> crate::learn_store::Saved {
     use crate::learn_store::{Saved, VERSION, card_hash, half};
     let prior = motor_learn::Prior::card();
@@ -124,13 +107,11 @@ fn the_learner_never_changes_the_step() {
     let (saved, fs) = fly(Variant::Saved);
     assert!(fs.learner().unwrap().learned.iter().all(|&n| n > 1000));
     assert_ne!(fs.learner().unwrap().live_map(), fl.learner().unwrap().live_map(), "it did start elsewhere");
-    // The learner did learn in the first run, and not in the others.
     let l = fl.learner().unwrap();
     assert!(l.learned.iter().all(|&n| n > 1000), "{:?}", l.learned);
     assert!((0..4).all(|m| l.highest_covered_level(m).is_some()));
     assert_eq!(fb.learner().unwrap().learned, [0; 4]);
     assert!(fo.learner().is_none());
-    // The flight was armed, flew and disarmed.
     assert!(learning.iter().any(|(o, _, _)| o.contains("armed: true")));
     assert!(learning.last().is_some_and(|(o, _, _)| o.contains("armed: false")));
     for n in 0..learning.len() {
@@ -158,7 +139,6 @@ fn stale_or_invalid_pack_voltage_pauses_the_learner() {
 
 #[test]
 fn the_learner_uses_the_gate_command_and_counts_samples_only_on_new_erpm() {
-    // The same flight with every eRPM stamp frozen at the first: no new sample, nothing learned.
     let h: &'static Handshake = std::boxed::Box::leak(std::boxed::Box::new(Handshake::new()));
     h.set_permit(true);
     let tuning = Tuning::DEFAULT;
@@ -179,7 +159,6 @@ fn the_learner_uses_the_gate_command_and_counts_samples_only_on_new_erpm() {
     assert_eq!(f.learner().unwrap().learned, [0; 4]);
 }
 
-/// One armed, lifted step in Position (switch High) with the estimate covering `valid`; returns the POS refusal.
 fn pos_refusal_with(valid: Valid, airborne: bool) -> Option<hands_off::Refusal> {
     let h: &'static Handshake = std::boxed::Box::leak(std::boxed::Box::new(Handshake::new()));
     h.set_permit(true);
@@ -235,7 +214,6 @@ fn refusal_texts_are_edge_triggered_and_rate_limited() {
     assert!(g.due(Some(Refusal::NoHeading), 1_000 + REFUSAL_TEXT_GAP_US), "still refused after the gap");
     assert!(!g.due(Some(Refusal::NoPosition), 1_500 + REFUSAL_TEXT_GAP_US), "a new reason within the gap: not yet");
     assert!(g.due(Some(Refusal::NoPosition), 1_000 + 2 * REFUSAL_TEXT_GAP_US), "the new reason after the gap");
-    // A refusal flapping every step gives at most one text per gap.
     let mut g = RefusalText::new();
     let n = (0..8000u64)
         .filter(|k| g.due(if k % 2 == 0 { Some(Refusal::NoHeading) } else { None }, k * DT_US))
@@ -254,9 +232,6 @@ fn learn_msg_is_the_disarm_summary() {
     assert_eq!(text(learn_msg([None; 4], 0, 9.96e-6)), "LRN top -/-/-/- plat 0 KF 1.0e-5");
 }
 
-/// The low mark and the sure-lifted mark over log 358's arm transient: armed with the collective at 3.51 N, decaying
-/// linearly to 0.82 N in 1.07 s (the DMD rows 113.43-114.5), then idle for 3 s. Returns (low mark, sure-lifted mark) at
-/// the end.
 fn marks_over(collective: impl Fn(f32) -> f32, seconds: f32) -> (bool, bool) {
     let mut s = SureLifted::new();
     let mut lifted = false;
@@ -276,11 +251,9 @@ fn the_arm_transient_of_log_358_is_not_sure_lifted() {
     let (lifted, sure) = marks_over(transient, 4.0);
     assert!(lifted, "the shared low mark latches on the transient (unchanged)");
     assert!(!sure, "the sure-lifted mark does not");
-    // A take-off: the collective from idle to hover (8.97 N) in 0.5 s and held: sure-lifted 0.5 s after 3.07 N.
     let takeoff = |t: f32| (0.82 + (8.97 - 0.82) * t / 0.5).min(8.97);
     assert_eq!(marks_over(takeoff, 0.6), (true, false), "not yet");
     assert_eq!(marks_over(takeoff, 1.0), (true, true));
-    // A break below the threshold restarts the count; a disarmed step clears the mark.
     let mut s = SureLifted::new();
     for k in 0..800u64 {
         s.step(true, true, k % 300 != 299, DT_US);
@@ -296,8 +269,6 @@ fn the_arm_transient_of_log_358_is_not_sure_lifted() {
     assert!(!s.get(), "cleared at a disarmed step");
 }
 
-/// Arms at stick 0 in Position with a full estimate, the low mark forced (as log 358's arm transient set it), the
-/// learner attached and eRPM at the prior, for 3 s; returns the POS refusals seen, the samples learned and the flight.
 fn ground_after_arm(throttle: f32) -> (usize, [u32; 4]) {
     let h: &'static Handshake = std::boxed::Box::leak(std::boxed::Box::new(Handshake::new()));
     h.set_permit(true);
@@ -334,8 +305,6 @@ fn a_low_mark_set_on_the_ground_raises_no_pos_text_and_teaches_nothing() {
     let (refused, learned) = ground_after_arm(0.0);
     assert_eq!(refused, 0, "no POS refusal on the ground");
     assert_eq!(learned, [0; 4], "nothing learned on the ground");
-    // The control: the collective held up (throttle 0.6) makes the vehicle sure-lifted: refusals (no position in
-    // Altitude) and learning resume.
     let (refused, learned) = ground_after_arm(0.6);
     assert!(refused > 0);
     assert!(learned.iter().all(|&n| n > 100), "{learned:?}");

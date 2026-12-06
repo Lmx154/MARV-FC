@@ -37,6 +37,7 @@ sim-fault = []
 restart-bench = []
 
 [package.metadata.marv]
+comment-free = true
 forbidden-deps = ["embassy-time", "embassy-sync", "defmt"]
 
 [lints]

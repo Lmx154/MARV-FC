@@ -1,6 +1,3 @@
-//! Host tests of the low-battery descent at the step level: with the request off.
-//! reached) every output is bit for bit what it was.
-
 extern crate std;
 
 use super::althold_tests::{ALTITUDE, ANGLE, DT_US, TestFlight, flight, input, nav_at, step_rc};
@@ -9,7 +6,6 @@ use core::cell::Cell;
 use std::string::String;
 use std::vec::Vec;
 
-/// Everything Position needs.
 const POSITION: Valid = Valid {
     heading: true,
     velocity_ne: true,
@@ -17,14 +13,12 @@ const POSITION: Valid = Valid {
     ..ALTITUDE
 };
 
-/// A handshake of its own per scenario, with the permit set.
 fn handshake() -> &'static Handshake {
     let h: &'static Handshake = std::boxed::Box::leak(std::boxed::Box::new(Handshake::new()));
     h.set_permit(true);
     h
 }
 
-/// Arms with the switch cycle at `switch6` and the throttle floor; returns the time.
 fn arm(f: &mut TestFlight, t: &mut u64, switch6: Switch3) {
     for on in [false, true] {
         *t += DT_US;
@@ -41,8 +35,6 @@ fn descent_target(out: &StepOut) -> (f32, f32) {
     }
 }
 
-/// A scripted flight: arm in Angle, then the mode switch through Low, Middle, High, Low with the throttle stick moving
-/// and the estimate covering, then not covering Altitude.
 fn script(call: impl Fn(&mut TestFlight, usize)) -> Vec<String> {
     let tuning = Tuning::DEFAULT;
     let cell = Cell::new(nav_at(-2.0, POSITION));
@@ -69,8 +61,6 @@ fn script(call: impl Fn(&mut TestFlight, usize)) -> Vec<String> {
     log
 }
 
-/// B-I2: with the request never made, or made false at every step, the whole `StepOut` of a scripted flight.
-/// setpoints, demands, allocations, motor command) is the same, step by step.
 #[test]
 fn action_0_is_bit_identical_whether_the_request_is_never_made_or_false() {
     let never = script(|_, _| {});
@@ -98,8 +88,6 @@ fn the_request_does_nothing_while_disarmed() {
     }
 }
 
-/// Armed in Angle with Altitude covered: the descent makes the effective mode Altitude, the throttle stick reads 0.0
-/// (F2's descent speed) whatever the stick is, and the target runs down within the lead cap.
 #[test]
 fn the_descent_lifts_angle_to_altitude_and_reads_the_throttle_stick_as_zero() {
     let tuning = Tuning::DEFAULT;
@@ -137,7 +125,6 @@ fn the_descent_lifts_angle_to_altitude_and_reads_the_throttle_stick_as_zero() {
     }
 }
 
-/// Selected Altitude behaves the same; selected Position stays Position (airborne) with its height descending.
 #[test]
 fn altitude_and_position_selected_descend_through_their_own_vertical_loop() {
     let tuning = Tuning::DEFAULT;
@@ -165,8 +152,6 @@ fn altitude_and_position_selected_descend_through_their_own_vertical_loop() {
     }
 }
 
-/// Uncovered twin: no height estimate means Angle with the pilot's throttle, exactly the outputs of a flight with no
-/// request, and the state says so (core 0 raises "no height estimate: land now")
 #[test]
 fn without_a_height_estimate_the_pilot_keeps_angle_and_the_throttle() {
     let tuning = Tuning::DEFAULT;
@@ -193,8 +178,6 @@ fn without_a_height_estimate_the_pilot_keeps_angle_and_the_throttle() {
     assert!(states.iter().all(|s| *s == BattDescent::NoHeight));
 }
 
-/// Any change of the mode switch cancels the descent until disarm; the pilot has the sticks back; a new arming starts
-/// it again while the request stands.
 #[test]
 fn a_change_of_the_mode_switch_cancels_until_disarm() {
     let tuning = Tuning::DEFAULT;
@@ -242,8 +225,6 @@ fn a_change_of_the_mode_switch_cancels_until_disarm() {
     assert_eq!(f.batt_descent(), BattDescent::Descending);
 }
 
-/// A request that is already true when the arming step runs.
-/// not cleared the byte) starts nothing and so wipes no cancel.
 #[test]
 fn a_request_standing_across_a_quick_rearm_starts_nothing_until_a_new_edge() {
     let tuning = Tuning::DEFAULT;
@@ -284,8 +265,6 @@ fn a_request_standing_across_a_quick_rearm_starts_nothing_until_a_new_edge() {
     assert_eq!(f.batt_descent(), BattDescent::Descending);
 }
 
-/// The first report and a report that repeats the switch are no change; a switch change BEFORE the request is no
-/// cancel.
 #[test]
 fn only_a_change_while_the_descent_is_asked_for_cancels() {
     let tuning = Tuning::DEFAULT;
@@ -307,8 +286,6 @@ fn only_a_change_while_the_descent_is_asked_for_cancels() {
     }
 }
 
-/// B-I1, B-I5: 60 s armed with the descent in force and the vehicle not following: still armed, the motors still spin
-/// (never a Stop, never a thrust cut: the collective is the controller's, at or above the idle floor)
 #[test]
 fn sixty_seconds_armed_critical_stays_armed_and_rc_loss_and_the_arm_switch_still_win() {
     let tuning = Tuning::DEFAULT;

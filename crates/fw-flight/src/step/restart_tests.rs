@@ -1,6 +1,3 @@
-//! Host tests of the in-air restart at the step level: after an arm-switch STOP in the air, the arm switch back ON
-//! within `RESTART_WINDOW_US` while IMU1 reads free fall arms with any throttle and lean.
-
 extern crate std;
 
 use super::althold_tests::{ALTITUDE, ANGLE, DT_US, TestFlight, flight, input, nav_at};
@@ -11,13 +8,10 @@ use core::cell::Cell;
 use fw_core::rc::RcSource;
 use std::vec::Vec;
 
-/// Level and at rest (or at hover): 1 g up in the body frame.
 const REST: [f32; 3] = [0.0, 0.0, -GRAVITY_MSS];
 
-/// Altitude covered (Position not: no NE velocity, no heading), the NE position valid so home can latch.
 const NE_ALTITUDE: Valid = Valid { position_ne: true, ..ALTITUDE };
 
-/// Log 346's STOP height, m above take-off (down negative)
 const STOP_D: f32 = -7.3;
 
 fn handshake() -> &'static Handshake {
@@ -26,13 +20,11 @@ fn handshake() -> &'static Handshake {
     h
 }
 
-/// The free fall of log 346 after the STOP: |f| in its 0.3 to 1.6 m/s^2 band, mostly along body z.
 fn band(k: u64) -> [f32; 3] {
     let frac = (k as f32 * 0.618_034) % 1.0;
     [0.05, 0.0, -(0.3 + 1.3 * frac)]
 }
 
-/// |f| a fixed fraction of g along body z.
 fn g_frac(x: f32) -> [f32; 3] {
     [0.0, 0.0, -x * GRAVITY_MSS]
 }
@@ -48,21 +40,18 @@ struct Rig {
 }
 
 impl Rig {
-    /// Disarmed on the ground; a MAVLink flight for receiver reports.
     fn new(source: RcSource, switch6: Switch3, valid: Valid) -> Rig {
         let cell: &'static Cell<NavState> = std::boxed::Box::leak(std::boxed::Box::new(Cell::new(nav_at(0.0, valid))));
         let f = flight(cell, handshake(), &Tuning::DEFAULT);
         Rig { f, cell, t: 1_000_000, source, mission: false, switch6, valid }
     }
 
-    /// The estimate: level at `down_m`, `v_d` m/s down, with the rig's coverage.
     fn nav(&self, down_m: f32, v_d: f32) {
         let mut n = nav_at(down_m, self.valid);
         n.velocity_ms[2] = v_d;
         self.cell.set(n);
     }
 
-    /// One step at `t` with IMU1's specific force `f_ms2` and, when `arm` is `Some`, a report.
     fn step_at(&mut self, t: u64, arm: Option<bool>, throttle: f32, f_ms2: [f32; 3]) -> StepOut {
         self.t = t;
         let rc = arm.map(|arm| RcSample {
@@ -82,8 +71,6 @@ impl Rig {
         self.step_at(self.t + DT_US, arm, throttle, f_ms2)
     }
 
-    /// Armed with the switch cycle, then 2 s at hover at `STOP_D`.
-    /// step so that step reads it as the flight left it); a report every 8th step (10 ms)
     fn hover(&mut self) {
         self.nav(STOP_D, 0.0);
         self.step(Some(false), 0.0, REST);
@@ -98,7 +85,6 @@ impl Rig {
         assert_eq!(self.f.hands_off_state(), State::Pilot);
     }
 
-    /// The arm switch OFF at hover (IMU1 still reads hover): the STOP step's time.
     fn stop(&mut self) -> u64 {
         let o = self.step(Some(false), 0.6, REST);
         assert!(!o.armed && o.motors.throttles().is_none(), "the STOP stops the motors");
@@ -106,8 +92,6 @@ impl Rig {
         self.t
     }
 
-    /// `n` steps falling from `stop` (the estimate's height and v_D in free fall), the switch OFF in a report every 10
-    /// ms at `throttle`, IMU1 reading `f(steps since the STOP)`.
     fn fall(&mut self, stop: u64, n: u64, throttle: f32, f: impl Fn(u64) -> [f32; 3]) -> Vec<(u64, FallNote)> {
         let mut notes = Vec::new();
         for _ in 0..n {
@@ -128,28 +112,22 @@ impl Rig {
         self.nav(STOP_D + 0.5 * GRAVITY_MSS * s * s, GRAVITY_MSS * s);
     }
 
-    /// The switch ON at `t` with `throttle` and IMU1 reading `f_ms2`.
     fn on_at(&mut self, stop: u64, t: u64, throttle: f32, f_ms2: [f32; 3]) -> StepOut {
         self.fall_nav(stop, t);
         self.step_at(t, Some(true), throttle, f_ms2)
     }
 }
 
-/// The edge step's time at `ms` after the STOP.
 fn after(stop: u64, ms: u64) -> u64 {
     stop + ms * 1_000
 }
 
-/// The first step after the STOP past `FALL_SETTLE_US` (the first that can set the latch)
 const SETTLED: u64 = FALL_SETTLE_US / DT_US + 1;
 
-/// Steps between the STOP and an edge at `ms` (exclusive)
 fn steps_to(ms: u64) -> u64 {
     ms * 1_000 / DT_US - 1
 }
 
-/// Log 346 (2026-11-25, 621.167 s): a MAVLink flight hovering at 7.3 m, the arm switch OFF with the mission switch OFF
-/// (STOP "arm-ms-off"), free fall with |f| in the log's 0.3 to 1.6 m/s^2 band.
 #[test]
 fn log_346_trace_restarts_at_0_63_s_into_altitude_with_no_home() {
     for switch6 in [Switch3::Low, Switch3::High] {
@@ -181,8 +159,6 @@ fn log_346_trace_restarts_at_0_63_s_into_altitude_with_no_home() {
     }
 }
 
-/// The restart's Altitude needs the estimate to cover it (Angle otherwise), lasts for that arming, and a change of the
-/// mode switch cancels it until disarm (the low-battery descent's pattern)
 #[test]
 fn the_restart_altitude_needs_coverage_and_a_mode_switch_change_cancels_it() {
     let mut r = Rig::new(RcSource::Crsf, Switch3::Low, ANGLE);
@@ -213,8 +189,6 @@ fn the_restart_altitude_needs_coverage_and_a_mode_switch_change_cancels_it() {
     }
 }
 
-/// Negative control: a STOP on the ground (landed: the airborne latch clear, ever airborne, TD held) is "FALL off
-/// ground"; free fall after it (the vehicle dropped) and the switch ON at 0.74 is refused "thr" as today.
 #[test]
 fn a_ground_stop_then_free_fall_is_refused() {
     let mut r = Rig::new(RcSource::Crsf, Switch3::Low, ALTITUDE);
@@ -240,8 +214,6 @@ fn a_ground_stop_then_free_fall_is_refused() {
     assert_eq!(r.f.arm_note(), Some(ArmNote::Refused(Refusal::Thr)));
 }
 
-/// Negative control: after the latch is set, one sample at 0.26 g (an impact) clears it for good: low samples after it
-/// and the switch ON are refused "thr".
 #[test]
 fn one_sample_at_or_above_0_25_g_after_the_latch_clears_it_for_good() {
     for (at, bump, restarts) in [(200u64, 0.26f32, false), (200, 0.24, true), (SETTLED - 1, 0.26, true)] {
@@ -261,8 +233,6 @@ fn one_sample_at_or_above_0_25_g_after_the_latch_clears_it_for_good() {
     }
 }
 
-/// Negative control: the window is 5 s from the STOP: an edge at 5.000 s restarts, at 5.001 s it is refused "thr".
-/// the first sample past 5 s logged "FALL off late")
 #[test]
 fn the_restart_window_ends_5_s_after_the_stop() {
     assert_eq!(RESTART_WINDOW_US, 5_000_000);
@@ -285,8 +255,6 @@ fn the_restart_window_ends_5_s_after_the_stop() {
     }
 }
 
-/// Negative control: a non-finite IMU1 sample after the latch is set clears it for good ("FALL off f"); the edge later
-/// is refused "thr".
 #[test]
 fn a_non_finite_sample_clears_the_latch_for_good() {
     let mut r = Rig::new(RcSource::Crsf, Switch3::Low, ALTITUDE);
@@ -299,8 +267,6 @@ fn a_non_finite_sample_clears_the_latch_for_good() {
     assert_eq!(r.f.arm_note(), Some(ArmNote::Refused(Refusal::Thr)));
 }
 
-/// Negative control: with the latch true, no tilt on the edge step is refused "tilt"; the cycle is cleared, and a new
-/// cycle with tilt back restarts (the window and the latch are still in force)
 #[test]
 fn no_tilt_on_the_edge_is_refused_and_a_new_cycle_restarts() {
     let mut r = Rig::new(RcSource::Crsf, Switch3::Low, ALTITUDE);
@@ -322,7 +288,6 @@ fn no_tilt_on_the_edge_is_refused_and_a_new_cycle_restarts() {
     assert!(matches!(r.f.arm_note(), Some(ArmNote::Restart { t_ms: 660, .. })));
 }
 
-/// Negative control: a receiver report with the mission switch ON never arms, the restart included ("ms")
 #[test]
 fn a_receiver_report_with_the_mission_switch_on_is_refused() {
     let mut r = Rig::new(RcSource::Receiver, Switch3::High, ALTITUDE);
@@ -336,8 +301,6 @@ fn a_receiver_report_with_the_mission_switch_on_is_refused() {
     assert_eq!(r.f.arm_note(), Some(ArmNote::Refused(Refusal::Ms)));
 }
 
-/// Log 346's raw IMU1 samples (testdata/log346_imu1.csv, 621.160 to 621.900 s), replayed through the step on the log's
-/// times after a hover: the STOP at 621.167991 (arm-ms-off)
 fn raw_346(switch6: Switch3, settle_off: bool) -> (StepOut, Vec<(u64, FallNote)>, Rig, u64) {
     const STOP_T: u64 = 621_167_991;
     const EDGE_T: u64 = 621_797_555;
@@ -376,8 +339,6 @@ fn raw_346(switch6: Switch3, settle_off: bool) -> (StepOut, Vec<(u64, FallNote)>
     (edge.expect("the edge step"), notes, r, stop)
 }
 
-/// Acceptance (with `FALL_SETTLE_US`): log 346's raw samples restart at the arm-ON of 621.7976 with "ARM fall t=629
-/// thr=74".
 #[test]
 fn raw_log_346_replay_restarts() {
     for switch6 in [Switch3::Low, Switch3::High] {
@@ -402,8 +363,6 @@ fn raw_log_346_replay_restarts() {
     assert_eq!(r.f.arm_note(), Some(ArmNote::Refused(Refusal::Thr)));
 }
 
-/// A re-arm with the throttle low while falling is a restart arming too (the latch set): "ARM fall", Altitude for an
-/// Angle selection (throttle 0.05: the stick's bottom, a controlled descent, not idle) and no home.
 #[test]
 fn a_low_throttle_rearm_while_falling_is_a_restart_arming() {
     let mut r = Rig::new(RcSource::Crsf, Switch3::Low, NE_ALTITUDE);
@@ -421,8 +380,6 @@ fn a_low_throttle_rearm_while_falling_is_a_restart_arming() {
     }
 }
 
-/// Negative control: throttle 0.74 with no in-air STOP (never armed, IMU1 reading free fall) is refused "thr" as
-/// today.
 #[test]
 fn throttle_high_without_an_in_air_stop_is_refused() {
     let mut r = Rig::new(RcSource::Crsf, Switch3::Low, ALTITUDE);
@@ -435,7 +392,6 @@ fn throttle_high_without_an_in_air_stop_is_refused() {
     assert_eq!(r.f.fall_note(), None);
 }
 
-/// The MSG texts: "ARM no <token>", "ARM fall t=<ms> f=<x100> thr=<x100>", "FALL on", "FALL off <token>", NUL padded.
 #[test]
 fn restart_msg_texts() {
     let text = |m: &[u8]| std::string::String::from_utf8(m.iter().copied().take_while(|&b| b != 0).collect()).unwrap();

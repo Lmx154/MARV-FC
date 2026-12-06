@@ -1,49 +1,27 @@
-//! The attitude estimator: Mahony's complementary filter on IMU1, Betaflight's form, no integral term.
-//! The accelerometer is low-passed (PT1, `Tuning::ins_accel_lpf_hz`)
-//! before anything is decided on it: the 0.9 g to 1.1 g window and the direction both come from the filtered
-//! vector, never from a raw sample. q is body to NED, Hamilton, [w, x, y, z]; gyro rad/s and specific
-//! force m/s^2, both FRD. Tilt only: no heading, velocity or position.
-
 use crate::gnc::{Estimator, NavState, Sensors, Valid};
 use crate::quat::{cross, down_in_body, mul, normalise, pt1};
 use crate::tuning::Tuning;
 use fw_core::calib::GRAVITY_MSS;
 
-/// Correction gain while armed, 1/s: Betaflight's 2500/10000.
 pub const KP_ARMED: f32 = 0.25;
-/// Correction gain while disarmed, 1/s: Betaflight's x10.
 pub const KP_DISARMED: f32 = 2.5;
-/// The filtered accelerometer is used only from this |f|, in g (Betaflight and PX4).
 pub const ACCEL_MIN_G: f32 = 0.9;
-/// ... up to this |f|, in g.
 pub const ACCEL_MAX_G: f32 = 1.1;
-/// Longest time step, us: four IMU periods; a longer gap is an IMU fault. The controller uses it
-/// too.
 pub const DT_MAX_US: u64 = 5_000;
 
-/// Mahony's filter. Before the first accepted accelerometer sample the attitude is the identity and not valid.
 #[derive(Clone, Copy, Debug)]
 pub struct Mahony {
-    /// Body to NED, [w, x, y, z], unit length, w >= 0.
     q: [f32; 4],
-    /// The gyro after the PT1, rad/s, FRD.
     rates: [f32; 3],
-    /// The previous sample's `t_us`; `None` before the first sample.
     t_prev_us: Option<u64>,
-    /// Set by the first accepted accelerometer sample with d_z > 0; never cleared.
     tilt: bool,
-    /// The gate's state after the previous step: selects the correction gain.
     armed: bool,
-    /// The accelerometer after the PT1, m/s^2, FRD: the window and the direction use it.
     accel_lpf: [f32; 3],
-    /// Gyro PT1 cut-off, Hz (INS_GYRO_LPF).
     gyro_lpf_hz: f32,
-    /// Accelerometer PT1 cut-off, Hz (`Tuning::ins_accel_lpf_hz`).
     accel_lpf_hz: f32,
 }
 
 impl Mahony {
-    /// Disarmed, no sample seen. Takes the gyro and accelerometer filter cut-offs, Hz, from `tuning`.
     pub fn new(tuning: &Tuning) -> Self {
         Mahony {
             q: [1.0, 0.0, 0.0, 0.0],
@@ -64,7 +42,6 @@ impl Estimator for Mahony {
         let t_us = imu.t_us;
         let omega = imu.reading.gyro_rads;
         let f = imu.reading.accel_ms2;
-        // dt in s, capped; 0 on the first sample.
         let dt = match self.t_prev_us {
             Some(prev) => t_us.saturating_sub(prev).min(DT_MAX_US) as f32 * 1e-6,
             None => 0.0,
@@ -98,14 +75,12 @@ impl Estimator for Mahony {
         let d_meas = fl.map(|v| -v / norm);
 
         if !self.tilt {
-            // Initialisation: the shortest rotation from d_meas to NED down, no yaw.
             let [dx, dy, dz] = d_meas;
             if accepted && dz > 0.0 {
                 self.q = normalise([1.0 + dz, dy, -dx, 0.0]);
                 self.tilt = true;
             }
         } else {
-            // Correction e = d_meas x d_est, then q <- q + 0.5 dt q (x) [0, omega_c].
             let e = if accepted {
                 cross(d_meas, down_in_body(self.q))
             } else {
@@ -152,7 +127,6 @@ mod tests {
     use super::*;
     use crate::imu::{ImuReading, ImuSample};
 
-    /// IMU period, us: 800 Hz.
     const PERIOD_US: u64 = 1_250;
 
     fn sensors(t_us: u64, gyro_rads: [f32; 3], accel_ms2: [f32; 3]) -> Sensors {
@@ -174,13 +148,11 @@ mod tests {
         }
     }
 
-    /// Z-Y-X roll, rad, on the host with std.
     fn roll(q: [f32; 4]) -> f32 {
         let [w, x, y, z] = q;
         (2.0 * (w * x + y * z)).atan2(1.0 - 2.0 * (x * x + y * y))
     }
 
-    /// The angle between two attitudes of the same hemisphere, rad (twice the length of the quaternions' difference).
     fn angle(a: [f32; 4], b: [f32; 4]) -> f32 {
         2.0 * a
             .iter()
@@ -282,14 +254,11 @@ mod tests {
         );
     }
 
-    /// Pitch, rad: sin(pitch) = 2 (w y - z x).
     fn pitch(q: [f32; 4]) -> f32 {
         let [w, x, y, z] = q;
         (2.0 * (w * y - z * x)).asin()
     }
 
-    /// One record of `ground-run-20261120.bin`: a recorded ground run, IMU1, the motors spinning up with the vehicle on
-    /// the ground.
     const RECORD_BYTES: usize = 33;
     const GROUND_RUN: &[u8] = include_bytes!("../testdata/ground-run-20261120.bin");
 

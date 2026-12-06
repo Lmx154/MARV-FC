@@ -1,11 +1,7 @@
-//! The flight step's side of the station's flight commands (`fw_core::flight_cmd`): mailbox request byte to state-machine
-//! command, and the answer back as the mailbox answer byte and the COMMAND_ACK result and `result_param2`.
-
 use fw_core::flight_cmd::{ACCEPTED, FlightCommand, Mailbox, request_of};
 
 use crate::hands_off::{Command, CommandResult, Link, StationCommand};
 
-/// The state machine's command for a mailbox request byte; `None` for a byte that is not one.
 pub fn command_of(byte: u8) -> Option<StationCommand> {
     let (c, radio) = request_of(byte)?;
     Some(StationCommand {
@@ -20,8 +16,6 @@ pub fn command_of(byte: u8) -> Option<StationCommand> {
     })
 }
 
-/// The mailbox's answer byte: [`ACCEPTED`], or the reason code (`DenyReason::code`); `None` (a step that gave no
-/// answer) is code 0, unknown.
 pub fn answer_byte(result: Option<CommandResult>) -> u8 {
     match result {
         Some(CommandResult::Accepted) => ACCEPTED,
@@ -30,17 +24,14 @@ pub fn answer_byte(result: Option<CommandResult>) -> u8 {
     }
 }
 
-/// The COMMAND_ACK of an answer byte: (ACCEPTED, 0) or (DENIED, the reason code in `result_param2`).
 pub fn ack_of(byte: u8) -> (bool, i32) {
     if byte == ACCEPTED { (true, 0) } else { (false, i32::from(byte)) }
 }
 
-/// The state machine's plan id of a plan id from core 0; 0 is the empty list, so no list.
 pub fn plan_id_of(plan_id: u32) -> Option<u32> {
     (plan_id != 0).then_some(plan_id)
 }
 
-/// The two calls around `Flight::step`: before, the waiting request if any; a byte that is no command is answered code 0 at once.
 pub fn take(mailbox: &Mailbox) -> Option<(u32, StationCommand)> {
     let (seq, byte) = mailbox.take()?;
     match command_of(byte) {
@@ -52,7 +43,6 @@ pub fn take(mailbox: &Mailbox) -> Option<(u32, StationCommand)> {
     }
 }
 
-/// After the step that had request `seq`: its answer, tagged with `seq`.
 pub fn answer(mailbox: &Mailbox, seq: u32, result: Option<CommandResult>) {
     mailbox.answer(seq, answer_byte(result));
 }

@@ -1,5 +1,3 @@
-//! Flight-core (core 1) tasks of the MARV V2 firmware: liveness, the IMU device loop, ESC telemetry, the flight step and its parts.
-//! No dependency on `embassy-time`, `embassy-sync` or `defmt`.
 #![no_std]
 #![forbid(unsafe_code)]
 #![cfg_attr(
@@ -32,7 +30,6 @@ mod quat;
 pub mod step;
 pub mod tuning;
 
-/// The flight core's liveness answer (`fbeat`): waits on `kick`, then copies `ping` into `pong`, forever.
 pub async fn liveness(kick: &Kick, ping: &AtomicU32, pong: &AtomicU32) -> ! {
     loop {
         kick.wait().await;
@@ -40,8 +37,6 @@ pub async fn liveness(kick: &Kick, ping: &AtomicU32, pong: &AtomicU32) -> ! {
     }
 }
 
-/// Runs `fut`, storing `id` into `running` each time the executor polls it, that is each time the task resumes after an
-/// await: the watchdog's record of the task that ran last.
 pub async fn tagged<F: Future>(running: &AtomicU8, id: u8, fut: F) -> F::Output {
     let mut fut = pin!(fut);
     poll_fn(|cx| {

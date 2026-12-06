@@ -1,20 +1,13 @@
-//! The RPM notch of the rate loop: per axis a bank of `LINES` x `HARMONICS` RBJ notch biquads (direct form I, f32)
-//! whose centres follow the rotors' frequencies. Each stage is the mix y = x + w (notch(x) - x) with the Betaflight
-//! weight rule, stages in series (harmonic outer, line inner); each stage's state holds its own input and unweighted
-//! output. The coefficients are the same for the three axes, so they are made once per step (`Notch::set_rotor_hz`).
 
 use crate::tuning::Tuning;
 use fw_core::esc::LINES;
 
-/// The most harmonics per line: the multiple-angle identities of `multiple` stop at the third.
 pub const HARMONICS: usize = 3;
 
-/// A frequency that may centre a notch: finite and above 0 (no eRPM, eRPM 0 are "no usable value").
 pub fn usable(f1_hz: Option<f32>) -> Option<f32> {
     f1_hz.filter(|f| f.is_finite() && *f > 0.0)
 }
 
-/// One stage's coefficients: b0 (= b2), b1 (= a1) and a2 of the normalised RBJ notch, and the weight of the mix.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Coef {
     pub(crate) b0: f32,
@@ -23,8 +16,6 @@ pub(crate) struct Coef {
     pub(crate) w: f32,
 }
 
-/// The RBJ notch for a centre with sine `sin_w` and cosine `cos_w` of 2 pi f / fs: alpha = sin / (2 q), b = [1, -2 cos, 1]
-/// / (1 + alpha), a = [1, -2 cos / (1 + alpha), (1 - alpha) / (1 + alpha)]; weight `w`.
 pub(crate) fn coef(sin_w: f32, cos_w: f32, q: f32, w: f32) -> Coef {
     let alpha = sin_w / (2.0 * q);
     let inv = 1.0 / (1.0 + alpha);
@@ -36,7 +27,6 @@ pub(crate) fn coef(sin_w: f32, cos_w: f32, q: f32, w: f32) -> Coef {
     }
 }
 
-/// Sine and cosine of `h` times the angle whose sine and cosine are `s` and `c`, for h = 1, 2, 3.
 fn multiple(s: f32, c: f32, h: usize) -> (f32, f32) {
     match h {
         1 => (s, c),
@@ -45,7 +35,6 @@ fn multiple(s: f32, c: f32, h: usize) -> (f32, f32) {
     }
 }
 
-/// One stage's memory: its last two inputs and its last two (unweighted) outputs.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Delay {
     x1: f32,
@@ -63,7 +52,6 @@ impl Delay {
     };
 }
 
-/// One axis: the memory of every line and harmonic.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Bank {
     delay: [[Delay; LINES]; HARMONICS],
@@ -74,7 +62,6 @@ impl Bank {
         delay: [[Delay::ZERO; LINES]; HARMONICS],
     };
 
-    /// `x` through the first `harmonics` rows of stages; `seed` starts each stage's memory at its own input. A stage of weight 0 passes its input untouched (a true bypass) but still runs, so its memory is current.
     fn apply(
         &mut self,
         x: f32,
@@ -107,32 +94,22 @@ impl Bank {
     }
 }
 
-/// The notch of the three rate axes.
 #[derive(Clone, Copy, Debug)]
 pub struct Notch {
-    /// Harmonics in use, 1 to `HARMONICS`.
     harmonics: usize,
     q: f32,
     min_hz: f32,
     fade_hz: f32,
-    /// Highest centre, Hz: `notch_max_fs` x the sample rate.
     max_hz: f32,
-    /// 2 pi / the sample rate, rad per Hz.
     rad_per_hz: f32,
-    /// Sine and cosine of the angle of the lowest and of the highest centre.
     lo_trig: (f32, f32),
     hi_trig: (f32, f32),
-    /// The coefficients by harmonic, then line.
     coefs: [[Coef; LINES]; HARMONICS],
-    /// Roll, pitch, yaw.
     banks: [Bank; 3],
-    /// The memory has been started by a sample since the last reset.
     seeded: bool,
 }
 
 impl Notch {
-    /// A notch for a sample rate of `fs_hz` (the configured IMU1 rate), the constants from `tuning`. Every weight is 0 and
-    /// every centre is the lowest one.
     pub fn new(tuning: &Tuning, fs_hz: f32) -> Self {
         let rad_per_hz = core::f32::consts::TAU / fs_hz;
         let max_hz = tuning.notch_max_fs * fs_hz;
@@ -155,8 +132,6 @@ impl Notch {
         n
     }
 
-    /// The memory and the centres go back to the state of `new`: no weight, every centre the lowest, the next sample
-    /// starts the memory.
     pub fn reset(&mut self) {
         let (s, c) = self.lo_trig;
         self.coefs = [[coef(s, c, self.q, 0.0); LINES]; HARMONICS];
@@ -164,13 +139,10 @@ impl Notch {
         self.seeded = false;
     }
 
-    /// The rotor frequencies f1, Hz, by DShot line, for the next `apply`. Harmonic h of a line has the centre
-    /// clamp(h f1, `notch_min_hz`, `notch_max_fs` fs) and the weight clamp((h f1 - `notch_min_hz`) / `notch_fade_hz`, 0, 1).
     pub fn set_rotor_hz(&mut self, f1_hz: [Option<f32>; LINES]) {
         let mut line = [(None, (0.0, 0.0)); LINES];
         for (l, f) in line.iter_mut().zip(f1_hz) {
             if let Some(f) = usable(f) {
-                // Above the highest centre every harmonic is clamped, so the angle is not needed.
                 let angle = if f < self.max_hz {
                     (libm::sinf(self.rad_per_hz * f), libm::cosf(self.rad_per_hz * f))
                 } else {
@@ -200,7 +172,6 @@ impl Notch {
         }
     }
 
-    /// The rates, rad/s, through every stage of their axis.
     pub fn apply(&mut self, rates_rads: [f32; 3]) -> [f32; 3] {
         let seed = !self.seeded;
         self.seeded = true;
@@ -222,8 +193,6 @@ mod tests {
         Notch::new(&Tuning::DEFAULT, FS)
     }
 
-    /// The RBJ notch's magnitude from its definition, in f64: with c = cos w - cos w0, |H| = |c| / sqrt(c^2 + (alpha sin
-    /// w)^2).
     fn rbj_magnitude(f_hz: f64, centre_hz: f64, q: f64) -> f64 {
         let (w, w0) = (
             core::f64::consts::TAU * f_hz / f64::from(FS),
@@ -234,7 +203,6 @@ mod tests {
         c.abs() / (c * c + (alpha * w.sin()).powi(2)).sqrt()
     }
 
-    /// The magnitude of the transfer function of `c` (b0, b1, b0 over 1, b1, a2) at `f_hz`, in f64.
     fn coef_magnitude(c: &Coef, f_hz: f64) -> f64 {
         let w = core::f64::consts::TAU * f_hz / f64::from(FS);
         let z = |k: f64| (libm::cos(k * w), -libm::sin(k * w));
@@ -259,8 +227,6 @@ mod tests {
         assert!((coef_magnitude(&c, 0.0) - 1.0).abs() < 1e-6);
     }
 
-    /// Steady-state amplitude of a unit sine of `f_hz` (a multiple of 0.5 Hz) through the filter, measured in the time
-    /// domain: the rms over the last 1600 samples, a whole number of cycles, times sqrt 2.
     fn gain(n: &mut Notch, f_hz: f32) -> f32 {
         let mut sum = 0.0_f64;
         for i in 0..3200 {

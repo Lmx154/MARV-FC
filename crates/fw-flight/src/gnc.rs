@@ -1,62 +1,38 @@
-//! The three seams of the flight code and their types: [`Estimator`], [`Controller`], [`Allocator`].
-//! Frames, units and signs are NED, FRD, down positive.
-
 use crate::imu::ImuSample;
 use crate::tuning::Gains;
 use fw_core::esc::LINES;
 use fw_core::sample::{BaroSample, GnssSample, MagSample};
 
-/// What is new since the previous step, for the estimator.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Sensors {
-    /// IMU1 (ICM-45686), the primary.
     pub imu1: ImuSample,
-    /// IMU2 (LSM6DSK320X), the newest since the last step; it is not phase-locked to IMU1.
     pub imu2: Option<ImuSample>,
-    /// Barometer.
     pub baro: Option<BaroSample>,
-    /// Compass.
     pub mag: Option<MagSample>,
-    /// GNSS.
     pub gnss: Option<GnssSample>,
-    /// Reserved for the companion computer's pose and velocity (SLAM). Always `None`; nothing builds it.
     pub external: Option<ExternalNavSample>,
 }
 
-/// Reserved, not built: one external measurement, valid at board time `t_us`, in the flight code's NED frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ExternalNavSample {
-    /// Board time, us.
     pub t_us: u64,
-    /// NED, m, from the origin; NED, m/s; body to NED [w, x, y, z], w >= 0.
     pub position_m: [f32; 3],
-    /// NED, m/s.
     pub velocity_ms: [f32; 3],
-    /// Body to NED [w, x, y, z], w >= 0.
     pub attitude: [f32; 4],
 }
 
-/// Which `NavState` fields may be used. A field whose flag is false holds a finite value that means nothing.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Valid {
-    /// Roll and pitch of `attitude`.
     pub tilt: bool,
-    /// The yaw of `attitude` is referenced to true north (false: relative yaw).
     pub heading: bool,
-    /// `rates_rads`.
     pub rates: bool,
-    /// North and east of `velocity_ms`.
     pub velocity_ne: bool,
-    /// Down of `velocity_ms`.
     pub velocity_d: bool,
-    /// North and east of `position_m`.
     pub position_ne: bool,
-    /// Down from the origin's altitude. A barometer-only height sets this flag alone.
     pub position_d: bool,
 }
 
 impl Valid {
-    /// No field may be used.
     pub const NONE: Valid = Valid {
         tilt: false,
         heading: false,
@@ -67,7 +43,6 @@ impl Valid {
         position_d: false,
     };
 
-    /// True when every flag set in `need` is also set in `self`.
     pub fn covers(&self, need: &Valid) -> bool {
         (self.tilt || !need.tilt)
             && (self.heading || !need.heading)
@@ -79,67 +54,42 @@ impl Valid {
     }
 }
 
-/// One standard deviation per validity group (PX4's eph, epv, evh, evv, plus tilt and heading). The full covariance
-/// stays inside the estimator.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NavSigma {
-    /// Tilt, rad.
     pub tilt_rad: f32,
-    /// Heading, rad.
     pub heading_rad: f32,
-    /// North-east velocity, m/s.
     pub velocity_ne_ms: f32,
-    /// Down velocity, m/s.
     pub velocity_d_ms: f32,
-    /// North-east position, m.
     pub position_ne_m: f32,
-    /// Down position, m.
     pub position_d_m: f32,
 }
 
-/// The estimator's state for one step.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NavState {
-    /// Board time the estimate refers to, us: the step time.
     pub t_us: u64,
-    /// Body to NED, Hamilton, [w, x, y, z], unit length, w >= 0.
     pub attitude: [f32; 4],
-    /// Body rates, rad/s, FRD, bias removed, filtered as the estimator chooses. The rate loop uses these.
     pub rates_rads: [f32; 3],
-    /// NED, m/s.
     pub velocity_ms: [f32; 3],
-    /// NED, m, from the origin (`Estimator::origin`).
     pub position_m: [f32; 3],
-    /// Which fields may be used.
     pub valid: Valid,
-    /// `None` for an estimator that has no covariance.
     pub sigma: Option<NavSigma>,
 }
 
-/// A geodetic point in GNSS units.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GeoPoint {
-    /// 1e-7 degree, south negative.
     pub lat_e7: i32,
-    /// 1e-7 degree, west negative.
     pub lon_e7: i32,
-    /// Above mean sea level, mm.
     pub alt_mm: i32,
 }
 
-/// The estimator seam.
 pub trait Estimator {
-    /// Takes this step's new samples, each by its own `t_us`, and returns the state at `sensors.imu1.t_us`.
     fn update(&mut self, sensors: &Sensors) -> NavState;
-    /// The NED origin once latched. `None` before that, and always for attitude-only estimators.
     fn origin(&self) -> Option<GeoPoint> {
         None
     }
-    /// The gate's armed state after the previous step; `Flight::step` calls it once, before `update`.
     fn set_armed(&mut self, _armed: bool) {}
 }
 
-/// A borrowed estimator is an estimator: the board's steering `Eskf` lives in a static and `Flight` owns the reference.
 impl<E: Estimator + ?Sized> Estimator for &mut E {
     fn update(&mut self, sensors: &Sensors) -> NavState {
         (**self).update(sensors)
@@ -152,79 +102,46 @@ impl<E: Estimator + ?Sized> Estimator for &mut E {
     }
 }
 
-/// The flight mode the pilot selected. It tells the stick shaper which `Setpoint` to build. It is not a controller
-/// input.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Mode {
-    /// Body rates.
     Acro,
-    /// Attitude.
     Angle,
-    /// Altitude hold.
     Altitude,
-    /// Position hold.
     Position,
 }
 
-/// What the controller tracks this step. Thrust: collective, N, positive up. Heading and heading rate
-/// are about NED down, positive nose right.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Setpoint {
-    /// Acro. Body rates, FRD, rad/s.
     Rates {
-        /// Body rates, FRD, rad/s.
         rates_rads: [f32; 3],
-        /// Collective thrust, N.
         thrust_n: f32,
     },
-    /// Angle. Attitude body to NED [w, x, y, z], plus a heading-rate feed-forward, rad/s.
     Attitude {
-        /// Body to NED [w, x, y, z].
         attitude: [f32; 4],
-        /// Heading-rate feed-forward, rad/s.
         heading_rate_rads: f32,
-        /// Collective thrust, N.
         thrust_n: f32,
     },
-    /// Altitude hold. Tilt and heading come from `attitude`; height is given as down from the origin, m, with its
-    /// rate, m/s. The controller makes the collective.
     Altitude {
-        /// Body to NED [w, x, y, z].
         attitude: [f32; 4],
-        /// Heading-rate feed-forward, rad/s.
         heading_rate_rads: f32,
-        /// The target height: down from the origin, m (down positive).
         down_m: f32,
-        /// The climb-rate feed-forward, m/s, down positive (the stick's climb rate; 0 in the throttle dead zone).
         velocity_d_ms: f32,
     },
-    /// Position hold. NED position, m, with a NED velocity feed-forward, m/s; heading, rad.
     Position {
-        /// NED, m.
         position_m: [f32; 3],
-        /// NED velocity feed-forward, m/s.
         velocity_ms: [f32; 3],
-        /// Heading, rad.
         heading_rad: f32,
-        /// Heading-rate feed-forward, rad/s.
         heading_rate_rads: f32,
-        /// Vertical acceleration feed-forward, m/s^2, down positive (the vertical carrot's; 0 from every other source).
         accel_d_mss: f32,
-        /// Horizontal acceleration feed-forward, m/s^2, NE (the horizontal carrot's; 0 from every other source).
         accel_ne_mss: [f32; 2],
     },
-    /// Declared, not built: every controller refuses it.
     Waypoint {
-        /// NED, m.
         position_m: [f32; 3],
-        /// Heading, rad.
         heading_rad: f32,
     },
 }
 
 impl Setpoint {
-    /// The fields each variant needs. Rates: rates. Attitude: rates and tilt. Altitude: those plus velocity_d and
-    /// position_d. Position and Waypoint: those plus heading, velocity_ne and position_ne.
     pub fn requires(&self) -> Valid {
         let rates = Valid {
             rates: true,
@@ -253,57 +170,36 @@ impl Setpoint {
     }
 }
 
-/// The controller's demand. Collective thrust, N, >= 0, along body -z. Body torques, N.m, about the FRD axes: +x rolls
-/// the right side down, +y pitches the nose up, +z yaws the nose right.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ThrustTorque {
-    /// Collective thrust, N, >= 0.
     pub thrust_n: f32,
-    /// Body torques, N.m, FRD.
     pub torque_nm: [f32; 3],
 }
 
-/// Which demands the previous allocation could not meet (ArduPilot `AP_Motors_limit`'s five flags). The controller
-/// uses them for anti-windup.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Saturation {
-    /// Roll torque.
     pub roll: bool,
-    /// Pitch torque.
     pub pitch: bool,
-    /// Yaw torque.
     pub yaw: bool,
-    /// Thrust at its lower limit.
     pub thrust_low: bool,
-    /// Thrust at its upper limit.
     pub thrust_high: bool,
 }
 
-/// The controller does not track this setpoint with this nav state. It never returns a guess instead.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Refused;
 
-/// The rate loop of the latest `Controller::update`, for the log (PIDT and NTCH records).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RateLog {
-    /// The rate setpoint, rad/s.
     pub target_rads: [f32; 3],
-    /// The P term, N.m.
     pub p_nm: [f32; 3],
-    /// The I term after this step's update, N.m.
     pub i_nm: [f32; 3],
-    /// The D term, N.m.
     pub d_nm: [f32; 3],
-    /// The measured rate the loop used (after the notch), rad/s.
     pub rate_rads: [f32; 3],
-    /// The rotor frequency f1, Hz, by DShot line; 0 for a line without a usable eRPM.
     pub f1_hz: [f32; LINES],
-    /// The notch switch of the latest `Controller::set_rotor_hz`.
     pub on: bool,
 }
 
 impl RateLog {
-    /// Nothing known: every value 0, the notch off.
     pub const NONE: RateLog = RateLog {
         target_rads: [0.0; 3],
         p_nm: [0.0; 3],
@@ -315,55 +211,37 @@ impl RateLog {
     };
 }
 
-/// The controller seam.
 pub trait Controller {
-    /// One step. `limited` is the previous step's `Allocation::saturation`. dt is the difference between successive
-    /// `nav.t_us` values, never a constant.
     fn update(
         &mut self,
         nav: &NavState,
         sp: &Setpoint,
         limited: &Saturation,
     ) -> Result<ThrustTorque, Refused>;
-    /// Clears integrators and filter memory. The step calls it on every step while the vehicle is disarmed.
     fn reset(&mut self);
-    /// The largest horizontal velocity setpoint of `Setpoint::Position`, m/s: the pilot's horizontal speed in force,
-    /// capped at `hands_off::SPEED_XY_CAP_MS` in the hands-off states.
     fn set_speed_limit_xy(&mut self, _ms: f32) {}
-    /// The 14 gains of the runtime parameters.
     fn set_gains(&mut self, _gains: &Gains) {}
-    /// The attitude setpoint [w, x, y, z] the latest `update` made from a `Setpoint::Position`; [0; 4] when it was not one. The default has none.
     fn attitude_setpoint(&self) -> [f32; 4] {
         [0.0; 4]
     }
-    /// The rotor frequencies f1, Hz, by DShot line (`None`: no usable eRPM), and whether the RPM notch is on. `Flight::step`
-    /// calls it on every step, after `reset` and before `update`. The default ignores it.
     fn set_rotor_hz(&mut self, _f1_hz: [Option<f32>; LINES], _on: bool) {}
-    /// The rate loop of the latest `update` and the latest `set_rotor_hz`, for the log. The default has none.
     fn rate_log(&self) -> RateLog {
         RateLog::NONE
     }
 }
 
-/// Four DShot levels, 1 to 2000, indexed by DShot line: 0 front right, 1 rear right, 2 front left, 3 rear left.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MotorLevels {
-    /// By DShot line.
     pub level: [u16; LINES],
 }
 
-/// The allocator's output.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Allocation {
-    /// By DShot line.
     pub levels: MotorLevels,
-    /// What could not be met.
     pub saturation: Saturation,
 }
 
-/// The allocator seam.
 pub trait Allocator {
-    /// Owns saturation priority and the thrust-to-level map.
     fn allocate(&mut self, demand: &ThrustTorque) -> Allocation;
 }
 

@@ -1,28 +1,3 @@
-//! The output predictor: [`EskfSteer`] wraps the
-//! delayed-horizon navigation filter ([`Eskf`], `Aiding::Full`) and returns a steering estimate at the CURRENT IMU
-//! sample. PX4's `output_predictor.cpp` in its earth-frame form: a second strapdown (the output) integrates every IMU
-//! sample with the core's own `nominal_step` and its current biases; every `nav_predict_us` its state is pushed into a
-//! ring; when the core has integrated the sample of the oldest ring entry (the core stores that sample's nominal state,
-//! `Eskf::set_snap_request`), the output history is corrected toward it: the attitude by an earth-frame rate
-//! (`nav_out_att_gain` / T_d, PX4 :301-311), the velocity and the position by a proportional-integral law on every ring
-//! entry and the current state (PX4 :326-361). A reset of the core's state (`Eskf::last_reset`) is applied to the output
-//! as the exact delta, so the output never steps when the core resets. The core is not changed by the wrapper.
-//!
-//! Notes on the implementation:
-//! - [`EskfSteer::new`] returns `Result`: Err when the ring (compiled from `Tuning::DEFAULT`, [`OUT`] entries) is too
-//!   small for the tuning's `nav_buffer_us / nav_predict_us + 1`, or `nav_predict_us` is 0.
-//! - The step's `dt` is `min(now - previous propagated sample time, DT_MAX_US)`, as the core's `integrate`; a
-//!   non-finite IMU sample propagates nothing and does not move that time. T_d and the push interval use it too.
-//! - T_d is floored at [`DT_CORR_MIN_S`] (PX4 :280's lower bound) so that a repeated timestamp cannot divide by zero.
-//! - "Moved" for the one-step flag rule is decided by exact zero tests of the core's `Reset`: heading when `dq[3] != 0`
-//!   (a core yaw reset is a rotation about down, and a step that changed nothing has `dq` exactly the identity, as
-//!   `q x conj(q)` is exactly `[w, 0, 0, 0]` in f32); the NE pair when any of `dv[0..2]`, `dp[0..2]` is non-zero; the
-//!   vertical pair when `dv[2]` or `dp[2]` is non-zero.
-//! - The alignment copy takes the core's nominal state at its HORIZON (the core's alignment refers to the horizon); the
-//!   output is then advanced by its own integration from the current sample, and the first correction (one delay
-//!   later) takes out what the copy left. At rest, where alignment happens, that is nothing.
-
-// Fixed-size arrays only; every index is a loop bound or a constant below the array length.
 #![allow(clippy::indexing_slicing, clippy::needless_range_loop, reason = "fixed-size filter arrays indexed by constants and bounded loops")]
 
 use crate::eskf::{Eskf, EskfN, Reset};
@@ -38,23 +13,16 @@ use libm::sqrtf;
 #[cfg(test)]
 extern crate std;
 
-/// Entries of the output ring: `nav_buffer_us / nav_predict_us + 1`, 51 with the default tuning.
 pub const OUT: usize = (Tuning::DEFAULT.nav_buffer_us / Tuning::DEFAULT.nav_predict_us + 1) as usize;
-/// Lower clamp of the time between two corrections and of T_d, s: PX4 `output_predictor.cpp:280`, `:326` (0.0001).
 pub const DT_CORR_MIN_S: f32 = 1e-4;
-/// Upper clamp of the time between two corrections, s: PX4 `output_predictor.cpp:280` (0.03).
 pub const DT_CORR_MAX_S: f32 = 0.03;
-/// Upper clamp of the velocity and position time constants, s: PX4 `output_predictor.cpp:326-327` (10).
 pub const TAU_MAX_S: f32 = 10.0;
 
-/// The constructor's refusal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OutError {
-    /// `nav_predict_us` is 0, or `nav_buffer_us / nav_predict_us + 1` exceeds [`OUT`].
     RingTooSmall,
 }
 
-/// One entry of the output ring, 48 B: the output state at the IMU sample of time `t_us`.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct OutEntry {
     t_us: u64,
@@ -63,7 +31,6 @@ struct OutEntry {
     p: [f32; 3],
 }
 
-/// First-in first-out ring of [`OUT`] entries; a push into a full ring drops the oldest.
 #[derive(Clone, Copy, Debug)]
 struct OutRing {
     buf: [OutEntry; OUT],
@@ -88,7 +55,6 @@ impl OutRing {
         self.len -= 1;
         Some(e)
     }
-    /// True when the ring was full and the oldest entry was dropped.
     fn push(&mut self, e: OutEntry) -> bool {
         let full = self.len == OUT;
         if full {
@@ -105,20 +71,14 @@ impl OutRing {
     }
 }
 
-/// The last correction's tracking errors, for the log (NKI Src 10 and 11).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Tracking {
-    /// Magnitude of the attitude error, rad (2 |dq.xyz|, PX4 `_output_tracking_error(0)`).
     pub att_rad: f32,
-    /// Magnitude of the velocity error, m/s.
     pub vel_ms: f32,
-    /// Magnitude of the position error, m.
     pub pos_m: f32,
-    /// T_d of that correction, s.
     pub t_d_s: f32,
 }
 
-/// The tuning numbers the predictor uses.
 #[derive(Clone, Copy, Debug)]
 struct Gains {
     tau_vel_s: f32,
@@ -129,7 +89,6 @@ struct Gains {
     predict_us: u64,
 }
 
-/// What a reset delta moved in this step.
 #[derive(Clone, Copy, Debug, Default)]
 struct Moved {
     heading: bool,
@@ -137,7 +96,6 @@ struct Moved {
     d: bool,
 }
 
-/// The output state, its ring and the correction state.
 #[derive(Clone, Debug)]
 struct Predictor {
     nom: Nominal,
@@ -162,25 +120,16 @@ struct Predictor {
 
 #[cfg(test)]
 std::thread_local! {
-    /// Test control: correct against the core's final horizon time instead of the snapshot.
     static MATCH_HORIZON: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
-    /// Test mutation m1: the sign of the attitude error.
     static FLIP_ATT: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
-    /// Test mutation m2: the slew on the body side.
     static SLEW_BODY: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
-    /// Test mutation m3: the reset delta not applied to the ring.
     static RESET_SKIP_RING: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
-    /// Test mutation m4: the biases not copied from the core.
     static NO_BIAS_COPY: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
-    /// Test mutation m5: the rates from the raw gyro.
     static RAW_RATES: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
-    /// Test control: the old reset rule, without the velocity step's effect on the position.
     static RESET_NO_DV_TERM: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
-    /// Test control: the reset rotation on the body side.
     static RESET_BODY_SIDE: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
 }
 
-/// `x` limited to `[lo, hi]` by explicit comparisons (not `f32::clamp`, whose panic message formats the bounds).
 fn limit(x: f32, lo: f32, hi: f32) -> f32 {
     if x < lo {
         lo
@@ -191,7 +140,6 @@ fn limit(x: f32, lo: f32, hi: f32) -> f32 {
     }
 }
 
-/// Seconds from `t0` to `t` (0 if `t` is not later), us counters.
 fn now_minus(t: u64, t0: u64) -> f32 {
     t.saturating_sub(t0) as f32 * 1e-6
 }
@@ -231,7 +179,6 @@ impl Predictor {
         }
     }
 
-    /// Step 3: PX4's align by copy.
     fn copy_from(&mut self, core: &Eskf, now: u64) {
         let (q, v, p) = core.nominal();
         let (bg, ba) = core.biases();
@@ -247,7 +194,6 @@ impl Predictor {
         self.live = true;
     }
 
-    /// The ring entry at exactly `t_e`: older entries are popped and counted as skipped, a newer front stays.
     fn take(&mut self, t_e: u64) -> Option<OutEntry> {
         while let Some(f) = self.buf.front() {
             if f.t_us > t_e {
@@ -262,7 +208,6 @@ impl Predictor {
         None
     }
 
-    /// Step 4a: the correction toward the core's snapshot, at most one per step.
     fn correct(&mut self, core: &Eskf, now: u64, dt: f32) {
         let snap = core.snapshot();
         #[cfg(test)]
@@ -330,7 +275,6 @@ impl Predictor {
         self.corrected = self.corrected.wrapping_add(1);
     }
 
-    /// Step 4b: the core's reset as an exact delta on the current state, every entry and the rate correction.
     fn apply_reset(&mut self, r: Option<Reset>, t_r: u64) -> Moved {
         let Some(r) = r else {
             return Moved::default();
@@ -384,7 +328,6 @@ impl Predictor {
         }
     }
 
-    /// Step 4c: one IMU sample of propagation, the earth-side slew, the periodic push.
     fn propagate(&mut self, core: &Eskf, s: &Sensors, dt_us: u64) {
         let now = s.imu1.t_us;
         let dt = dt_us as f32 * 1e-6;
@@ -420,7 +363,6 @@ impl Predictor {
     }
 }
 
-/// The steering estimator: the delayed-horizon core and its output predictor. It borrows the core, which the board builds as a static.
 #[derive(Debug)]
 pub struct EskfSteer<'a> {
     core: &'a mut Eskf,
@@ -428,7 +370,6 @@ pub struct EskfSteer<'a> {
 }
 
 impl<'a> EskfSteer<'a> {
-    /// The wrapper over `core` with the output numbers of `tuning`. Err when the output ring is too small for `nav_buffer_us / nav_predict_us + 1` entries.
     pub fn new(core: &'a mut Eskf, tuning: &Tuning) -> Result<Self, OutError> {
         if tuning.nav_predict_us == 0 || tuning.nav_buffer_us / tuning.nav_predict_us + 1 > OUT as u64 {
             return Err(OutError::RingTooSmall);
@@ -436,44 +377,35 @@ impl<'a> EskfSteer<'a> {
         Ok(EskfSteer { core, out: Predictor::new(tuning) })
     }
 
-    /// The wrapped core (its horizon state, statistics and events).
     pub fn core(&self) -> &Eskf {
         self.core
     }
 
-    /// The last correction's tracking errors and T_d.
     pub fn tracking(&self) -> Tracking {
         self.out.track
     }
 
-    /// Ring entries popped without being the snapshot's time (0 in every run: a count of lost corrections).
     pub fn skipped(&self) -> u32 {
         self.out.skipped
     }
 
-    /// Entries pushed into the ring.
     pub fn pushed(&self) -> u32 {
         self.out.pushed
     }
 
-    /// Ring entries older than a reset's horizon time when the reset was applied (0 in every run).
     pub fn reset_older(&self) -> u32 {
         self.out.reset_older
     }
 
-    /// Oldest entries dropped because the ring was full when a new one was pushed (0 in every run: the core's snapshot
-    /// pops them first).
     pub fn ring_dropped(&self) -> u32 {
         self.out.ring_dropped
     }
 
-    /// Corrections applied.
     pub fn corrected(&self) -> u32 {
         self.out.corrected
     }
 }
 
-/// Test access for the `Flight` test in `step.rs`: an earth-frame tilt offset put into the output's current state.
 #[cfg(test)]
 impl EskfSteer<'_> {
     pub(crate) fn inject_tilt(&mut self, rad: f32) {
@@ -556,40 +488,31 @@ impl Estimator for EskfSteer<'_> {
     }
 }
 
-/// The composite steering estimator: attitude, rates and the horizontal state from the output predictor ([`EskfSteer`]),
-/// the vertical state (D, v_D, their sigmas and flags) from the zero-delay filter ([`EskfN`], `Aiding::ImuBaro`, ring
-/// size `RV`: the host tests use `EskfZ`, ring 1).
 #[derive(Debug)]
 pub struct SteerMix<'a, const RV: usize = 1> {
     h: EskfSteer<'a>,
     v: &'a mut EskfN<RV>,
-    /// The zero-delay filter's own state of the last `update`, for the log.
     z: Option<NavState>,
 }
 
 impl<'a, const RV: usize> SteerMix<'a, RV> {
-    /// The composite of the output predictor `h` and the zero-delay filter `v`.
     pub fn new(h: EskfSteer<'a>, v: &'a mut EskfN<RV>) -> Self {
         SteerMix { h, v, z: None }
     }
 
-    /// The output predictor (attitude, rates, horizontal state).
     pub fn steer(&self) -> &EskfSteer<'a> {
         &self.h
     }
 
-    /// The zero-delay filter (vertical state).
     pub fn vert(&self) -> &EskfN<RV> {
         self.v
     }
 
-    /// The zero-delay filter's own `NavState` of the last `update`, before the composition took its vertical part; none before the first.
     pub fn vert_nav(&self) -> Option<&NavState> {
         self.z.as_ref()
     }
 }
 
-/// Test access for the `Flight` tests in `step.rs`: the zero-delay filter, to force its state.
 #[cfg(test)]
 impl<const RV: usize> SteerMix<'_, RV> {
     pub(crate) fn vert_mut(&mut self) -> &mut EskfN<RV> {
@@ -598,7 +521,6 @@ impl<const RV: usize> SteerMix<'_, RV> {
 }
 
 impl<const RV: usize> SteerMix<'_, RV> {
-    /// One step of the composition, the body of `Estimator::update`.
     #[inline]
     fn compose(&mut self, sensors: &Sensors) -> NavState {
         let mut nav = self.h.update(sensors);
@@ -621,7 +543,6 @@ impl<const RV: usize> SteerMix<'_, RV> {
     }
 }
 
-/// The `Estimator` impls are written for the two ring sizes in use, not generically, so that no second copy of `EskfN::update` (17 KB in RAM) is instantiated.
 macro_rules! steer_mix_estimator {
     ($ring:expr) => {
         impl Estimator for SteerMix<'_, { $ring }> {
@@ -644,13 +565,8 @@ steer_mix_estimator!(crate::eskf::RING);
 #[cfg(test)]
 steer_mix_estimator!(1);
 
-/// Simulator test hook (feature `sim-fault`, not in the flight image; ported from the heading-mon branch, ba3d45f): the
-/// core's nominal attitude and the output's current state and ring all turned about down by `dpsi` rad, so the output
-/// does not see a step against the core. Placed after the flight code (panic locations keep their lines without the
-/// feature).
 #[cfg(feature = "sim-fault")]
 impl EskfSteer<'_> {
-    /// The core's and the output's yaw + `dpsi` rad.
     pub fn sim_rotate_yaw(&mut self, dpsi: f32) {
         self.core.sim_rotate_yaw(dpsi);
         let turn = [libm::cosf(0.5 * dpsi), 0.0, 0.0, libm::sinf(0.5 * dpsi)];
@@ -659,10 +575,8 @@ impl EskfSteer<'_> {
     }
 }
 
-/// Simulator test hook (feature `sim-fault`): [`EskfSteer::sim_rotate_yaw`] through the composite.
 #[cfg(feature = "sim-fault")]
 impl<const RV: usize> SteerMix<'_, RV> {
-    /// [`EskfSteer::sim_rotate_yaw`] of the steering part.
     pub fn sim_rotate_yaw(&mut self, dpsi: f32) {
         self.h.sim_rotate_yaw(dpsi);
     }
@@ -678,7 +592,6 @@ mod tests {
     use std::println;
     use std::vec::Vec;
 
-    /// Scenarios t3, t3b, t5 (velocity part), t5d and t7 were designed at the LC76G's GNSS delay, 430 ms; they keep it whatever the default.
     const LC76G_GPS_DELAY_US: u64 = 430_000;
 
     #[test]
@@ -703,7 +616,6 @@ mod tests {
         assert!(EskfSteer::new(&mut core, &Tuning::DEFAULT).is_ok());
     }
 
-    /// The 100 s stream of the Full run: yawed, moving at constant velocity, with a yaw alignment, the GPS reset at arming (5 s), a north-fault reset (20 s), a yaw reset (compass turned 90 deg from 60 s) and the height reset (barometer 40 m high from 85 s).
     fn stream(t: &Tuning, secs: u64) -> Vec<Sensors> {
         stream_yaw(t, secs, 0.4)
     }
@@ -735,14 +647,10 @@ mod tests {
         s.imu1.t_us >= 5_000_000
     }
 
-    /// Armed from 5 s but disarmed from `from_us` to `to_us`: the core resets no yaw while armed, so a test that needs a
-    /// yaw reset after its compass turn disarms before the timeout runs out (the disarmed reset, the same `yaw_set`
-    /// path).
     fn armed_but(s: &Sensors, from_us: u64, to_us: u64) -> bool {
         armed_at(s) && !(from_us..to_us).contains(&s.imu1.t_us)
     }
 
-    /// The core's state that no wrapper may touch, as bits: nominal, biases, sigmas (the diagonal of P), horizon.
     fn core_bits(e: &Eskf) -> Vec<u32> {
         let (q, v, p) = e.nominal();
         let (bg, ba) = e.biases();
@@ -804,8 +712,6 @@ mod tests {
         assert!(s.yaw_aligns >= 1 && s.yaw_resets >= 1 && s.gps_resets >= 2 && s.height_resets >= 1);
     }
 
-    /// The steering output and Mahony on the same moving gyro for `secs`; with the core's bias at 0 every step's rates
-    /// must equal bit for bit.
     fn rates_vs_mahony(t: &Tuning, secs: u64) -> f32 {
         let mut core = Eskf::new(t).unwrap();
         let mut steer = EskfSteer::new(&mut core, t).unwrap();
@@ -870,7 +776,6 @@ mod tests {
         ]
     }
 
-    /// Earth-frame error vector 2 vec(a x conj(b)) (small-angle rotation vector taking b to a), sign-normalised.
     fn err_vec(a: [f32; 4], b: [f32; 4]) -> [f64; 3] {
         let (a, b) = (a.map(f64::from), b.map(f64::from));
         let d = qmul64(a, [b[0], -b[1], -b[2], -b[3]]);
@@ -878,14 +783,12 @@ mod tests {
         [s * d[1], s * d[2], s * d[3]]
     }
 
-    /// The rotation angle between two attitudes, rad.
     fn angle(a: [f32; 4], b: [f32; 4]) -> f64 {
         let (a, b) = (a.map(f64::from), b.map(f64::from));
         let d = qmul64(a, [b[0], -b[1], -b[2], -b[3]]);
         2.0 * (d[1] * d[1] + d[2] * d[2] + d[3] * d[3]).sqrt().atan2(d[0].abs())
     }
 
-    /// The angle between the two down-in-body vectors (the tilt difference), rad.
     fn tilt_diff(a: [f32; 4], b: [f32; 4]) -> f64 {
         let (x, y) = (crate::quat::down_in_body(a).map(f64::from), crate::quat::down_in_body(b).map(f64::from));
         let c = (x[0] * y[0] + x[1] * y[1] + x[2] * y[2]).clamp(-1.0, 1.0);
@@ -913,7 +816,6 @@ mod tests {
         }
     }
 
-    /// Errors against the truth at the CURRENT time over a window: the output's and the horizon state's.
     #[derive(Default)]
     struct Errs {
         att: Stat,
@@ -948,7 +850,6 @@ mod tests {
         e.h_p.add(n3(ph, p_true));
     }
 
-    /// NE of the truth in the core's frame: the world's NED minus the origin's offset from the world's ORIGIN.
     fn truth_p(steer: &EskfSteer, w: &World) -> [f64; 3] {
         let off = steer.origin().map_or([0.0; 3], |o| crate::eskf::ned_from_geo(&crate::eskf::tests::ORIGIN, &o).map(f64::from));
         [w.p[0] - off[0], w.p[1] - off[1], w.p[2]]
@@ -998,8 +899,6 @@ mod tests {
         assert!(all.v.m < 0.35 * all.h_v.m && all.p.m < 0.35 * all.h_p.m);
     }
 
-    /// A vehicle rocking in roll in place, 30 deg at 0.6 Hz (peak rate 113 deg/s) from 15 s: the World's stationary
-    /// sensors with the IMU and the compass replaced by those of the rolled body.
     fn rock_step(w: &mut World) -> (Sensors, f64) {
         let (amp, f) = (30.0_f64.to_radians(), 0.6);
         let g = f64::from(fw_core::calib::GRAVITY_MSS);
@@ -1051,9 +950,6 @@ mod tests {
     }
 
 
-    /// A resting vehicle whose slow sensors are withheld: after alignment the core only integrates the IMU, so its state
-    /// stays where it is. 3 s of settling, then `each(wrapper, true)` (the injection), then `secs` of steps with
-    /// `each(wrapper, false)` after every step.
     fn frozen(t: &Tuning, secs: f64, mut each: impl FnMut(&mut EskfSteer, bool)) {
         let mut core = Eskf::new(t).unwrap();
         let mut steer = EskfSteer::new(&mut core, t).unwrap();
@@ -1075,7 +971,6 @@ mod tests {
         }
     }
 
-    /// Dominant root x of x + g exp(-x) = 0 (the loop e'(t) = -(g/D) e(t - D) in x = s D), by complex Newton.
     fn dominant_pole(g: f64) -> (f64, f64) {
         let (mut re, mut im) = (-0.3f64, 0.6f64);
         for _ in 0..100 {
@@ -1090,8 +985,6 @@ mod tests {
         (re, im)
     }
 
-    /// The same loop in continuous time, e(0) = 1, entries older than the injection 0, by small Euler steps: the first
-    /// time e <= 1/e, and the series at 0.1 ms.
     fn dde(k: f64, d: f64, secs: f64) -> (f64, Vec<f64>) {
         let h = 1e-4;
         let (nd, n) = ((d / h).round() as usize, (secs / h) as usize);
@@ -1108,8 +1001,6 @@ mod tests {
         (t63, e)
     }
 
-    /// The attitude offset of `theta` rad about north, put into the output's current state at the end of settling (not
-    /// into the ring: the entries before the injection are right, the later ones carry it).
     fn att_series(t: &Tuning, theta: f64, secs: f64) -> (Vec<f64>, Vec<f64>) {
         use std::collections::VecDeque;
         let (mut meas, mut model) = (Vec::new(), Vec::new());
@@ -1180,8 +1071,6 @@ mod tests {
         assert!(m0.iter().all(|x| fabsf((x / m0[0] - 1.0) as f32) < 1e-3));
     }
 
-    /// An offset of 1 (m/s or m, north) in the output's velocity (`pos` false) or position, put into the current state
-    /// AND every ring entry (a constant error in the history, as an accumulated drift is).
     fn pi_series(t: &Tuning, pos: bool, secs: f64) -> (Vec<f64>, Vec<f64>) {
         let (mut meas, mut model) = (Vec::new(), Vec::new());
         let tau = if pos { t.nav_out_tau_pos_s } else { t.nav_out_tau_vel_s } as f64;
@@ -1212,8 +1101,6 @@ mod tests {
         (meas, model)
     }
 
-    /// The offset's continuous-time law: e'' + e'/tau + k_i e / tau^2 = 0, e(0) = 1, e'(0) = -1/tau (the proportional
-    /// term alone starts at the slope -1/tau).
     fn pi_t63(tau: f64, ki: f64) -> f64 {
         let disc = (1.0 / (tau * tau) - 4.0 * ki / (tau * tau)).sqrt();
         let (s1, s2) = ((-1.0 / tau + disc) / 2.0, (-1.0 / tau - disc) / 2.0);
@@ -1251,8 +1138,6 @@ mod tests {
     }
 
 
-    /// The World's samples re-timed: spacing varying +-30 % of 1250 us (a fixed pseudo-random sequence), every 500th
-    /// sample double-spaced, a NaN gyro at two samples.
     fn jittered(t: &Tuning, secs: u64) -> Vec<Sensors> {
         let mut w = World::new(t);
         w.yaw = 0.4;
@@ -1306,7 +1191,6 @@ mod tests {
     }
 
 
-    /// One reset step as watched from outside.
     #[derive(Clone, Copy, Debug)]
     struct Rec {
         k: usize,
@@ -1329,7 +1213,6 @@ mod tests {
         a - t * (a / t).round()
     }
 
-    /// `update` that records the step if it applied a reset delta to a live output.
     fn watch(steer: &mut EskfSteer, s: &Sensors, k: usize, recs: &mut Vec<Rec>) -> NavState {
         let (live, q0, t0) = (steer.out.live, steer.out.nom.q, steer.out.t_us);
         let nav = steer.update(s);
@@ -1415,7 +1298,6 @@ mod tests {
         assert!(tc2 > 20.0, "the control must fail the test: {tc2}");
     }
 
-    /// The first step after `k0` in which `tracking()` changed, and the largest velocity and position error over the next `n` corrections.
     fn errors_after(t: &Tuning, st: &[Sensors], armed: impl Fn(&Sensors) -> bool, k0: usize, n: usize) -> (f32, f32, usize) {
         let mut core = Eskf::new(t).unwrap();
         let mut steer = EskfSteer::new(&mut core, t).unwrap();
@@ -1436,8 +1318,6 @@ mod tests {
         (ev, ep, seen)
     }
 
-    /// A vehicle at rest, armed from 5 s; with `fault` the GNSS north is 3 m (10 sigma) off from 20 s (the position reset
-    /// about 5 s later), with `baro_off` the barometer reads 40 m too high from 20 s (the height reset 5 s later).
     fn rest_stream(t: &Tuning, fault: bool, baro_off: bool) -> Vec<Sensors> {
         let mut w = World::new(t);
         if fault {
@@ -1454,7 +1334,6 @@ mod tests {
             .collect()
     }
 
-    /// The step and delta of the first reset after 20 s in which `moved` is true.
     fn reset_after_20s(t: &Tuning, st: &[Sensors], moved: impl Fn(&crate::eskf::Reset) -> bool) -> (usize, crate::eskf::Reset) {
         let mut core = Eskf::new(t).unwrap();
         let mut steer = EskfSteer::new(&mut core, t).unwrap();
@@ -1492,9 +1371,6 @@ mod tests {
         }
     }
 
-    /// The GNSS reset at arming (`arm_from_us`) on the moving stream: its step and delta, the no-aid scalars the core
-    /// dropped (its `noaid_dropped`) and fused in the 90 steps after it, and the largest e_v and e_p of the next 10
-    /// corrections.
     fn vel_reset_case(t: &Tuning, st: &[Sensors], arm_from_us: u64) -> (usize, crate::eskf::Reset, u32, u32, f32, f32, u32) {
         let mut core = Eskf::new(t).unwrap();
         let mut steer = EskfSteer::new(&mut core, t).unwrap();
@@ -1542,7 +1418,6 @@ mod tests {
         assert!(epo > 0.1 && epo > 1000.0 * tol && evo <= ev_twin + tol);
     }
 
-    /// The output (position, velocity) after every step of `st`, with the step and delta of the first GNSS reset.
     fn outputs(t: &Tuning, st: &[Sensors], arm_from_us: u64) -> (Vec<([f32; 3], [f32; 3])>, Option<(usize, crate::eskf::Reset, u64, u64)>) {
         let mut core = Eskf::new(t).unwrap();
         let mut steer = EskfSteer::new(&mut core, t).unwrap();
@@ -1597,9 +1472,6 @@ mod tests {
         assert!(worst.0 <= tol_w && worst.1 <= tol_w);
     }
 
-    /// The earth-frame attitude error vector of every correction in steps `from..to` (`step`, the vector the correction
-    /// measured: core snapshot against the popped entry), with a tilt offset of `inject` rad about north put into the
-    /// output at step `at` (0: none).
     fn att_errors(t: &Tuning, st: &[Sensors], inject: f32, at: usize, from: usize, to: usize) -> (Vec<(usize, [f64; 3])>, Option<crate::eskf::Reset>) {
         let mut core = Eskf::new(t).unwrap();
         let mut steer = EskfSteer::new(&mut core, t).unwrap();
@@ -1791,7 +1663,6 @@ mod tests {
         assert!(back.unwrap() > poke);
     }
 
-    /// The first step at or after `from` whose flag (read by `f`) is false, for the wrapper and for the bare core.
     fn drop_step(t: &Tuning, st: &[Sensors], from: usize, f: impl Fn(&NavState) -> bool) -> (usize, usize) {
         let mut core = Eskf::new(t).unwrap();
         let mut bare = Eskf::new(t).unwrap();
@@ -1864,8 +1735,6 @@ mod tests {
         assert!(jobs <= 1 && worst == 1 && steps_with > 5_000);
     }
 
-    /// The stream of the SteerMix tests: yawed, moving north-east at constant velocity, a vertical manoeuvre (a climb
-    /// from 10 s, at 2 m/s from 12 s.
     fn mix_stream(t: &Tuning, secs: u64) -> Vec<Sensors> {
         let mut w = World::new(t);
         w.yaw = 0.4;

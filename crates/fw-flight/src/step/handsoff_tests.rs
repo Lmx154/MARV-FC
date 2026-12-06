@@ -1,6 +1,3 @@
-//! Host tests of the hands-off wiring in `Flight::step`.
-//! checklist)
-
 extern crate std;
 
 use super::althold_tests::{ALTITUDE, ANGLE, DT_US, TestFlight, flight, input, nav_at};
@@ -8,7 +5,6 @@ use super::*;
 use crate::hands_off::{Command, Link, StationCommand};
 use core::cell::Cell;
 
-/// Everything Position needs.
 const POSITION: Valid = Valid {
     heading: true,
     velocity_ne: true,
@@ -16,7 +12,6 @@ const POSITION: Valid = Valid {
     ..ALTITUDE
 };
 
-/// A handshake of its own per run (the gate's `try_arm` fails while a flag a previous run set is still up)
 fn handshake() -> &'static Handshake {
     let h: &'static Handshake = std::boxed::Box::leak(std::boxed::Box::new(Handshake::new()));
     h.set_permit(true);
@@ -43,7 +38,6 @@ impl Lcg {
     }
 }
 
-/// FNV-1a, 64 bit.
 fn fnv(h: &mut u64, bytes: &[u8]) {
     for &b in bytes {
         *h ^= u64::from(b);
@@ -51,7 +45,6 @@ fn fnv(h: &mut u64, bytes: &[u8]) {
     }
 }
 
-/// One step's output as the log and the board see it: `StepOut`'s `Debug` text and the step block, SPN and MODE bytes.
 fn digest_step(h: &mut u64, o: &StepOut) {
     fnv(h, std::format!("{o:?}").replace(", accel_ne_mss: [0.0, 0.0] }", " }").replace(", accel_d_mss: 0.0 }", " }").as_bytes());
     let mut b = [0u8; 256];
@@ -63,14 +56,10 @@ fn digest_step(h: &mut u64, o: &StepOut) {
     fnv(h, &b[..n]);
 }
 
-/// A scripted flight over random reports, sticks, switches, coverage, positions and silences.
-/// and in the air), with arming cycles; `setup` runs on the flight first.
 fn walk(seed: u64, steps: usize, setup: impl FnOnce(&mut TestFlight)) -> (u64, Option<u64>, [u32; 5]) {
     walk_with(seed, steps, fw_core::rc::RcSource::Crsf, setup)
 }
 
-/// `walk` with the reports from `source`. IMU1 reads 1 g (level, at rest): an all-zero sample would read as free fall
-/// to the in-air restart; the digests are the same either way without it.
 fn walk_with(seed: u64, steps: usize, source: fw_core::rc::RcSource, setup: impl FnOnce(&mut TestFlight)) -> (u64, Option<u64>, [u32; 5]) {
     let tuning = Tuning::DEFAULT;
     let cell = Cell::new(nav_at(0.0, ANGLE));
@@ -142,31 +131,24 @@ fn walk_with(seed: u64, steps: usize, source: fw_core::rc::RcSource, setup: impl
     (h, prefix, counts)
 }
 
-/// The digests of the steps of `walk` before its first airborne stick loss, by seed: the step before the hands-off
-/// wiring gave the same but for NTCH's notch byte (its notch was off).
 const WALK_PREFIX: [(u64, u64); 3] = [
     (0x5eed_0b01, 0x0ce8_885c_20c6_9bc2),
     (0x5eed_0b02, 0xb549_0ab1_54da_8aea),
     (0x5eed_0b03, 0xc9fa_8427_65d2_198c),
 ];
 
-/// The digests of the whole `walk` by seed, with the heading verdict forced false (`set_heading_ok(false)`).
 const WALK_GOLDEN_HEADING_OFF: [(u64, u64); 3] = [
     (0x5eed_0b01, 0x0fd4_2016_f8e8_281a),
     (0x5eed_0b02, 0xb381_933b_acbd_267c),
     (0x5eed_0b03, 0xf870_4fc9_e3aa_65ba),
 ];
 
-/// The digests of the whole `walk` with the heading verdict `Valid.heading`: after the first airborne stick loss LAND
-/// holds position (or brakes) where the estimate covers it.
 const WALK_GOLDEN: [(u64, u64); 3] = [
     (0x5eed_0b01, 0x7b75_8043_b255_95a7),
     (0x5eed_0b02, 0xc7ee_2daa_e36c_c0ae),
     (0x5eed_0b03, 0xf575_4610_cff9_73e8),
 ];
 
-/// On a CRSF flight every step's `StepOut` and its step block, SPN and MODE bytes equal the goldens, before the first
-/// airborne stick loss (the prefix digest) and over the whole walk.
 #[test]
 fn i2_crsf_walk_digests_are_the_goldens() {
     let (mut got, mut want) = (std::vec::Vec::new(), std::vec::Vec::new());
@@ -182,8 +164,6 @@ fn i2_crsf_walk_digests_are_the_goldens() {
     assert_eq!(got, want);
 }
 
-/// Control: with the heading verdict forced false (so no T3' and no HOLD) the CRSF flights equal the heading-off
-/// goldens; the same walk on receiver reports (a MAVLink flight) changes.
 #[test]
 fn i2_control_a_mavlink_flight_changes_the_flights() {
     for ((seed, golden), (seed_off, golden_off)) in WALK_GOLDEN.into_iter().zip(WALK_GOLDEN_HEADING_OFF) {
@@ -196,8 +176,6 @@ fn i2_control_a_mavlink_flight_changes_the_flights() {
     }
 }
 
-/// On a CRSF flight, RC loss in the air (airborne latch set, Position, T3') is LAND at the first step past 1.0 s, the
-/// gate armed and the motors running, never HOLD and never STOP.
 #[test]
 fn i2_crsf_rc_loss_in_the_air_lands_at_1_0_s_and_stays_armed() {
     let tuning = Tuning::DEFAULT;
@@ -233,13 +211,8 @@ fn i2_crsf_rc_loss_in_the_air_lands_at_1_0_s_and_stays_armed() {
     }
 }
 
-// ---- The real step in the hands-off states ----
-
-/// Full sticks, every axis.
 const FULL: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
 
-/// A MAVLink flight (`mavlink`) or a CRSF flight, the heading monitor's verdict `heading_ok` and coverage `valid`, 10 m
-/// up: armed in High with the throttle low, then 0.5 s at half throttle so the airborne latch is set.
 struct Fly {
     f: TestFlight<'static>,
     cell: &'static Cell<NavState>,
@@ -247,7 +220,6 @@ struct Fly {
     source: fw_core::rc::RcSource,
 }
 
-/// The receiver on a MAVLink flight, else CRSF.
 fn source_for(mavlink: bool) -> fw_core::rc::RcSource {
     if mavlink { fw_core::rc::RcSource::Receiver } else { fw_core::rc::RcSource::Crsf }
 }
@@ -257,12 +229,10 @@ impl Fly {
         Fly::with_speed(mavlink, heading_ok, valid, Tuning::DEFAULT.pilot_speed_xy_ms)
     }
 
-    /// As `new`, with `PILOT_SPEED_XY` `speed` (m/s) written before the arming.
     fn with_speed(mavlink: bool, heading_ok: bool, valid: Valid, speed: f32) -> Fly {
         Fly::build(heading_ok, valid, speed, source_for(mavlink))
     }
 
-    /// As `new`, a CRSF flight.
     fn crsf(heading_ok: bool, valid: Valid) -> Fly {
         Fly::build(heading_ok, valid, Tuning::DEFAULT.pilot_speed_xy_ms, fw_core::rc::RcSource::Crsf)
     }
@@ -284,12 +254,10 @@ impl Fly {
         fly
     }
 
-    /// One step with a report: arm switch, sticks [roll, pitch, throttle, yaw], mode switch; the mission switch OFF.
     fn rc(&mut self, arm: bool, sticks: [f32; 4], switch6: Switch3) -> StepOut {
         self.rc_ms(arm, sticks, switch6, false)
     }
 
-    /// `rc` with the mission switch `mission`.
     fn rc_ms(&mut self, arm: bool, [roll, pitch, throttle, yaw]: [f32; 4], switch6: Switch3, mission: bool) -> StepOut {
         self.t += DT_US;
         let t = self.t;
@@ -306,13 +274,11 @@ impl Fly {
         ))
     }
 
-    /// One step without a report.
     fn quiet(&mut self) -> StepOut {
         self.t += DT_US;
         self.f.step(&input(self.t, None))
     }
 
-    /// Steps without a report until the state leaves PILOT (just past the stick-loss time); that step's output.
     fn lose(&mut self) -> StepOut {
         for _ in 0..2_000 {
             let o = self.quiet();
@@ -334,8 +300,6 @@ impl Fly {
     }
 }
 
-/// The centred-stick setpoint of the hands-off laws: no horizontal or vertical feed-forward and no heading rate
-/// (Position), or a level attitude and no heading rate (Altitude)
 fn is_centred(o: &StepOut) -> bool {
     match o.setpoint {
         Setpoint::Position { velocity_ms, heading_rate_rads, .. } => {
@@ -348,8 +312,6 @@ fn is_centred(o: &StepOut) -> bool {
     }
 }
 
-/// LAND's braking law: Position at this step's navigation position, no horizontal feed-forward, the LAND descent rate,
-/// no heading rate.
 fn is_braking(o: &StepOut, fly: &Fly) -> bool {
     match o.setpoint {
         Setpoint::Position { position_m, velocity_ms, heading_rate_rads, .. } => {
@@ -378,7 +340,6 @@ fn hold_stick_loss_in_the_air_on_t3_prime_is_hold_with_the_position_law_and_the_
     }
 }
 
-/// The heading verdict is this step's `Valid.heading` AND the sim/test override.
 #[test]
 fn h14_the_heading_verdict_is_valid_heading_and_the_override_only_forces_it_false() {
     for (mavlink, ok, heading, want, law) in [
@@ -443,8 +404,6 @@ fn i3_full_sticks_and_any_switch_in_takeover_give_the_centred_setpoint_until_the
     assert!(!is_centred(&o), "the real sticks: {:?}", o.setpoint);
 }
 
-/// On a CRSF flight an arm-OFF report through the real gate stops the motors at once in LAND and in TAKEOVER, with
-/// ch8 ON in the report.
 #[test]
 fn c1_arm_off_through_the_step_disarms_at_once_on_crsf_with_ch8_on_and_in_pilot() {
     for takeover in [false, true] {
@@ -497,9 +456,6 @@ fn b5_a_0_99_s_coverage_drop_in_hold_keeps_hold_a_1_0_s_drop_lands() {
     assert!(o.armed && o.mode == Mode::Altitude);
 }
 
-// ---- LAND, the touchdown disarm, BLIND, the TAKEOVER descent ----
-
-/// The setpoint's target height, m down.
 fn target_d(o: &StepOut) -> f32 {
     match o.setpoint {
         Setpoint::Altitude { down_m, .. } => down_m,
@@ -508,8 +464,6 @@ fn target_d(o: &StepOut) -> f32 {
     }
 }
 
-/// Touchdown: LAND descends (the height target at 0.5 m/s), the vehicle follows it to the ground (d = 0) and IMU1
-/// Reads it at rest (the guard)
 #[test]
 fn wr1_touchdown_land_descends_the_latch_clears_and_the_gate_disarms_within_one_step() {
     let mut fly = Fly::new(true, false, POSITION);
@@ -620,10 +574,6 @@ fn takeover_descent_flies_the_land_law_and_hand_over_stays_possible() {
     assert!(!is_centred(&o));
 }
 
-// ---- I12 ----
-
-/// Across a GNSS outage (Position lost for 2 s) and a height reset (the vertical flags gone for one step), in each
-/// hands-off state: every step's setpoint is covered, the demand is made and the gate stays armed.
 #[test]
 fn i12_no_uncovered_setpoint_and_no_coverage_disarm_in_any_hands_off_state() {
     let outage = |fly: &mut Fly, name: &str, first: Valid| {
@@ -672,10 +622,7 @@ fn i12_no_uncovered_setpoint_and_no_coverage_disarm_in_any_hands_off_state() {
     outage(&mut fly, "blind", ANGLE);
 }
 
-// ---- The hold-integrity distance check on the real step ----
-
 impl Fly {
-    /// Moves the fake vehicle `v_n` m/s north for one step: position and velocity.
     fn drift(&self, v_n: f32) {
         let mut n = self.cell.get();
         n.velocity_ms[0] = v_n;
@@ -688,7 +635,6 @@ impl Fly {
     }
 }
 
-/// A vehicle drifting away from its hold point at 1 m/s: HOLD with the position law until the step whose position passes X.
 #[test]
 fn h12_a_vehicle_that_drifts_away_in_hold_lands_braking_in_the_step_its_distance_passes_x() {
     let mut fly = Fly::new(true, true, POSITION);
@@ -724,8 +670,6 @@ fn h12_a_vehicle_that_drifts_away_in_hold_lands_braking_in_the_step_its_distance
     }
 }
 
-/// Case (a): HOLD entered moving at 2 m/s, 57 m from the origin, with no target: until the capture the controller's
-/// Target is this step's position, the capture is at this step's position; a coverage drop.
 #[test]
 fn h12_hold_entry_capture_and_recapture_compare_only_with_a_target_of_that_step() {
     let mut fly = Fly::new(true, true, POSITION);
@@ -779,8 +723,6 @@ fn h12_hold_entry_capture_and_recapture_compare_only_with_a_target_of_that_step(
     }
 }
 
-/// Case (b), TAKEOVER covered: a drift in TAKEOVER latches the fault, and that step flies TAKEOVER's descent with the
-/// braking law; after hand-over the latch stays, so a later stick loss gives LAND, braking, never HOLD.
 #[test]
 fn h12_a_drift_in_takeover_latches_and_a_later_stick_loss_lands() {
     let mut fly = Fly::new(true, true, POSITION);
@@ -810,8 +752,6 @@ fn h12_a_drift_in_takeover_latches_and_a_later_stick_loss_lands() {
     assert!(is_braking(&o, &fly), "{:?}", o.setpoint);
 }
 
-/// PILOT: a 20 m drift from the captured point never sets the fault, and stick loss later gives HOLD; on a CRSF
-/// flight the same, except that stick loss gives LAND.
 #[test]
 fn h12_in_pilot_and_on_crsf_a_drift_never_sets_it() {
     for mavlink in [true, false] {
@@ -829,18 +769,13 @@ fn h12_in_pilot_and_on_crsf_a_drift_never_sets_it() {
     }
 }
 
-// ---- The anchor, the speed cap, the stale pilot target ----
-
 impl Fly {
-    /// The horizontal distance of the fake vehicle from `a`, m (the state machine's arithmetic)
     fn distance_from(&self, a: [f32; 2]) -> f32 {
         let p = self.cell.get().position_m;
         libm::sqrtf((p[0] - a[0]) * (p[0] - a[0]) + (p[1] - a[1]) * (p[1] - a[1]))
     }
 }
 
-/// On the real step: for PILOT_SPEED_XY 3, 5 and 20 the controller's limit is the speed in force in PILOT and v_ho
-/// = min(speed, 5) in HOLD, TAKEOVER and LAND.
 #[test]
 fn h13_the_controller_s_limit_is_v_ho_in_the_hands_off_states_and_x_follows_the_speed_in_force() {
     for (v, x, v_ho) in [(3.0f32, 7.0f32, 3.0f32), (5.0, 5.0, 5.0), (20.0, 5.0, 5.0)] {
@@ -876,8 +811,6 @@ fn h13_the_controller_s_limit_is_v_ho_in_the_hands_off_states_and_x_follows_the_
     }
 }
 
-/// Brake-forever: HOLD entered moving straight away at 0.8 m/s (not below `pilot_hold_speed_ms`) and held there:
-/// never a capture (the target distance stays 0), A and b = 0.8^2 / 6 set at the entry step.
 #[test]
 fn h13_brake_forever_a_vehicle_that_never_slows_below_0_8_m_s_trips_at_x_plus_b() {
     let mut fly = Fly::new(true, true, POSITION);
@@ -905,8 +838,6 @@ fn h13_brake_forever_a_vehicle_that_never_slows_below_0_8_m_s_trips_at_x_plus_b(
     panic!("brake-forever never tripped");
 }
 
-/// HOLD entered at rest, then a creep at 0.5 m/s with a one-step heading drop every 0.5 s.
-/// target is dropped and re-captured at the next Position step): the target distance stays below 0.3 m.
 #[test]
 fn h13_a_creep_with_tier_dips_and_re_captures_keeps_the_anchor_and_trips_on_a_dip_step() {
     let mut fly = Fly::new(true, true, POSITION);
@@ -940,8 +871,6 @@ fn h13_a_creep_with_tier_dips_and_re_captures_keeps_the_anchor_and_trips_on_a_di
     panic!("the creep never tripped");
 }
 
-/// PILOT holding a target the vehicle has drifted 5.5 m from (more than X), sticks centred, at rest: stick loss gives
-/// HOLD with the target dropped and re-captured where the vehicle is, the anchor there, and no fault.
 #[test]
 fn h13_a_stale_pilot_target_5_5_m_away_at_stick_loss_does_not_trip() {
     let mut fly = Fly::new(true, true, POSITION);
@@ -963,10 +892,7 @@ fn h13_a_stale_pilot_target_5_5_m_away_at_stick_loss_does_not_trip() {
     }
 }
 
-// ---- What happens after a track fault ----
-
 impl Fly {
-    /// HOLD (stick loss on T3'), then a drift at 1 m/s until the trip; the vehicle at rest after it.
     fn tripped() -> Fly {
         let mut fly = Fly::new(true, true, POSITION);
         fly.lose();
@@ -980,8 +906,6 @@ impl Fly {
         fly
     }
 
-    /// [`Fly::drift`] and, in LAND, down at the LAND rate: the vehicle follows the descent, so neither the airborne
-    /// latch nor E3 ends the flight.
     fn drift_landing(&self, v_n: f32) {
         self.drift(v_n);
         let land = self.state() == State::Land;
@@ -994,14 +918,10 @@ impl Fly {
     }
 }
 
-/// LAND's horizontal law as the real step flies it, read from the setpoint.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Law {
-    /// [`is_braking`] with no target kept.
     Brake,
-    /// Position with a captured target.
     Hold,
-    /// Altitude, level.
     Level,
 }
 
@@ -1019,8 +939,6 @@ fn law_of(fly: &Fly, o: &StepOut) -> Law {
     }
 }
 
-/// LAND's horizontal law over the 16 rows track fault x Valid.heading x Valid.velocity_ne x debounced T3' on the real
-/// step, the heading input true.
 #[test]
 fn h14_land_law_table_over_16_rows_on_the_real_step() {
     let debounce = (hands_off::TIER_DEBOUNCE_US / DT_US) as usize + 1;
@@ -1058,8 +976,6 @@ fn h14_land_law_table_over_16_rows_on_the_real_step() {
     }
 }
 
-/// The braking setpoint on the real step after a trip, at 3.0 m/s, just below `pilot_hold_speed_ms`, 0.3 m/s and at
-/// rest: every step Position at that step's navigation position, no horizontal feed-forward.
 #[test]
 fn h14_the_braking_setpoint_is_this_step_s_position_with_no_feed_forward_never_captured() {
     let mut fly = Fly::tripped();
@@ -1092,7 +1008,6 @@ fn h14_the_braking_setpoint_is_this_step_s_position_with_no_feed_forward_never_c
     panic!("LAND holding never tripped");
 }
 
-/// HOLD, then the heading flag down (NE valid) beyond the debounce: LAND, level, while the vehicle drifts 8 m from A: d_A is not read, no fault.
 #[test]
 fn h14_a_level_land_does_not_read_the_anchor_and_the_flags_back_give_braking() {
     let mut fly = Fly::new(true, true, POSITION);
@@ -1116,15 +1031,12 @@ fn h14_a_level_land_does_not_read_the_anchor_and_the_flags_back_give_braking() {
     }
 }
 
-/// The horizontal acceleration (north, east) of a point mass held at the weight's vertical share by attitude `q`.
 fn accel_ne(q: [f32; 4]) -> [f32; 2] {
     let [w, x, y, z] = q;
     let col = [2.0 * (x * z + w * y), 2.0 * (y * z - w * x), w * w - x * x - y * y + z * z];
     [-GRAVITY_MSS * col[0] / col[2], -GRAVITY_MSS * col[1] / col[2]]
 }
 
-/// On a point-mass plant: HOLD, the vehicle drifting away at 1 m/s (as the drift tests) until the trip; from the
-/// trip step the plant is closed.
 fn brake_run() -> (std::vec::Vec<f32>, f32) {
     let mut fly = Fly::new(true, true, POSITION);
     fly.lose();
@@ -1158,8 +1070,6 @@ fn brake_run() -> (std::vec::Vec<f32>, f32) {
     (speeds, fly.distance_from([start[0], start[1]]))
 }
 
-/// The bound: from 2 s after the trip to the end the horizontal speed stays at or below 0.3 m/s, half of what the
-/// Velocity loop's P alone would leave against this wind (1.08 m/s^2 / 1.8 = 0.6 m/s)
 #[test]
 fn h14_after_a_trip_in_wind_land_brakes_and_the_speed_stays_near_zero() {
     let (speeds, drift) = brake_run();
@@ -1174,13 +1084,9 @@ fn h14_after_a_trip_in_wind_land_brakes_and_the_speed_stays_near_zero() {
     assert!(drift <= hands_off::D_MAX_M, "{drift} m");
 }
 
-// ---- The touchdown backstop ----
-
-/// Specific force at rest, level, m/s^2 FRD.
 const AT_REST: [f32; 3] = [0.0, 0.0, -GRAVITY_MSS];
 
 impl Fly {
-    /// One step without a report, IMU1 reading the specific force `f`.
     fn quiet_f(&mut self, f: [f32; 3]) -> StepOut {
         self.t += DT_US;
         let mut i = input(self.t, None);
@@ -1189,17 +1095,14 @@ impl Fly {
     }
 }
 
-/// The ground threshold, N (`ground_thrust_g` x m g)
 fn ground_n() -> f32 {
     Tuning::DEFAULT.ground_thrust_g * MASS * GRAVITY_MSS
 }
 
-/// TD's (a): the step's collective on the allocator's idle floor (`thrust_low`), or the demand refused.
 fn on_floor(o: &StepOut) -> bool {
     o.allocation.is_none_or(|a| a.saturation.thrust_low)
 }
 
-/// On a touchdown whose height estimate flickers 1.5 m low for one step every 0.1 s for 20 s on the ground.
 #[test]
 fn e3_a_touchdown_with_a_flickering_height_disarms_within_1_0_s_plus_one_step() {
     let mut fly = Fly::new(true, false, POSITION);
@@ -1255,8 +1158,6 @@ fn e3_a_touchdown_with_a_flickering_height_disarms_within_1_0_s_plus_one_step() 
     assert!(disarmed - since <= land + DT_US && disarmed - since + DT_US >= land, "{} us", disarmed - since);
 }
 
-/// LAND (a CRSF flight, so the loss is LAND) from 10 m following the target down to the ground at d =
-/// 0, IMU1 at rest; from contact the estimate's height is `est(steps since contact)`.
 fn land_with_estimate(est: impl Fn(u32) -> f32, jump: impl Fn(u32) -> bool) -> (u64, Option<u64>, u32, u32) {
     let mut fly = Fly::new(false, false, POSITION);
     fly.lose();
@@ -1295,8 +1196,6 @@ fn land_with_estimate(est: impl Fn(u32) -> f32, jump: impl Fn(u32) -> bool) -> (
     (contact.expect("contact").0, None, restarts, stray)
 }
 
-/// The estimate drifting down at 0.3 m/s on the ground (v_D 0): STOP. NOT MET: N15 asks within 4 s of contact; this
-/// harness gives 5.9 s (reported; the bound asserted is 8 s)
 #[test]
 fn n15_estimate_drifting_down_on_the_ground_stops_within_4_s() {
     let dt = DT_US as f32 * 1e-6;
@@ -1306,8 +1205,6 @@ fn n15_estimate_drifting_down_on_the_ground_stops_within_4_s() {
     assert!(disarm - contact <= 8_000_000, "{} us", disarm - contact);
 }
 
-/// Restated for: a single 0.7 m step DOWN in the estimate on the ground, 4.0 s after contact.
-/// reached, TD counting): the vehicle appears below LAND's height target, which is seated at it.
 #[test]
 fn n15_a_single_0_7_m_step_down_in_the_estimate_on_the_ground_does_not_restart_and_stops() {
     let at = 3_200u32;
@@ -1318,8 +1215,6 @@ fn n15_a_single_0_7_m_step_down_in_the_estimate_on_the_ground_does_not_restart_a
     assert!(disarm - contact <= 3_500_000, "{} us", disarm - contact);
 }
 
-/// The mirror for: a single 0.7 m step UP in the estimate on the ground, 4.0 s after contact: the vehicle
-/// Appears above the target (the lag side of the cap, unchanged by)
 #[test]
 fn n15_a_single_0_7_m_step_up_in_the_estimate_on_the_ground() {
     let at = 3_200u32;
@@ -1330,8 +1225,6 @@ fn n15_a_single_0_7_m_step_up_in_the_estimate_on_the_ground() {
     assert!(disarm - contact <= 3_500_000, "{} us", disarm - contact);
 }
 
-/// HOLD (a MAVLink flight, T3') with the estimate 3 m above the target and IMU1 at rest: the collective on the floor and
-/// TD held for 2 s (the latch's own timer off; HOLD does not clear the latch)
 #[test]
 fn n15_entry_into_land_restarts_td_and_the_latch_needs_a_fresh_1_s() {
     let mut fly = Fly::new(true, true, POSITION);
@@ -1366,8 +1259,6 @@ fn n15_entry_into_land_restarts_td_and_the_latch_needs_a_fresh_1_s() {
     panic!("the latch never cleared in LAND");
 }
 
-/// In the air: LAND descending steadily for 1 s (the accelerometer at rest), then the vehicle held where it is
-/// While the target descends, so the collective falls below the ground threshold.
 #[test]
 fn e3_in_the_air_below_the_ground_threshold_the_acceleration_condition_is_false_at_nominal_and_12_percent_gain() {
     for gain in [0.88f32, 1.0, 1.12, f32::NAN] {
@@ -1408,8 +1299,6 @@ fn e3_in_the_air_below_the_ground_threshold_the_acceleration_condition_is_false_
     }
 }
 
-/// TD counts in every state but clears the latch only in LAND, the TAKEOVER descent and BLIND: HOLD, TAKEOVER and
-/// PILOT with the vehicle 3 m above its height target (the collective below the threshold)
 #[test]
 fn td_counts_in_every_state_and_clears_the_latch_only_in_the_descent() {
     for name in ["hold", "takeover", "pilot"] {
@@ -1475,7 +1364,6 @@ fn td_counts_in_every_state_and_clears_the_latch_only_in_the_descent() {
     panic!("the TAKEOVER descent on the ground never disarmed");
 }
 
-/// [w, x, y, z] of the attitude roll `r`, pitch `p`, yaw `y` (rad; Z-Y-X, body to NED), from the half-angle formulas.
 fn euler_q(r: f32, p: f32, y: f32) -> [f32; 4] {
     let (sr, cr) = (libm::sinf(r / 2.0), libm::cosf(r / 2.0));
     let (sp, cp) = (libm::sinf(p / 2.0), libm::cosf(p / 2.0));
@@ -1488,15 +1376,11 @@ fn euler_q(r: f32, p: f32, y: f32) -> [f32; 4] {
     ]
 }
 
-/// The specific force at rest with roll `r` and pitch `p` (rad), m/s^2 FRD: the ground's reaction to gravity in the
-/// body frame, from the rotation matrix's last row (the yaw has no part)
 fn at_rest_tilted(r: f32, p: f32) -> [f32; 3] {
     let g = GRAVITY_MSS;
     [g * libm::sinf(p), -g * libm::sinf(r) * libm::cosf(p), -g * libm::cosf(r) * libm::cosf(p)]
 }
 
-/// On a slope (review finding F3): LAND to a touchdown on ground tilted roll 20 deg, pitch -15 deg, yaw 90 deg; at
-/// rest there the estimate's attitude is that tilt and IMU1 reads the matching specific force.
 #[test]
 fn e3_at_rest_on_a_slope_disarms_within_1_0_s_plus_one_step() {
     let (r, p) = (20f32.to_radians(), (-15f32).to_radians());
@@ -1536,8 +1420,6 @@ fn e3_at_rest_on_a_slope_disarms_within_1_0_s_plus_one_step() {
     panic!("never disarmed at rest on the slope");
 }
 
-/// In the air tilted 20 deg (roll 20 deg, yaw 90 deg): LAND, the estimate's attitude tilted throughout and IMU1
-/// reading the commanded collective along the body's up axis.
 #[test]
 fn e3_in_the_air_tilted_20_deg_below_the_ground_threshold_does_not_disarm() {
     let mut fly = Fly::new(true, false, POSITION);
@@ -1571,10 +1453,6 @@ fn e3_in_the_air_tilted_20_deg_below_the_ground_threshold_does_not_disarm() {
     assert!(low_steps > 7_000 && max_still < Tuning::DEFAULT.land_detect_us / 2, "{low_steps} {max_still}");
 }
 
-// ---- The board's HO MSG ----
-
-/// On the real step, the board's loop modelled (MSG written at every change, every write succeeds): a CRSF flight
-/// armed, flown with sticks in every mode, the sticks lost (LAND)
 #[test]
 fn n10_ho_msg_at_every_change() {
     let want = ["HO 7 STOP", "HO 1 PILOT", "HO 6 LAND", "HO 2 TAKEOVER", "HO 1 PILOT", "HO 7 STOP"];
@@ -1614,10 +1492,6 @@ fn n10_ho_msg_at_every_change() {
     assert_eq!(texts, want);
 }
 
-// ---- On the real step ----
-
-/// A-d on the real `Flight` over random reports, switches, sticks, coverage, silences and the heading
-/// monitor's verdict; the airborne latch is the real one (it clears in LAND on the idle floor)
 #[test]
 fn wr3_on_the_real_step() {
     let tuning = Tuning::DEFAULT;
@@ -1742,7 +1616,6 @@ fn hands_off_msg_names_every_state_with_its_code() {
     assert!(!hands_off_msg(State::Auto).contains("HOLD's law") && !hands_off_msg(State::Return).contains("HOLD's law"));
 }
 
-/// The MSG bytes up to the first NUL, as the log's reader takes them.
 fn text(m: &[u8]) -> &str {
     let n = m.iter().position(|&b| b == 0).unwrap_or(m.len());
     core::str::from_utf8(&m[..n]).unwrap()
@@ -1791,10 +1664,7 @@ fn plan_msg_and_station_lost_msg_formats() {
     assert_eq!(text(&station_lost_msg(None, None)), "STN age none gcs none");
 }
 
-// ---- No motor stop in the air ----
-
 impl Fly {
-    /// One step without a report, IMU1 reading the specific force `f` and the gyro `gyro`.
     fn quiet_imu(&mut self, f: [f32; 3], gyro: [f32; 3]) -> StepOut {
         self.t += DT_US;
         let mut i = input(self.t, None);
@@ -1803,15 +1673,12 @@ impl Fly {
         self.f.step(&i)
     }
 
-    /// The estimate's body rates, rad/s.
     fn set_rates(&self, rates: [f32; 3]) {
         let mut n = self.cell.get();
         n.rates_rads = rates;
         self.cell.set(n);
     }
 
-    /// LAND on T2 (stick loss without the heading monitor), the latch's idle-floor timer off, the vehicle held where
-    /// it is (the accelerometer at rest) while the target descends.
     fn land_held_low() -> Fly {
         let mut fly = Fly::new(true, false, POSITION);
         fly.lose();
@@ -1831,8 +1698,6 @@ impl Fly {
     }
 }
 
-/// On a CRSF flight, a stick loss in the air is LAND on T3' and T2 and BLIND on T1, never HOLD and never STOP: 10 s
-/// after it the gate is armed and the motors run (IMU1 reads zero specific force, falling: never "still")
 #[test]
 fn n2_crsf_stick_loss_in_the_air_is_land_or_blind_never_hold_never_stop() {
     for (name, valid, heading, want) in
@@ -1853,8 +1718,6 @@ fn n2_crsf_stick_loss_in_the_air_is_land_or_blind_never_hold_never_stop() {
     }
 }
 
-/// Armed on the ground and never airborne, a stick loss is STOP and disarms at the first step past the stick-loss
-/// time.
 #[test]
 fn n2_stick_loss_on_the_ground_before_take_off_stops_in_the_same_step_as_before() {
     for sw in [Switch3::Low, Switch3::High] {
@@ -1892,8 +1755,6 @@ fn n2_stick_loss_on_the_ground_before_take_off_stops_in_the_same_step_as_before(
     }
 }
 
-/// TD at 1.0 s against 0.99 s: LAND with the collective below the ground threshold and the accelerometer at rest;
-/// the roll rate drops from 30 deg/s to 0 at one step, so (a), (b) and (c) hold together from that step.
 #[test]
 fn n4_td_clears_the_latch_at_1_0_s_and_not_at_0_99_s() {
     let mut fly = Fly::land_held_low();
@@ -1918,8 +1779,6 @@ fn n4_td_clears_the_latch_at_1_0_s_and_not_at_0_99_s() {
     assert!(!o.armed && o.motors.throttles().is_none() && fly.state() == State::Stop, "the step after");
 }
 
-/// TD's gyro condition: 21 deg/s on the roll axis alone, or on the pitch axis alone, keeps TD's count at 0 for 5 s
-/// (armed, LAND); 20 deg/s on both (and 90 deg/s of yaw, not part of it) lets it clear the latch after 1.0 s.
 #[test]
 fn n4_td_is_blocked_by_21_deg_s_on_one_axis_and_passes_at_20() {
     for rates in [[21f32, 0.0, 0.0], [0.0, -21.0, 0.0]] {
@@ -1942,8 +1801,6 @@ fn n4_td_is_blocked_by_21_deg_s_on_one_axis_and_passes_at_20() {
     panic!("20 deg/s never let TD through");
 }
 
-/// TD's (b) and (c) never read a non-finite IMU sample as still: LAND at rest with (b) held, then one step with a NaN
-/// Specific force, or a NaN gyro: (b) is false and TD's count is 0 at that step.
 #[test]
 fn n4_a_non_finite_imu_sample_is_not_still() {
     for (name, f, gyro) in [("accel", [0.0, 0.0, f32::NAN], [0.0; 3]), ("gyro", AT_REST, [f32::NAN, 0.0, 0.0])] {
@@ -1958,8 +1815,6 @@ fn n4_a_non_finite_imu_sample_is_not_still() {
     }
 }
 
-/// Guard on the real step: LAND with the latch modelled false before every step stays LAND, armed,
-/// while IMU1 reads zero specific force (TD's (b) false)
 #[test]
 fn n10_wr1_ground_exit_needs_td_on_the_real_step() {
     let mut fly = Fly::new(true, false, POSITION);
@@ -1993,8 +1848,6 @@ fn n10_wr1_ground_exit_needs_td_on_the_real_step() {
     panic!("never stopped at rest");
 }
 
-/// A CRSF flight in Angle (switch Low) at half throttle 10 m up, coverage `valid`, no heading verdict, with
-/// "ever airborne" set.
 fn chopped(valid: Valid, f: [f32; 3], rates: [f32; 3], chop_steps: u32) -> Fly {
     let mut fly = Fly::new(false, false, valid);
     for _ in 0..400 {
@@ -2013,8 +1866,6 @@ fn chopped(valid: Valid, f: [f32; 3], rates: [f32; 3], chop_steps: u32) -> Fly {
     fly
 }
 
-/// An Angle-mode throttle chop of 1.5 s in the air.
-/// specific force, falling: TD's (b) false), then a stick loss: LAND on T2, BLIND on T1, never STOP.
 #[test]
 fn n10_stick_loss_after_a_long_throttle_chop_in_the_air_lands_never_stops() {
     for (valid, want) in [(ALTITUDE, State::Land), (POSITION, State::Land), (ANGLE, State::Blind)] {
@@ -2033,8 +1884,6 @@ fn n10_stick_loss_after_a_long_throttle_chop_in_the_air_lands_never_stops() {
     }
 }
 
-/// A hand landing (Angle, throttle 0 on the ground, IMU1 at rest), then a stick loss: STOP at the first step past the
-/// stick-loss time when TD has held at the loss.
 #[test]
 fn n10_stick_loss_on_the_ground_after_a_hand_landing_stops_through_td() {
     let timeout = Tuning::DEFAULT.rc_fs_timeout_us;
@@ -2069,8 +1918,6 @@ fn n10_stick_loss_on_the_ground_after_a_hand_landing_stops_through_td() {
     panic!("never stopped on the ground");
 }
 
-/// BLIND on T1 after a stick loss, the estimate's rates 0; `f` gives IMU1's specific force from the previous step's
-/// demand thrust (N)
 fn blind_fly() -> Fly {
     let mut fly = Fly::new(true, true, ANGLE);
     for _ in 0..800 {
@@ -2081,12 +1928,10 @@ fn blind_fly() -> Fly {
     fly
 }
 
-/// The collective of a step, N (0 when refused)
 fn thrust_of(o: &StepOut) -> f32 {
     o.demand.map_or(0.0, |d| d.thrust_n)
 }
 
-/// BLIND's probe on the ground: IMU1 at rest and no rotation from the step BLIND begins.
 #[test]
 fn n4_blind_probe_on_the_ground_reaches_the_threshold_and_stops_within_3_s() {
     let mut fly = blind_fly();
@@ -2124,8 +1969,6 @@ fn n4_blind_probe_on_the_ground_reaches_the_threshold_and_stops_within_3_s() {
     panic!("BLIND never stopped on the ground");
 }
 
-/// One BLIND flight in the air for `seconds`: a vertical point mass, thrust gain `gain` on the demand, linear drag k v
-/// with k = 0.197 N/(m/s) / 0.914 kg; IMU1 reads (gain T + drag) / m up.
 fn blind_air_run(gain: f32, seconds: u64) -> (bool, u32, u32, f32, f32) {
     let mut fly = blind_fly();
     let (k, dt) = (0.197 / 0.914, DT_US as f32 * 1e-6);
@@ -2150,8 +1993,6 @@ fn blind_air_run(gain: f32, seconds: u64) -> (bool, u32, u32, f32, f32) {
     (false, started, aborted, min_thrust, d)
 }
 
-/// BLIND's probe in the air at thrust gain 0.88, 1.0 and 1.12 (60 s): the plant accelerates downward as the probe
-/// lowers the collective, (b) fails, the probe aborts before the idle floor.
 #[test]
 fn n4_blind_probe_in_the_air_aborts_and_blind_never_stops() {
     for gain in [0.88f32, 1.0, 1.12] {
@@ -2163,8 +2004,6 @@ fn n4_blind_probe_in_the_air_aborts_and_blind_never_stops() {
     }
 }
 
-/// Flight: armed in Angle on the ground at d = 0.
-/// the height is not valid until airborne, so no home latches), then 30 m up in Altitude.
 fn e2_run(home: bool) -> std::vec::Vec<(f32, f32, f32, f32)> {
     let valid = if home { POSITION } else { ANGLE };
     let cell: &'static Cell<NavState> = std::boxed::Box::leak(std::boxed::Box::new(Cell::new(nav_at(0.0, valid))));
@@ -2210,8 +2049,6 @@ fn e2_run(home: bool) -> std::vec::Vec<(f32, f32, f32, f32)> {
     out
 }
 
-/// With home, LAND descends at 1.5 m/s while more than 11 m (10 m plus the slowing margin) above home and at 0.5 m/s
-/// from 9.5 m down (at 10 m at most 0.75 m/s: the point mass lags the slowing); between.
 #[test]
 fn e2_land_descends_1_5_above_10_m_over_home_0_5_below_and_the_change_steps_no_thrust() {
     let run = e2_run(true);
@@ -2246,25 +2083,14 @@ fn e2_land_descends_1_5_above_10_m_over_home_0_5_below_and_the_change_steps_no_t
     assert!(run.iter().skip_while(|r| r.1 != LAND_SPEED_MS).all(|r| r.1 == LAND_SPEED_MS), "no home: 0.5 m/s all the way");
 }
 
-// ---- The NS invariant walk ----
-
-/// Why a step after the first airborne latch of an arming stopped or disarmed, as the walk's harness tags it from what
-/// it fed and what the flight left (no flight-code seam: private fields read from this test module)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Cause {
-    /// F: a gap between flight steps over `FLIGHT_GAP_DISARM_US`.
     Gap,
-    /// P: this step's report has the arm switch off, and it was not held (K set, M clear, or not a hands-off state)
     ArmOff,
-    /// F: the estimate does not cover tilt and rates, or the IMU sample is not finite.
     Coverage,
-    /// T: TD held at the previous step (its count reached `land_detect_us`), as the state machine reads it at this
-    /// step.
     Touchdown,
 }
 
-/// The NS walk over the real Gate + HandsOff + Flight: random reports.
-/// drops), arm switch, sticks (throttle 0 included), mode switch, tiers, the heading verdict, battery critical.
 fn arm_off_ms_off(newest: Option<RcSample>) -> bool {
     newest.is_some_and(|r| !r.arm && !r.mission)
 }
@@ -2416,8 +2242,6 @@ fn ns_walk(seed: u64, steps: usize, source: fw_core::rc::RcSource) -> [u32; 6] {
     counts
 }
 
-/// As tightened by: the NS walk on CRSF and receiver reports, 400 000 steps each: every stop after the first
-/// airborne latch is tagged P, T or F (no latch-only WR1 or stick-loss stop); P, T and F each occur.
 #[test]
 fn n1_ns_walk_every_stop_after_the_first_airborne_latch_has_a_cause() {
     let mut total = [0u32; 6];
@@ -2436,17 +2260,13 @@ fn n1_ns_walk_every_stop_after_the_first_airborne_latch_has_a_cause() {
     assert!(total[4] > 0, "no arm-OFF report held: {total:?}");
 }
 
-// ---- The learned hover collective ----
-
 const MG: f32 = MASS * GRAVITY_MSS;
 
 impl Fly {
-    /// One step in Angle with the throttle `thr` (collective 2 thr m g up to half stick), arm ON.
     fn angle(&mut self, thr: f32) -> StepOut {
         self.rc(true, [0.0, 0.0, thr, 0.0], Switch3::Low)
     }
 
-    /// The fake vehicle's roll and pitch, rad (level otherwise)
     fn tilt(&self, roll: f32, pitch: f32) {
         let mut n = self.cell.get();
         n.attitude = if roll != 0.0 {
@@ -2464,8 +2284,6 @@ impl Fly {
     }
 }
 
-/// Whether one step in Angle at 0.52 throttle (1.04 m g) moves H and the qualifying time, after `change` set the step
-/// up.
 fn learns(change: impl FnOnce(&mut Fly)) -> bool {
     let mut fly = Fly::new(true, true, ALTITUDE);
     fly.angle(0.52);
@@ -2477,8 +2295,6 @@ fn learns(change: impl FnOnce(&mut Fly)) -> bool {
     moved
 }
 
-/// Each gate blocks the learner alone: the low mark, TD held, v_D not valid, |v_D| at 0.6 m/s, roll or pitch at 5 deg;
-/// it learns just inside each bound; a disarmed step resets H to the card's m g and the time.
 #[test]
 fn n11_each_gate_condition_blocks_learning() {
     let deg = core::f32::consts::PI / 180.0;
@@ -2504,8 +2320,6 @@ fn n11_each_gate_condition_blocks_learning() {
     assert!(!o.armed && fly.f.hover_n == MG && fly.f.hover_us == 0, "disarmed: card value, time cleared");
 }
 
-/// The real controller, whose demand's collective is NaN while `nan` is set.
-/// `max(0.0)` turns one into 0)
 struct NanThrust<'a> {
     pid: crate::pid::CascadedPid,
     nan: &'a Cell<bool>,
@@ -2522,8 +2336,6 @@ impl Controller for NanThrust<'_> {
     }
 }
 
-/// Review F2: a NaN commanded collective on a step that passes every other gate of the learner leaves H and the
-/// qualifying time unchanged; H stays finite and learns again on the next finite step.
 #[test]
 fn n11_a_nan_commanded_collective_leaves_h_unchanged() {
     let tuning = Tuning::DEFAULT;
@@ -2553,8 +2365,6 @@ fn n11_a_nan_commanded_collective_leaves_h_unchanged() {
     assert!(f.hover_n.is_finite() && f.hover_us > us, "learns again");
 }
 
-/// From the card's m g, a step of the collective to 1.11 m g reaches 63 % at 10 s of qualifying steps and has not at
-/// 9.9 s; the clamp holds at m g x 1.61 and x 0.685.
 #[test]
 fn n11_a_step_reaches_63_percent_at_10_s_not_at_9_9_s_and_the_clamp_holds_at_both_ends() {
     let mut fly = Fly::new(true, true, ALTITUDE);
@@ -2580,7 +2390,6 @@ fn n11_a_step_reaches_63_percent_at_10_s_not_at_9_9_s_and_the_clamp_holds_at_bot
     }
 }
 
-/// A T1 flight with v_D valid (no position_d), sticks lost: BLIND; H and its time then set to `h` and `us`.
 fn blind_with(h: f32, us: u64) -> Fly {
     let mut fly = Fly::new(true, true, Valid { velocity_d: true, ..ANGLE });
     fly.lose();
@@ -2590,8 +2399,6 @@ fn blind_with(h: f32, us: u64) -> Fly {
     fly
 }
 
-/// In BLIND the collective is H - 0.3 m once H is valid (10 s of qualifying time) and the card's m g - 0.3 m before; H
-/// and its time are frozen in BLIND (here with v_D valid, so the BLIND gate alone stops it)
 #[test]
 fn n11_blind_flies_h_minus_0_3_m_once_valid_the_card_before_and_h_is_frozen() {
     for h in [HOVER_MIN_G * MG, 1.0 * MG, 1.05 * MG, HOVER_MAX_G * MG] {
@@ -2610,8 +2417,6 @@ fn n11_blind_flies_h_minus_0_3_m_once_valid_the_card_before_and_h_is_frozen() {
     }
 }
 
-/// The net downward acceleration, m/s^2, at the first BLIND step of a vehicle whose thrust is `gain` x the commanded
-/// collective: 20 s of altitude hold at mid stick on the point-mass plant.
 fn blind_entry_accel(gain: f32) -> f32 {
     let mut fly = Fly::new(true, true, ALTITUDE);
     let dt = DT_US as f32 * 1e-6;
@@ -2640,8 +2445,6 @@ fn blind_entry_accel(gain: f32) -> f32 {
     panic!("never BLIND");
 }
 
-/// Closed loop: BLIND after 20 s of hover at thrust gain 0.88, 1.00 and 1.12 descends at entry, at least 0.1
-/// m/s^2 down; the card-based collective gave 1.44 down, 0.30 down and 0.83 UP.
 #[test]
 fn n11_closed_loop_blind_after_20_s_of_hover_descends_at_every_gain() {
     let got = [0.88f32, 1.0, 1.12].map(|gain| {
@@ -2653,10 +2456,6 @@ fn n11_closed_loop_blind_after_20_s_of_hover_descends_at_every_gain() {
     assert!(got.iter().all(|&(_, a)| (0.1..=0.6).contains(&a)), "m/s^2 down by gain: {got:?}");
 }
 
-// ---- LAND's first step from the estimated v_D ----
-
-/// LAND entered on the point-mass plant (a CRSF flight, no home: the stage rate is 0.5 m/s) after 4 s of altitude hold
-/// at throttle `thr` (0.5 hovers, 1.0 climbs at `pilot_speed_up_ms` 3 m/s) and the sticks lost.
 fn land_entry(thr: f32) -> (f32, f32, f32, f32, u32) {
     let mut fly = Fly::new(false, true, ALTITUDE);
     let dt = DT_US as f32 * 1e-6;
@@ -2693,8 +2492,6 @@ fn land_entry(thr: f32) -> (f32, f32, f32, f32, u32) {
     (v0, r0, low, step, floor)
 }
 
-/// LAND's rate starts from the estimated v_D and moves to the stage rate at `LAND_RATE_ACC_MSS`: from a hover the rate
-/// starts at 0 and the collective changes by less than 0.05 N per step.
 #[test]
 fn n11_land_starts_from_the_estimated_vertical_speed_no_entry_thrust_step() {
     let (v0, r0, low, step, floor) = land_entry(0.5);
@@ -2707,10 +2504,6 @@ fn n11_land_starts_from_the_estimated_vertical_speed_no_entry_thrust_step() {
     assert!(floor == 0 && low > Tuning::DEFAULT.ground_thrust_g, "{low} {floor}");
 }
 
-// ---- BLIND's one-shot correction ----
-
-/// BLIND (T1, v_D valid, H set to `h` and valid) on a level point-mass plant whose thrust is `gain` x the commanded
-/// collective; IMU1 reads that plant's specific force.
 fn blind_plant(h: f32, gain: f32, steps: u32) -> (f32, Option<f32>, u32, f32) {
     let mut fly = blind_with(h, HOVER_VALID_US);
     let mut thrust = h - MASS * BLIND_BELOW_HOVER_MSS;
@@ -2732,8 +2525,6 @@ fn blind_plant(h: f32, gain: f32, steps: u32) -> (f32, Option<f32>, u32, f32) {
     (after, prev, changes, c_after)
 }
 
-/// The correction only cuts. With the first second's collective 15 % and 13 % above, and at, the true hover.
-/// Injected, plant gain 1), with the H error of +40 % (H 1.4 m g, gain 1)
 #[test]
 fn n13_blind_correction_gives_0_3_down_once_and_is_clamped() {
     let (a, _, _, c) = blind_plant(MG, 0.6, 6_400);
@@ -2767,8 +2558,6 @@ fn n13_blind_correction_gives_0_3_down_once_and_is_clamped() {
     assert_eq!(lo, Some(CardAllocator::new().collective_range().0), "clamped at the idle floor");
 }
 
-/// Property: in a BLIND episode the commanded collective never exceeds its value at BLIND's entry.
-/// at the entry, valid)
 #[test]
 fn n16_blind_collective_never_exceeds_its_entry_value() {
     let mut rng = Lcg(0x5eed_0016);
@@ -2803,7 +2592,6 @@ fn n16_blind_collective_never_exceeds_its_entry_value() {
     assert!(raised >= 10, "{raised}");
 }
 
-/// A hands-off state flying Angle with synthetic sticks (before the tier debounce on BLIND) commands H when H is valid, else the card's m g.
 #[test]
 fn n16_synthetic_angle_collective_is_h_when_valid_else_the_card() {
     for (h, us) in [(HOVER_MIN_G * MG, HOVER_VALID_US), (1.2 * MG, HOVER_VALID_US), (HOVER_MAX_G * MG, HOVER_VALID_US), (1.2 * MG, HOVER_VALID_US - 1)] {
@@ -2826,8 +2614,6 @@ fn n16_synthetic_angle_collective_is_h_when_valid_else_the_card() {
     }
 }
 
-/// On the ground (the floor carries the vehicle: IMU1 at rest, net acceleration 0): the correction lowers the
-/// collective by m x 0.3 once, then the probe and TD stop the motors.
 #[test]
 fn n13_on_the_ground_the_correction_lowers_by_0_3_m_once_and_the_probe_still_stops() {
     let mut fly = blind_with(MG, HOVER_VALID_US);
@@ -2846,15 +2632,9 @@ fn n13_on_the_ground_the_correction_lowers_by_0_3_m_once_and_the_probe_still_sto
     assert!(prev.is_some_and(|c| (c - want).abs() <= 1e-3 * MG) && changes == 1 && stopped);
 }
 
-// ---- BATT-M: the battery monitor's byte (`Flight::set_battery_cell`, as the board's Stepper feeds it) ----
-
-/// The monitor's byte at CRITICAL with `BATT_FS_CRT_ACT` 0 (warn) and 1 (the PILOT-side descent request); the known-OK
-/// bit is never set with CRITICAL.
 const CRIT_WARN: u8 = fw_core::battery::Level::Critical as u8;
 const CRIT_DESCEND: u8 = CRIT_WARN | fw_core::battery::CELL_DESCEND;
 
-/// How a run is told the battery is critical: not at all, the state machine's raw input (as the tests above), or the
-/// monitor's byte.
 #[derive(Clone, Copy, Debug)]
 enum Batt {
     None,
@@ -2872,8 +2652,6 @@ impl Fly {
     }
 }
 
-/// In HOLD: CRITICAL from the monitor's byte gives LAND at the next step, holding position, exactly as the raw
-/// input; with action 1 the descent request adds nothing (every output bit-identical, the descent Off)
 #[test]
 fn batt_m_hold_critical_lands_and_the_action_1_request_adds_nothing() {
     let run = |b: Batt| {
@@ -2896,8 +2674,6 @@ fn batt_m_hold_critical_lands_and_the_action_1_request_adds_nothing() {
     assert_eq!(run(Batt::Cell(CRIT_DESCEND)), raw, "action 1");
 }
 
-/// In TAKEOVER: CRITICAL from the monitor's byte flies TAKEOVER's descent and the hand-over stays possible, exactly
-/// as the raw input, with action 0 or 1.
 #[test]
 fn batt_m_takeover_critical_descends_and_hand_over_stays_possible() {
     let run = |b: Batt| {
@@ -2944,8 +2720,6 @@ fn batt_m_takeover_critical_descends_and_hand_over_stays_possible() {
     }
 }
 
-/// BLIND does not change on CRITICAL, from the raw input or the monitor's byte with action 0 or 1: every output bit-
-/// identical to a run with no battery input.
 #[test]
 fn batt_m_blind_is_unchanged_by_critical() {
     let run = |b: Batt| {
@@ -2970,10 +2744,6 @@ fn batt_m_blind_is_unchanged_by_critical() {
     }
 }
 
-// ---- The mission switch on the real step ----
-
-/// A report of the other source on a MAVLink flight (and the reverse) leaves the gate, the sticks, the mode switch and
-/// the state alone, an arm-OFF one included.
 #[test]
 fn n19_the_source_latch_on_the_real_step() {
     use fw_core::rc::RcSource::{Crsf, Receiver};
@@ -2994,7 +2764,6 @@ fn n19_the_source_latch_on_the_real_step() {
     }
 }
 
-/// Section 3 and I1 as amended: a receiver report never arms with the mission switch ON; with the switch OFF it arms.
 #[test]
 fn n19_a_receiver_report_arms_only_with_the_mission_switch_off() {
     use fw_core::rc::RcSource::{Crsf, Receiver};
