@@ -629,7 +629,9 @@ mod tests {
         t: u64,
         rc: Option<RcSample>,
         levels: Option<[u16; 4]>,
+        #[cfg(not(feature = "restart-bench"))]
         hands_off: bool,
+        #[cfg(not(feature = "restart-bench"))]
         arm_off_holds: bool,
     }
 
@@ -652,16 +654,20 @@ mod tests {
             t: *t,
             rc,
             levels: if rng.chance(2) { None } else { LEVELS },
+            #[cfg(not(feature = "restart-bench"))]
             hands_off: rng.chance(500),
+            #[cfg(not(feature = "restart-bench"))]
             arm_off_holds: rng.chance(500),
         }
     }
 
+    #[cfg(not(feature = "restart-bench"))]
     struct LatchModel {
         stop: Option<u64>,
         fall: u8,
     }
 
+    #[cfg(not(feature = "restart-bench"))]
     impl LatchModel {
         const NEW: LatchModel = LatchModel { stop: None, fall: 0 };
 
@@ -689,11 +695,13 @@ mod tests {
         }
     }
 
+    #[cfg(not(feature = "restart-bench"))]
     struct AirFacts {
         f_ms2: [f32; 3],
         attitude: [f32; 4],
     }
 
+    #[cfg(not(feature = "restart-bench"))]
     fn random_air(rng: &mut Rng, falling: bool) -> AirFacts {
         let unit = |rng: &mut Rng| (rng.next() % 10_001) as f32 / 10_000.0;
         let z = match rng.next() % 1000 {
@@ -709,6 +717,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(feature = "restart-bench"))]
     #[test]
     fn gate_walk_flags_never_arm_outside_the_switch_cycle() {
         static HS_WALK: Handshake = Handshake::new();
@@ -955,6 +964,7 @@ mod tests {
         assert!(gate.accepts(&report(t, true, 0.0)));
     }
 
+    #[cfg(not(feature = "restart-bench"))]
     #[test]
     fn gate_and_hands_off_joint_walk_wr3() {
         use crate::hands_off::{Command, HandsOff, Inputs, Link, MissionFacts, State, StationCommand, Tier};

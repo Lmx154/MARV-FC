@@ -1,8 +1,12 @@
 extern crate std;
 
-use super::althold_tests::{ALTITUDE, ANGLE, DT_US, TestFlight, flight, input, nav_at};
+use super::althold_tests::{ALTITUDE, DT_US, TestFlight, flight, input, nav_at};
 use super::*;
-use crate::hands_off::{Command, CommandResult, DenyReason, Link, StationCommand};
+#[cfg(not(feature = "restart-bench"))]
+use super::althold_tests::ANGLE;
+use crate::hands_off::DenyReason;
+#[cfg(not(feature = "restart-bench"))]
+use crate::hands_off::{Command, CommandResult, Link, StationCommand};
 use crate::station;
 use core::cell::Cell;
 use fw_core::flight_cmd::{ACCEPTED, FlightCommand, Mailbox, request_byte};
@@ -94,8 +98,10 @@ fn a_command_through_the_mailbox_is_applied_on_the_step_that_takes_it_and_answer
     m.end(s, 0);
 }
 
+#[cfg(not(feature = "restart-bench"))]
 struct Lcg(u64);
 
+#[cfg(not(feature = "restart-bench"))]
 impl Lcg {
     fn next(&mut self) -> u64 {
         self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
@@ -109,6 +115,7 @@ impl Lcg {
     }
 }
 
+#[cfg(not(feature = "restart-bench"))]
 #[test]
 fn n_no_command_in_any_state_disarms_or_stops_the_motors() {
     let mut accepted = std::collections::BTreeMap::<(u8, u8), u32>::new();

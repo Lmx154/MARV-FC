@@ -189,6 +189,7 @@ fn the_restart_altitude_needs_coverage_and_a_mode_switch_change_cancels_it() {
     }
 }
 
+#[cfg(not(feature = "restart-bench"))]
 #[test]
 fn a_ground_stop_then_free_fall_is_refused() {
     let mut r = Rig::new(RcSource::Crsf, Switch3::Low, ALTITUDE);
@@ -214,6 +215,7 @@ fn a_ground_stop_then_free_fall_is_refused() {
     assert_eq!(r.f.arm_note(), Some(ArmNote::Refused(Refusal::Thr)));
 }
 
+#[cfg(not(feature = "restart-bench"))]
 #[test]
 fn one_sample_at_or_above_0_25_g_after_the_latch_clears_it_for_good() {
     for (at, bump, restarts) in [(200u64, 0.26f32, false), (200, 0.24, true), (SETTLED - 1, 0.26, true)] {
@@ -255,6 +257,7 @@ fn the_restart_window_ends_5_s_after_the_stop() {
     }
 }
 
+#[cfg(not(feature = "restart-bench"))]
 #[test]
 fn a_non_finite_sample_clears_the_latch_for_good() {
     let mut r = Rig::new(RcSource::Crsf, Switch3::Low, ALTITUDE);
@@ -301,6 +304,7 @@ fn a_receiver_report_with_the_mission_switch_on_is_refused() {
     assert_eq!(r.f.arm_note(), Some(ArmNote::Refused(Refusal::Ms)));
 }
 
+#[cfg(not(feature = "restart-bench"))]
 fn raw_346(switch6: Switch3, settle_off: bool) -> (StepOut, Vec<(u64, FallNote)>, Rig, u64) {
     const STOP_T: u64 = 621_167_991;
     const EDGE_T: u64 = 621_797_555;
@@ -339,6 +343,7 @@ fn raw_346(switch6: Switch3, settle_off: bool) -> (StepOut, Vec<(u64, FallNote)>
     (edge.expect("the edge step"), notes, r, stop)
 }
 
+#[cfg(not(feature = "restart-bench"))]
 #[test]
 fn raw_log_346_replay_restarts() {
     for switch6 in [Switch3::Low, Switch3::High] {
@@ -405,4 +410,52 @@ fn restart_msg_texts() {
     for (why, token) in offs {
         assert_eq!(text(&fall_msg(FallNote::Off(why))), std::format!("FALL off {token}"));
     }
+}
+
+#[cfg(feature = "restart-bench")]
+fn ground_stop() -> (Rig, u64) {
+    let mut r = Rig::new(RcSource::Crsf, Switch3::Low, ALTITUDE);
+    r.step(Some(false), 0.0, REST);
+    r.step(Some(true), 0.0, REST);
+    for k in 0..400 {
+        r.step((k % 8 == 0).then_some(true), 0.8, REST);
+    }
+    for k in 0..2_400 {
+        r.step((k % 8 == 0).then_some(true), 0.0, REST);
+    }
+    assert!(!r.f.airborne && r.f.hands_off.ever_airborne() && r.f.still_us >= Tuning::DEFAULT.land_detect_us, "landed");
+    let o = r.step(Some(false), 0.0, REST);
+    assert!(!o.armed);
+    let t = r.t;
+    (r, t)
+}
+
+#[cfg(feature = "restart-bench")]
+#[test]
+fn a_bench_ground_stop_opens_the_restart_window() {
+    let (mut r, stop) = ground_stop();
+    assert_eq!(r.f.fall_note(), None);
+    let notes = r.fall(stop, steps_to(630), 0.74, |_| g_frac(0.05));
+    assert_eq!(notes, [(SETTLED, FallNote::On)]);
+}
+
+#[cfg(feature = "restart-bench")]
+#[test]
+fn a_bench_arm_on_within_the_window_restarts_the_motors_without_free_fall() {
+    let (mut r, stop) = ground_stop();
+    r.fall(stop, steps_to(630), 0.74, |_| REST);
+    let o = r.on_at(stop, after(stop, 630), 0.74, REST);
+    assert!(o.armed && o.motors.throttles().is_some(), "bench restart");
+    assert!(matches!(r.f.arm_note(), Some(ArmNote::Restart { .. })), "{:?}", r.f.arm_note());
+}
+
+#[cfg(feature = "restart-bench")]
+#[test]
+fn a_bench_arm_on_after_the_window_does_not_restart() {
+    let (mut r, stop) = ground_stop();
+    let late = RESTART_WINDOW_US / 1_000 + 200;
+    r.fall(stop, steps_to(late), 0.74, |_| REST);
+    let o = r.on_at(stop, after(stop, late), 0.74, REST);
+    assert!(!o.armed && o.motors.throttles().is_none(), "late arm ON");
+    assert_eq!(r.f.arm_note(), Some(ArmNote::Refused(Refusal::Thr)));
 }

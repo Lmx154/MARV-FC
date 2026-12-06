@@ -225,6 +225,7 @@ fn a_change_of_the_mode_switch_cancels_until_disarm() {
     assert_eq!(f.batt_descent(), BattDescent::Descending);
 }
 
+#[cfg(not(feature = "restart-bench"))]
 #[test]
 fn a_request_standing_across_a_quick_rearm_starts_nothing_until_a_new_edge() {
     let tuning = Tuning::DEFAULT;

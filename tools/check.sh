@@ -15,7 +15,7 @@ Every gate that needs no hardware, stopping at the first failing step:
   3. firmware-clippy  cargo clippy --release --bin marv-v2-firmware -- -D warnings; then the examples that must not compile,
                   each failing cargo check --release --example with its error: motor_command_negative E0451 (a motor
                   command built outside the gate), sim_hook_negative E0599 (the simulator's heading override in the board image)
-  4. host-test    cargo host-test -p fw-core -p fw-flight -p fw-settings
+  4. host-test    cargo host-test -p fw-core -p fw-flight -p fw-settings; then cargo host-test -p fw-flight --features restart-bench
   5. deps         tools/deps.py: each crate's [package.metadata.marv] forbidden-deps, against cargo tree (no ELF needed)
   6. build        cargo clean --release -p marv-v2-firmware, then cargo build --release (no features)
   7. gates        tools/gates.sh on that ELF (the gates tools/run.sh applies before flashing)
@@ -155,6 +155,7 @@ if [ -z "$selector" ]; then
     done
     echo "== step 4: host-test"
     cargo host-test -p fw-core -p fw-flight -p fw-settings || fail "host-test"
+    cargo host-test -p fw-flight --features restart-bench || fail "host-test restart-bench"
 fi
 if [ "$selector" != res ]; then
     echo "== step 5: deps"

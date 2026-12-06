@@ -2,7 +2,9 @@ extern crate std;
 
 use super::althold_tests::{ALTITUDE, ANGLE, DT_US, TestFlight, flight, input, nav_at};
 use super::*;
-use crate::hands_off::{Command, Link, StationCommand};
+use crate::hands_off::Command;
+#[cfg(not(feature = "restart-bench"))]
+use crate::hands_off::{Link, StationCommand};
 use core::cell::Cell;
 
 const POSITION: Valid = Valid {
@@ -38,6 +40,7 @@ impl Lcg {
     }
 }
 
+#[cfg(not(feature = "restart-bench"))]
 fn fnv(h: &mut u64, bytes: &[u8]) {
     for &b in bytes {
         *h ^= u64::from(b);
@@ -45,6 +48,7 @@ fn fnv(h: &mut u64, bytes: &[u8]) {
     }
 }
 
+#[cfg(not(feature = "restart-bench"))]
 fn digest_step(h: &mut u64, o: &StepOut) {
     fnv(h, std::format!("{o:?}").replace(", accel_ne_mss: [0.0, 0.0] }", " }").replace(", accel_d_mss: 0.0 }", " }").as_bytes());
     let mut b = [0u8; 256];
@@ -56,10 +60,12 @@ fn digest_step(h: &mut u64, o: &StepOut) {
     fnv(h, &b[..n]);
 }
 
+#[cfg(not(feature = "restart-bench"))]
 fn walk(seed: u64, steps: usize, setup: impl FnOnce(&mut TestFlight)) -> (u64, Option<u64>, [u32; 5]) {
     walk_with(seed, steps, fw_core::rc::RcSource::Crsf, setup)
 }
 
+#[cfg(not(feature = "restart-bench"))]
 fn walk_with(seed: u64, steps: usize, source: fw_core::rc::RcSource, setup: impl FnOnce(&mut TestFlight)) -> (u64, Option<u64>, [u32; 5]) {
     let tuning = Tuning::DEFAULT;
     let cell = Cell::new(nav_at(0.0, ANGLE));
@@ -131,24 +137,28 @@ fn walk_with(seed: u64, steps: usize, source: fw_core::rc::RcSource, setup: impl
     (h, prefix, counts)
 }
 
+#[cfg(not(feature = "restart-bench"))]
 const WALK_PREFIX: [(u64, u64); 3] = [
     (0x5eed_0b01, 0x0ce8_885c_20c6_9bc2),
     (0x5eed_0b02, 0xb549_0ab1_54da_8aea),
     (0x5eed_0b03, 0xc9fa_8427_65d2_198c),
 ];
 
+#[cfg(not(feature = "restart-bench"))]
 const WALK_GOLDEN_HEADING_OFF: [(u64, u64); 3] = [
     (0x5eed_0b01, 0x0fd4_2016_f8e8_281a),
     (0x5eed_0b02, 0xb381_933b_acbd_267c),
     (0x5eed_0b03, 0xf870_4fc9_e3aa_65ba),
 ];
 
+#[cfg(not(feature = "restart-bench"))]
 const WALK_GOLDEN: [(u64, u64); 3] = [
     (0x5eed_0b01, 0x7b75_8043_b255_95a7),
     (0x5eed_0b02, 0xc7ee_2daa_e36c_c0ae),
     (0x5eed_0b03, 0xf575_4610_cff9_73e8),
 ];
 
+#[cfg(not(feature = "restart-bench"))]
 #[test]
 fn i2_crsf_walk_digests_are_the_goldens() {
     let (mut got, mut want) = (std::vec::Vec::new(), std::vec::Vec::new());
@@ -164,6 +174,7 @@ fn i2_crsf_walk_digests_are_the_goldens() {
     assert_eq!(got, want);
 }
 
+#[cfg(not(feature = "restart-bench"))]
 #[test]
 fn i2_control_a_mavlink_flight_changes_the_flights() {
     for ((seed, golden), (seed_off, golden_off)) in WALK_GOLDEN.into_iter().zip(WALK_GOLDEN_HEADING_OFF) {
@@ -2083,6 +2094,7 @@ fn e2_land_descends_1_5_above_10_m_over_home_0_5_below_and_the_change_steps_no_t
     assert!(run.iter().skip_while(|r| r.1 != LAND_SPEED_MS).all(|r| r.1 == LAND_SPEED_MS), "no home: 0.5 m/s all the way");
 }
 
+#[cfg(not(feature = "restart-bench"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Cause {
     Gap,
@@ -2091,10 +2103,12 @@ enum Cause {
     Touchdown,
 }
 
+#[cfg(not(feature = "restart-bench"))]
 fn arm_off_ms_off(newest: Option<RcSample>) -> bool {
     newest.is_some_and(|r| !r.arm && !r.mission)
 }
 
+#[cfg(not(feature = "restart-bench"))]
 fn ns_walk(seed: u64, steps: usize, source: fw_core::rc::RcSource) -> [u32; 6] {
     let receiver = source == fw_core::rc::RcSource::Receiver;
     let (mut msw, mut mission) = (Lcg(seed ^ 0x5a5a), false);
@@ -2242,6 +2256,7 @@ fn ns_walk(seed: u64, steps: usize, source: fw_core::rc::RcSource) -> [u32; 6] {
     counts
 }
 
+#[cfg(not(feature = "restart-bench"))]
 #[test]
 fn n1_ns_walk_every_stop_after_the_first_airborne_latch_has_a_cause() {
     let mut total = [0u32; 6];
