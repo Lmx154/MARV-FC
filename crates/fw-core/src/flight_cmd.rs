@@ -18,13 +18,13 @@ pub enum Decoded {
     Command(FlightCommand),
 }
 
-pub fn decode(command: MavCmd, params: &[f32; 7]) -> Decoded {
+pub fn decode(command: MavCmd, params_any: &[f32; 7]) -> Decoded {
     match command {
         MavCmd::MAV_CMD_MISSION_START => Decoded::Command(FlightCommand::Start),
         MavCmd::MAV_CMD_NAV_RETURN_TO_LAUNCH => Decoded::Command(FlightCommand::Return),
-        MavCmd::MAV_CMD_DO_PAUSE_CONTINUE if params[0] == 0.0 => Decoded::Command(FlightCommand::Pause),
-        MavCmd::MAV_CMD_DO_SET_MODE if params[0] == 1.0 && params[1] == 3.0 => Decoded::Command(FlightCommand::Abort),
-        MavCmd::MAV_CMD_DO_SET_MODE if params[0] == 1.0 && params[1] == 6.0 => Decoded::Command(FlightCommand::Land),
+        MavCmd::MAV_CMD_DO_PAUSE_CONTINUE if params_any[0] == 0.0 => Decoded::Command(FlightCommand::Pause),
+        MavCmd::MAV_CMD_DO_SET_MODE if params_any[0] == 1.0 && params_any[1] == 3.0 => Decoded::Command(FlightCommand::Abort),
+        MavCmd::MAV_CMD_DO_SET_MODE if params_any[0] == 1.0 && params_any[1] == 6.0 => Decoded::Command(FlightCommand::Land),
         MavCmd::MAV_CMD_DO_PAUSE_CONTINUE | MavCmd::MAV_CMD_DO_SET_MODE => Decoded::BadParams,
         _ => Decoded::Other,
     }

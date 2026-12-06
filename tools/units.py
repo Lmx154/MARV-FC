@@ -126,14 +126,60 @@ def declared_type(node):
     return next((c for c in node.children if c.kind.endswith("_TYPE")), None)
 
 
+def flat(src, node):
+    return " ".join(src[node.start:node.end].decode(errors="replace").split())
+
+
+def is_float(typ):
+    return typ is not None and bool(FLOATS & set(idents(typ)))
+
+
 def item(node, src, line_of, kind, pub):
     name, typ = (named(node, "NAME") or [None])[0], declared_type(node)
-    if name is None or typ is None or not FLOATS & set(idents(typ)):
+    if name is None or not is_float(typ):
         return None
-    return (src[name.start:name.end].decode(), " ".join(src[typ.start:typ.end].decode(errors="replace").split()), line_of(name.start), kind, pub, tuples(typ))
+    return (src[name.start:name.end].decode(), flat(src, typ), line_of(name.start), kind, pub, tuples(typ), "")
 
 
-def items(node, src, line_of, enum_pub=None, variant=False):
+def binders(node):
+    if node.kind == "IDENT_PAT":
+        yield from named(node, "NAME")
+    for c in node.children:
+        yield from binders(c)
+
+
+def pattern_of(node):
+    return next((c for c in node.children if c.kind.endswith("_PAT")), None)
+
+
+def typed_binders(node, src, line_of, kind, pub, owner):
+    pat, typ = pattern_of(node), declared_type(node)
+    if pat is None or not is_float(typ):
+        return
+    direct = pat.kind == "IDENT_PAT"
+    for name in binders(pat):
+        yield (src[name.start:name.end].decode(), flat(src, typ), line_of(name.start), kind, pub and direct and kind == "param", False, owner)
+
+
+def signature(node, src):
+    params = named(node, "PARAM_LIST")
+    parts = [flat(src, p) for p in (params[0].children if params else []) if p.kind in ("SELF_PARAM", "PARAM")]
+    return f"({', '.join(parts)}) -> {flat(src, declared_type(named(node, 'RET_TYPE')[0]))}"
+
+
+def fn_items(node, src, line_of, ctx):
+    name, ret = (named(node, "NAME") or [None])[0], named(node, "RET_TYPE")
+    if name is None:
+        return
+    pub = bool(named(node, "VISIBILITY")) or ctx == "pub_trait"
+    if ctx != "trait_impl" and ret and is_float(declared_type(ret[0])):
+        yield (src[name.start:name.end].decode(), signature(node, src), line_of(name.start), "fn", pub, tuples(declared_type(ret[0])), "")
+    for params in named(node, "PARAM_LIST"):
+        for p in named(params, "PARAM"):
+            yield from typed_binders(p, src, line_of, "param", pub and ctx != "trait_impl", src[name.start:name.end].decode())
+
+
+def items(node, src, line_of, enum_pub=None, variant=False, ctx=None):
     if is_test(node, src):
         return
     pub = bool(named(node, "VISIBILITY"))
@@ -141,6 +187,15 @@ def items(node, src, line_of, enum_pub=None, variant=False):
         enum_pub = pub
     elif node.kind == "VARIANT":
         variant = True
+    elif node.kind == "TRAIT":
+        ctx = "pub_trait" if pub else "trait"
+    elif node.kind == "IMPL":
+        ctx = "trait_impl" if named(node, "FOR_KW") else "inherent"
+    elif node.kind == "FN":
+        yield from fn_items(node, src, line_of, ctx)
+        ctx = None
+    elif node.kind == "LET_STMT":
+        yield from typed_binders(node, src, line_of, "let", False, "")
     elif node.kind == "RECORD_FIELD":
         found = item(node, src, line_of, "field", enum_pub if variant else pub)
         if found:
@@ -150,7 +205,7 @@ def items(node, src, line_of, enum_pub=None, variant=False):
         if found:
             yield found
     for c in node.children:
-        yield from items(c, src, line_of, enum_pub, variant)
+        yield from items(c, src, line_of, enum_pub, variant, ctx)
 
 
 def has_suffix(name, vocabulary):
@@ -163,15 +218,28 @@ def forbidden(name):
     return next((s for s in FORBIDDEN if low == s or low.endswith("_" + s)), None)
 
 
+def label(kind, pub):
+    vis = "pub" if pub else "private"
+    return {"fn": f"a {vis} fn returning a float", "param": "a float parameter", "let": "a float let binding"}.get(kind, f"a {vis} float {kind}")
+
+
+def tuple_message(kind, pub):
+    return "returns a tuple: cannot carry one unit suffix" if kind == "fn" else f"{label(kind, pub)} of tuple type cannot carry one unit suffix"
+
+
+def missing_message(kind, pub):
+    return "no vocabulary suffix on a float parameter of a pub fn" if kind == "param" else f"no vocabulary suffix on {label(kind, pub)}"
+
+
 def judge(found, vocabulary):
-    name, _, _, kind, pub, tuple_typed = found
+    name, _, _, kind, pub, tuple_typed, _ = found
     bad = forbidden(name)
     if bad:
-        return f"forbidden suffix _{bad} on a {'pub' if pub else 'private'} float {kind} (float _ms is metres per second: _mps; _mss and _ms2: _mps2)"
+        return f"forbidden suffix _{bad} on {label(kind, pub)} (float _ms is metres per second: _mps; _mss and _ms2: _mps2)"
     if pub and tuple_typed:
-        return f"a pub float {kind} of tuple type cannot carry one unit suffix"
+        return tuple_message(kind, pub)
     if pub and not has_suffix(name, vocabulary):
-        return f"no vocabulary suffix on a pub float {kind}"
+        return missing_message(kind, pub)
     return None
 
 
@@ -186,7 +254,7 @@ def check_file(path, shown, vocabulary, who):
     for found in items(root, src, line_of):
         why = judge(found, vocabulary)
         if why:
-            out.append((shown, found[2], found[0], found[1], f"{who}: {why}"))
+            out.append((shown, found[2], f"{found[6]}::{found[0]}" if found[6] and found[3] == "param" else found[0], found[1], f"{who}: {why}"))
     return out
 
 
@@ -229,8 +297,10 @@ def crate_files(chosen, meta):
 
 def main():
     ap = argparse.ArgumentParser(description=f"Unit names: every workspace package with {TABLE} {KEY} = true has, in its tracked .rs files outside #[cfg(test)], "
-                                 "*_tests.rs and examples/, a unit suffix from tools/units.toml on every pub float field, const and static (tokens from `rust-analyzer parse`), "
-                                 "and no float field, const or static of any visibility ending in _ms, _mss or _ms2.")
+                                 "*_tests.rs and examples/, a unit suffix from tools/units.toml on every pub float field, const and static, on every pub fn (or method of a pub trait, "
+                                 "but not of a trait impl) returning a float and on every float parameter of one (tokens from `rust-analyzer parse`), "
+                                 "no pub fn returning a tuple with a float, "
+                                 "and no float field, const, static, fn result, fn parameter or typed let ending in _ms, _mss or _ms2.")
     ap.add_argument("--file", help="ad hoc: this one file as if its crate had opted in")
     ap.add_argument("--vocabulary", default=VOCABULARY, help="the unit vocabulary (default tools/units.toml)")
     ap.add_argument("--survey", action="store_true", help="every workspace package as if it had opted in, every violation printed, exit 0")
@@ -241,21 +311,22 @@ def main():
         report(found, SHOWN)
         return 1 if found else 0
     meta = json.loads(run(["cargo", "metadata", "--format-version", "1", "--no-deps", "--offline", "--locked"]))
-    chosen = packages(meta, args.survey)
+    surveying = args.survey
+    chosen = packages(meta, surveying)
     if not chosen:
         fatal(f"no workspace package has {TABLE} {KEY} = true")
     files, manifests = crate_files(chosen, meta)
     findings = []
     for crate, paths in sorted(files.items()):
         for f in paths:
-            findings += check_file(os.path.join(ROOT, f), f, vocabulary, f"{crate} declares {KEY} in {manifests[crate]}" if not args.survey else f"{crate} (survey)")
-    if args.survey:
+            findings += check_file(os.path.join(ROOT, f), f, vocabulary, f"{crate} declares {KEY} in {manifests[crate]}" if not surveying else f"{crate} (survey)")
+    if surveying:
         report(findings, 0)
         return 0
     if findings:
         report(findings, SHOWN)
         return 1
-    print(f"units: {len(files)} unit-names crate(s), {sum(map(len, files.values()))} tracked .rs file(s), every pub float field, const and static has a unit suffix")
+    print(f"units: {len(files)} unit-names crate(s), {sum(map(len, files.values()))} tracked .rs file(s), every pub float field, const, static, fn result and fn parameter has a unit suffix, no pub fn returns a tuple of floats")
     return 0
 
 

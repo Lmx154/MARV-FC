@@ -104,17 +104,23 @@ pub struct ImuOffsets {
     pub accel_mps2: [f32; 3],
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GyroAccel {
+    pub gyro_rads: [f32; 3],
+    pub accel_mps2: [f32; 3],
+}
+
 impl ImuOffsets {
     pub const ZERO: Self = Self {
         gyro_rads: [0.0; 3],
         accel_mps2: [0.0; 3],
     };
 
-    pub fn remove(&self, gyro_rads: [f32; 3], accel_mps2: [f32; 3]) -> ([f32; 3], [f32; 3]) {
-        (
-            sub(gyro_rads, self.gyro_rads),
-            sub(accel_mps2, self.accel_mps2),
-        )
+    pub fn remove(&self, gyro_rads: [f32; 3], accel_mps2: [f32; 3]) -> GyroAccel {
+        GyroAccel {
+            gyro_rads: sub(gyro_rads, self.gyro_rads),
+            accel_mps2: sub(accel_mps2, self.accel_mps2),
+        }
     }
 
     #[inline(always)]
@@ -124,9 +130,15 @@ impl ImuOffsets {
         board: Rotation,
         gyro_rads: [f32; 3],
         accel_mps2: [f32; 3],
-    ) -> ([f32; 3], [f32; 3]) {
-        let (gyro, accel) = self.remove(mount.rotate(gyro_rads), mount.rotate(accel_mps2));
-        (board.rotate(gyro), board.rotate(accel))
+    ) -> GyroAccel {
+        let GyroAccel {
+            gyro_rads: gyro,
+            accel_mps2: accel,
+        } = self.remove(mount.rotate_any(gyro_rads), mount.rotate_any(accel_mps2));
+        GyroAccel {
+            gyro_rads: board.rotate_any(gyro),
+            accel_mps2: board.rotate_any(accel),
+        }
     }
 
     pub fn unpublish(
@@ -134,18 +146,18 @@ impl ImuOffsets {
         board: Rotation,
         gyro_rads: [f32; 3],
         accel_mps2: [f32; 3],
-    ) -> ([f32; 3], [f32; 3]) {
+    ) -> GyroAccel {
         self.restore(
             board.rotate_inverse_any(gyro_rads),
             board.rotate_inverse_any(accel_mps2),
         )
     }
 
-    pub fn restore(&self, gyro_rads: [f32; 3], accel_mps2: [f32; 3]) -> ([f32; 3], [f32; 3]) {
-        (
-            add(gyro_rads, self.gyro_rads),
-            add(accel_mps2, self.accel_mps2),
-        )
+    pub fn restore(&self, gyro_rads: [f32; 3], accel_mps2: [f32; 3]) -> GyroAccel {
+        GyroAccel {
+            gyro_rads: add(gyro_rads, self.gyro_rads),
+            accel_mps2: add(accel_mps2, self.accel_mps2),
+        }
     }
 }
 
@@ -752,28 +764,40 @@ mod tests {
             accel_mps2: ACCEL_OFF,
         };
         let (gyro, accel) = ([0.3, -0.7, 1.1], [1.0, -2.0, 3.0]);
-        let (pg, pa) = off.publish(MOUNT, board, gyro, accel);
+        let GyroAccel {
+            gyro_rads: pg,
+            accel_mps2: pa,
+        } = off.publish(MOUNT, board, gyro, accel);
         assert!(close(
             pg,
-            board.rotate(sub(MOUNT.rotate(gyro), GYRO_OFF)),
+            board.rotate_any(sub(MOUNT.rotate_any(gyro), GYRO_OFF)),
             1e-6
         ));
         assert!(close(
             pa,
-            board.rotate(sub(MOUNT.rotate(accel), ACCEL_OFF)),
+            board.rotate_any(sub(MOUNT.rotate_any(accel), ACCEL_OFF)),
             1e-6
         ));
-        let (g2, a2) = off.unpublish(board, pg, pa);
-        assert!(close(g2, MOUNT.rotate(gyro), 1e-5), "{g2:?}");
-        assert!(close(a2, MOUNT.rotate(accel), 1e-5), "{a2:?}");
+        let GyroAccel {
+            gyro_rads: g2,
+            accel_mps2: a2,
+        } = off.unpublish(board, pg, pa);
+        assert!(close(g2, MOUNT.rotate_any(gyro), 1e-5), "{g2:?}");
+        assert!(close(a2, MOUNT.rotate_any(accel), 1e-5), "{a2:?}");
     }
 
     #[test]
     fn the_calibrations_recover_the_injected_offsets_through_a_yaw_90_board() {
         let board = Rotation::Yaw90;
         let (chip_gyro, chip_accel) = chip_sample(board);
-        let (pg, pa) = ImuOffsets::ZERO.publish(MOUNT, board, chip_gyro, chip_accel);
-        let (g, a) = ImuOffsets::ZERO.unpublish(board, pg, pa);
+        let GyroAccel {
+            gyro_rads: pg,
+            accel_mps2: pa,
+        } = ImuOffsets::ZERO.publish(MOUNT, board, chip_gyro, chip_accel);
+        let GyroAccel {
+            gyro_rads: g,
+            accel_mps2: a,
+        } = ImuOffsets::ZERO.unpublish(board, pg, pa);
         let mut run = Run::start(Kind::Gyro, [true, true], board).unwrap();
         let out = feed(&mut run, |_| (g, a));
         let Outcome::Done([Some(og), Some(_)]) = out else {
@@ -810,12 +834,24 @@ mod tests {
             gyro_rads: BIAS,
             accel_mps2: [0.1, -0.2, 0.3],
         };
-        let (g, a) = off.remove([0.1, 0.2, 0.3], [1.0, 2.0, 3.0]);
+        let GyroAccel {
+            gyro_rads: g,
+            accel_mps2: a,
+        } = off.remove([0.1, 0.2, 0.3], [1.0, 2.0, 3.0]);
         assert!(close(g, [0.088, 0.234, 0.295], 1e-6));
         assert!(close(a, [0.9, 2.2, 2.7], 1e-6));
-        let (g2, a2) = off.restore(g, a);
+        let GyroAccel {
+            gyro_rads: g2,
+            accel_mps2: a2,
+        } = off.restore(g, a);
         assert!(close(g2, [0.1, 0.2, 0.3], 1e-6) && close(a2, [1.0, 2.0, 3.0], 1e-6));
-        assert_eq!(ImuOffsets::ZERO.remove(BIAS, BIAS), (BIAS, BIAS));
+        assert_eq!(
+            ImuOffsets::ZERO.remove(BIAS, BIAS),
+            GyroAccel {
+                gyro_rads: BIAS,
+                accel_mps2: BIAS
+            }
+        );
     }
 
     #[test]
@@ -1124,7 +1160,7 @@ mod tests {
     #[test]
     fn the_test_mount_is_its_own_inverse_and_the_test_board_is_not() {
         let v = [0.3, -1.7, 2.9];
-        assert_eq!(MOUNT.rotate(MOUNT.rotate(v)), v);
-        assert_ne!(Rotation::Yaw90.rotate(Rotation::Yaw90.rotate(v)), v);
+        assert_eq!(MOUNT.rotate_any(MOUNT.rotate_any(v)), v);
+        assert_ne!(Rotation::Yaw90.rotate_any(Rotation::Yaw90.rotate_any(v)), v);
     }
 }

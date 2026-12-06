@@ -13,8 +13,7 @@ use fw_core::xcore::{
 };
 use fw_flight::alloc::CardAllocator;
 use fw_flight::esc::log_fields;
-use fw_flight::eskf::{Eskf, EskfError, EskfStats, RING};
-use fw_flight::eskf_n0::{POS, VEL};
+use fw_flight::eskf::{Biases, Eskf, EskfError, EskfStats, NominalState, RING};
 use fw_flight::eskf_out::{EskfSteer, SteerMix};
 use fw_flight::gate::MotorCommand;
 use fw_flight::gnc::{NavState, Sensors, Setpoint};
@@ -107,14 +106,14 @@ pub struct EstStat {
 
 impl EstStat {
     fn of_core(core: &Eskf) -> Self {
-        let (_, v, p) = core.nominal();
+        let NominalState { v_mps: v, p_m: p, .. } = core.nominal();
         let sig = core.sigmas();
         EstStat {
             valid: core_valid(core),
             d_m: p[2],
             vd_mps: v[2],
-            sigma_d_m: sig[POS + 2],
-            sigma_vd_mps: sig[VEL + 2],
+            sigma_d_m: sig.pos_m[2],
+            sigma_vd_mps: sig.vel_mps[2],
         }
     }
 
@@ -615,10 +614,10 @@ impl Stepper {
         if p0 != self.predicts[0] {
             self.predicts[0] = p0;
             if armed || p0 % 8 == 0 {
-                let (bg, ba) = core.biases();
+                let Biases { bg_rads: bg, ba_mps2: ba } = core.biases();
                 self.log.push_with(NKF, |b| encode_nkf(b, 0, &out.nav, bg, ba));
                 if let Some(t_us) = core.horizon_us() {
-                    let (q, v, p) = core.nominal();
+                    let NominalState { q_quat: q, v_mps: v, p_m: p } = core.nominal();
                     let valid = core_valid(core);
                     self.log.push_with(dflog::NKF1.length.into(), |b| {
                         dflog::encode_nkf1(b, t_us, 2, q, v, p, valid)
@@ -650,7 +649,7 @@ impl Stepper {
             if p1 != self.predicts[1] {
                 self.predicts[1] = p1;
                 if armed || p1 % 8 == 0 {
-                    let (bg, ba) = vert.biases();
+                    let Biases { bg_rads: bg, ba_mps2: ba } = vert.biases();
                     self.log.push_with(NKF, |b| encode_nkf(b, 1, nav, bg, ba));
                 }
             }
@@ -857,8 +856,8 @@ impl Stepper {
                 dflog::encode_lrn(
                     b,
                     out.t_us,
-                    last.map(|s| s.0),
-                    last.map(|s| s.1),
+                    last.map(|s| s.predicted_rads),
+                    last.map(|s| s.measured_rads),
                     top.map(|t| t.map_or(-1, |v| v as i16)),
                     plateau,
                     kf,

@@ -15,6 +15,12 @@ pub fn isa_height_m(pressure_pa: f32) -> f32 {
     ISA_T0_K / ISA_LAPSE_K_M * (1.0 - libm::powf(pressure_pa / ISA_P0_PA, exponent))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BaroInnovation {
+    pub inn_meas: f32,
+    pub var_meas2: f32,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct VertKf {
     x_d_vd_bd: [f32; 3],
@@ -28,7 +34,7 @@ pub struct VertKf {
     rejected: u32,
     resets: u32,
     predicts: u32,
-    last_baro: (f32, f32),
+    last_baro: BaroInnovation,
     predict_us: u64,
     baro_delay_us: u64,
     baro_sigma_m: f32,
@@ -54,7 +60,7 @@ impl VertKf {
             rejected: 0,
             resets: 0,
             predicts: 0,
-            last_baro: (0.0, 0.0),
+            last_baro: BaroInnovation { inn_meas: 0.0, var_meas2: 0.0 },
             predict_us: tuning.nav_predict_us,
             baro_delay_us: tuning.nav_baro_delay_us,
             baro_sigma_m: tuning.nav_baro_sigma_m,
@@ -91,7 +97,7 @@ impl VertKf {
         self.predicts
     }
 
-    pub fn last_baro(&self) -> (f32, f32) {
+    pub fn last_baro(&self) -> BaroInnovation {
         self.last_baro
     }
 
@@ -148,7 +154,7 @@ impl VertKf {
         self.since_predict_us = 0;
         self.last_aid_us = t_us;
         self.fused = self.fused.wrapping_add(1);
-        self.last_baro = (0.0, sb * sb);
+        self.last_baro = BaroInnovation { inn_meas: 0.0, var_meas2: sb * sb };
     }
 
     fn propagate(&mut self, t_us: u64, q: [f32; 4], f: [f32; 3]) {
@@ -195,7 +201,7 @@ impl VertKf {
         let [d, vd, _] = self.x_d_vd_bd;
         let innov = h_b - (-d + vd * tau);
         let g = self.gate_sigma;
-        self.last_baro = (innov, s);
+        self.last_baro = BaroInnovation { inn_meas: innov, var_meas2: s };
         if innov * innov <= g * g * s {
             for (xi, phi) in self.x_d_vd_bd.iter_mut().zip(ph) {
                 *xi += phi / s * innov;
@@ -213,7 +219,7 @@ impl VertKf {
         }
         self.rejected = self.rejected.wrapping_add(1);
         if t_us.saturating_sub(self.last_aid_us) >= self.aid_timeout_us {
-            self.last_baro = (-h_b - self.x_d_vd_bd[0], r);
+            self.last_baro = BaroInnovation { inn_meas: -h_b - self.x_d_vd_bd[0], var_meas2: r };
             self.x_d_vd_bd[0] = -h_b;
             if !armed {
                 self.x_d_vd_bd[1] = 0.0;
@@ -684,7 +690,7 @@ mod tests {
         let v = e.vert();
         assert_eq!((v.initialised(), v.fused(), v.predicts()), (true, 1, 0));
         assert_eq!(v.x_d_vd_bd, [0.0; 3]);
-        assert_eq!(v.last_baro(), (0.0, sigma2));
+        assert_eq!(v.last_baro(), BaroInnovation { inn_meas: 0.0, var_meas2: sigma2 });
         assert_eq!(v.p[0][0], sigma2);
         assert_eq!(v.p[1][1], t.nav_p0_vel_mps * t.nav_p0_vel_mps);
         assert_eq!(v.p[2][2], t.nav_p0_ba_mps2 * t.nav_p0_ba_mps2);
@@ -732,7 +738,7 @@ mod tests {
         }
         assert_eq!(e.vert.p[0], [r, 0.0, 0.0]);
         assert_eq!((e.vert.p[1][0], e.vert.p[2][0]), (0.0, 0.0));
-        let (change, variance) = e.vert().last_baro();
+        let BaroInnovation { inn_meas: change, var_meas2: variance } = e.vert().last_baro();
         assert_eq!(variance, r);
         assert!(d_before < -0.9, "D before the reset {d_before}");
         assert!((e.vert.x_d_vd_bd[0] - d_before - change).abs() < 1e-3, "{change}");

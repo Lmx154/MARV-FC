@@ -174,7 +174,7 @@ impl Notch {
         }
     }
 
-    pub fn apply(&mut self, rates_rads: [f32; 3]) -> [f32; 3] {
+    pub fn apply_rads(&mut self, rates_rads: [f32; 3]) -> [f32; 3] {
         let seed = !self.seeded;
         self.seeded = true;
         let mut out = rates_rads;
@@ -234,7 +234,7 @@ mod tests {
         let mut sum = 0.0_f64;
         for i in 0..3200 {
             let x = libm::sinf(core::f32::consts::TAU * f_hz * i as f32 / FS);
-            let y = n.apply([x, 0.0, 0.0])[0];
+            let y = n.apply_rads([x, 0.0, 0.0])[0];
             if i >= 1600 {
                 sum += f64::from(y) * f64::from(y);
             }
@@ -309,7 +309,7 @@ mod tests {
         let mut n = notch();
         n.set_rotor_hz([None; LINES]);
         for x in [[-0.0_f32, 0.0, 1.5], [f32::NAN, f32::INFINITY, -2.0e-30], [0.3, -0.7, 1e20]] {
-            let y = n.apply(x);
+            let y = n.apply_rads(x);
             for (a, b) in x.iter().zip(y.iter()) {
                 assert_eq!(a.to_bits(), b.to_bits());
             }
@@ -321,8 +321,8 @@ mod tests {
         let mut a = notch();
         let b = notch();
         a.set_rotor_hz([Some(100.0); LINES]);
-        a.apply([1.0, 2.0, 3.0]);
-        a.apply([0.5, 0.1, 0.0]);
+        a.apply_rads([1.0, 2.0, 3.0]);
+        a.apply_rads([0.5, 0.1, 0.0]);
         a.reset();
         assert_eq!((a.coefs, a.banks, a.seeded), (b.coefs, b.banks, b.seeded));
     }
@@ -363,7 +363,7 @@ mod tests {
         n.set_rotor_hz([Some(100.0), Some(130.0), None, Some(90.0)]);
         for k in 0..400 {
             let x = libm::sinf(0.37 * k as f32);
-            let y = n.apply([x, x, x]);
+            let y = n.apply_rads([x, x, x]);
             assert_eq!(y[0].to_bits(), y[1].to_bits(), "step {k}");
             assert_eq!(y[0].to_bits(), y[2].to_bits(), "step {k}");
         }
@@ -373,8 +373,8 @@ mod tests {
     fn a_stage_of_weight_zero_still_runs_so_its_memory_is_current() {
         let mut n = notch();
         n.set_rotor_hz([None; LINES]);
-        n.apply([1.0, 2.0, 3.0]);
-        n.apply([4.0, 5.0, 6.0]);
+        n.apply_rads([1.0, 2.0, 3.0]);
+        n.apply_rads([4.0, 5.0, 6.0]);
         for (bank, x) in n.banks.iter().zip([4.0_f32, 5.0, 6.0]) {
             for d in bank.delay.iter().flatten() {
                 assert_eq!(d.x1, x);
@@ -387,7 +387,7 @@ mod tests {
         let mut n = notch();
         n.set_rotor_hz([Some(100.0), None, None, None]);
         for k in 0..5 {
-            let y = n.apply([1.5, -2.5, 0.25]);
+            let y = n.apply_rads([1.5, -2.5, 0.25]);
             for (got, want) in y.iter().zip([1.5_f32, -2.5, 0.25]) {
                 assert!((got - want).abs() <= 1e-5, "step {k}: {got} vs {want}");
             }

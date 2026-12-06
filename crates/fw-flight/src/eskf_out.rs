@@ -1,6 +1,6 @@
 #![allow(clippy::indexing_slicing, clippy::needless_range_loop, reason = "fixed-size filter arrays indexed by constants and bounded loops")]
 
-use crate::eskf::{Eskf, EskfN, Reset};
+use crate::eskf::{Biases, Eskf, EskfN, NominalState, Reset, Snapshot};
 #[cfg(test)]
 use crate::eskf::EskfZ;
 use crate::eskf_n0::{self as n0, Nominal, rotation_norm};
@@ -181,8 +181,8 @@ impl Predictor {
     }
 
     fn copy_from(&mut self, core: &Eskf, now: u64) {
-        let (q, v, p) = core.nominal();
-        let (bg, ba) = core.biases();
+        let NominalState { q_quat: q, v_mps: v, p_m: p } = core.nominal();
+        let Biases { bg_rads: bg, ba_mps2: ba } = core.biases();
         self.nom = Nominal { q_quat: q, v_mps: v, p_m: p, bg_rads: bg, ba_mps2: ba, dvel_mps: [0.0; 3], dt_sum_s: 0.0 };
         self.buf.clear();
         self.rate_corr = [0.0; 3];
@@ -214,13 +214,13 @@ impl Predictor {
         #[cfg(test)]
         let snap = if MATCH_HORIZON.get() {
             core.horizon_us().map(|t| {
-                let (q, v, p) = core.nominal();
-                (t, q, v, p)
+                let NominalState { q_quat: q, v_mps: v, p_m: p } = core.nominal();
+                Snapshot { t_us: t, q_quat: q, v_mps: v, p_m: p }
             })
         } else {
             snap
         };
-        let Some((t_e, q_h, v_h, p_h)) = snap else {
+        let Some(Snapshot { t_us: t_e, q_quat: q_h, v_mps: v_h, p_m: p_h }) = snap else {
             return;
         };
         let Some(e) = self.take(t_e) else {
@@ -332,7 +332,7 @@ impl Predictor {
     fn propagate(&mut self, core: &Eskf, s: &Sensors, dt_us: u64) {
         let now = s.imu1.t_us;
         let dt = dt_us as f32 * 1e-6;
-        let (bg, ba) = core.biases();
+        let Biases { bg_rads: bg, ba_mps2: ba } = core.biases();
         #[cfg(test)]
         let keep = NO_BIAS_COPY.get();
         #[cfg(not(test))]
@@ -449,7 +449,7 @@ impl Estimator for EskfSteer<'_> {
             };
             o.rates_prev_us = Some(now);
         }
-        let (bg, _) = core.biases();
+        let Biases { bg_rads: bg, .. } = core.biases();
         #[cfg(test)]
         let raw = RAW_RATES.get();
         #[cfg(not(test))]
@@ -653,10 +653,11 @@ mod tests {
     }
 
     fn core_bits(e: &Eskf) -> Vec<u32> {
-        let (q, v, p) = e.nominal();
-        let (bg, ba) = e.biases();
+        let NominalState { q_quat: q, v_mps: v, p_m: p } = e.nominal();
+        let Biases { bg_rads: bg, ba_mps2: ba } = e.biases();
         let mut b: Vec<u32> = q.iter().chain(&v).chain(&p).chain(&bg).chain(&ba).map(|x| x.to_bits()).collect();
-        b.extend(e.sigmas().map(f32::to_bits));
+        let sg = e.sigmas();
+        b.extend(sg.att_rad.iter().chain(&sg.vel_mps).chain(&sg.pos_m).chain(&sg.gyro_bias_rads).chain(&sg.accel_bias_mps2).map(|x| x.to_bits()));
         let h = e.horizon_us().unwrap_or(u64::MAX);
         b.extend([h as u32, (h >> 32) as u32, u32::from(e.tilt_aligned()), u32::from(e.yaw_aligned())]);
         b
@@ -775,7 +776,7 @@ mod tests {
             steer.set_armed(armed);
             m.set_armed(armed);
             let (a, b) = (steer.update(&s), m.update(&s));
-            assert_eq!(steer.core().biases().0.map(f32::to_bits), [0; 3], "step {k}: the gyro bias moved");
+            assert_eq!(steer.core().biases().bg_rads.map(f32::to_bits), [0; 3], "step {k}: the gyro bias moved");
             assert_eq!(a.rates_rads.map(f32::to_bits), b.rates_rads.map(f32::to_bits), "step {k}: with bias 0 the rates are Mahony's");
             moved = moved.max(a.rates_rads.iter().fold(0.0, |x, v| fabsf(*v).max(x)));
         }
@@ -799,7 +800,7 @@ mod tests {
             s.imu1.reading.gyro_rads = off;
             steer.set_armed(w.t_us() >= 4_000_000);
             let (a, b) = (steer.update(&s), m.update(&s));
-            bg = steer.core().biases().0;
+            bg = steer.core().biases().bg_rads;
             for i in 0..3 {
                 let d = f64::from(b.rates_rads[i]) - f64::from(a.rates_rads[i]) - f64::from(bg[i]);
                 let tol = f64::from(f32::EPSILON) * f64::from(b.rates_rads[i].abs().max(bg[i].abs()));
@@ -891,7 +892,7 @@ mod tests {
         e.tilt.add(tilt_diff(nav.attitude_quat, q_true));
         e.v.add(n3(nav.velocity_mps, v_true));
         e.p.add(n3(nav.position_m, p_true));
-        let (qh, vh, ph) = steer.core().nominal();
+        let NominalState { q_quat: qh, v_mps: vh, p_m: ph } = steer.core().nominal();
         e.h_att.add(angle(qh, q_true));
         e.h_tilt.add(tilt_diff(qh, q_true));
         e.h_v.add(n3(vh, v_true));
@@ -1059,7 +1060,7 @@ mod tests {
             if inject {
                 let inj = [(0.5 * theta).cos() as f32, (0.5 * theta).sin() as f32, 0.0, 0.0];
                 st.out.nom.q_quat = normalise_quat(mul_quat(inj, st.out.nom.q_quat));
-                let h = st.core().nominal().0;
+                let h = st.core().nominal().q_quat;
                 m_eps = err_vec(st.out.nom.q_quat, h)[0];
                 hist.extend(std::iter::repeat_n(0.0, st.out.buf.len));
                 counts = (st.pushed(), st.corrected());
@@ -1074,7 +1075,7 @@ mod tests {
                 hist.push_back(m_eps);
                 counts.0 = st.pushed();
             }
-            let h = st.core().nominal().0;
+            let h = st.core().nominal().q_quat;
             meas.push(err_vec(st.out.nom.q_quat, h)[0]);
             model.push(m_eps);
         });
@@ -1126,6 +1127,7 @@ mod tests {
         let (mut e_model, mut integ, mut seen) = (1.0f64, 0.0f64, 0);
         frozen(t, secs, |st, inject| {
             let core = st.core().nominal();
+            let core = (core.q_quat, core.v_mps, core.p_m);
             if inject {
                 st.out.nom.v_mps[0] += if pos { 0.0 } else { 1.0 };
                 st.out.nom.p_m[0] += if pos { 1.0 } else { 0.0 };
@@ -1217,7 +1219,7 @@ mod tests {
             steer.set_armed(s.imu1.t_us >= 5_000_000);
             let front = steer.out.buf.front();
             steer.update(s);
-            if let Some((t_e, ..)) = steer.core().snapshot() {
+            if let Some(Snapshot { t_us: t_e, .. }) = steer.core().snapshot() {
                 snaps += 1;
                 exact += usize::from(Some(t_e) == front.map(|e| e.t_us));
             }
@@ -1270,7 +1272,7 @@ mod tests {
             let tilt_step = (0..3).map(|i| (d1[i] - d0[i]).powi(2)).sum::<f64>().sqrt();
             let dt = s.imu1.t_us.saturating_sub(t0).min(DT_MAX_US) as f64 * 1e-6;
             let n3 = |a: [f32; 3]| a.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>().sqrt();
-            let bound = (n3(s.imu1.reading.gyro_rads) + n3(steer.core().biases().0) + n3(steer.out.rate_corr)) * dt + 4e-6;
+            let bound = (n3(s.imu1.reading.gyro_rads) + n3(steer.core().biases().bg_rads) + n3(steer.out.rate_corr)) * dt + 4e-6;
             let dpsi = 2.0 * f64::from(r.dq_quat[3]).atan2(f64::from(r.dq_quat[0]));
             let yaw_err = wrap64(yaw64(steer.out.nom.q_quat) - yaw64(q0) - dpsi);
             let src = steer.core().events().find(|e| [6, 8, 9].contains(&e.src) && e.ok == 1).map_or(255, |e| e.src);
@@ -1533,7 +1535,7 @@ mod tests {
             steer.update(s);
             if let (Some(sn), Some(f)) = (steer.core().snapshot(), front) {
                 if k >= from {
-                    v.push((k, err_vec(sn.1, f.q)));
+                    v.push((k, err_vec(sn.q_quat, f.q)));
                 }
             }
             if k >= from && steer.core().stats().yaw_resets > 0 && reset.is_none() {
@@ -1699,7 +1701,7 @@ mod tests {
                 dropped = Some(k);
             }
             if k > poke && back.is_none() && nav.valid.tilt {
-                let (q, v, p) = steer.core().nominal();
+                let NominalState { q_quat: q, v_mps: v, p_m: p } = steer.core().nominal();
                 assert!(steer.out.live && steer.out.buf.len == 0 && steer.out.rate_corr == [0.0; 3]);
                 assert_eq!((steer.out.nom.q_quat, steer.out.nom.v_mps, steer.out.nom.p_m), (q, v, p));
                 assert_eq!(nav.velocity_mps, v);

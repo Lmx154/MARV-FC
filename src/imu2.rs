@@ -8,7 +8,7 @@ use embassy_rp::peripherals::{DMA_CH2, DMA_CH3, PIN_7, PIN_8, PIN_9, PIN_10, PIN
 use embassy_rp::spi::{self, Spi};
 use embedded_hal_async::delay::DelayNs;
 use embedded_hal_bus::spi::{DeviceError, ExclusiveDevice, NoDelay};
-use fw_core::calib::ImuOffsets;
+use fw_core::calib::{GyroAccel, ImuOffsets};
 use fw_core::health::{ErrorKind, Limits};
 use fw_core::selftest::{Verdict, axes};
 use fw_core::xcore::TripleReader;
@@ -112,7 +112,10 @@ impl ImuAdapter for Lsm6dsk320xAdapter {
     async fn acquire(&mut self) -> Result<ImuReading, ErrorKind> {
         let all = self.call().read_all().await.map_err(|e| kind(&e))?;
         let (offsets, _) = self.offsets.read();
-        let (gyro_rads, accel_ms2) = offsets.publish(
+        let GyroAccel {
+            gyro_rads,
+            accel_mps2: accel_ms2,
+        } = offsets.publish(
             MOUNT,
             self.setup.board,
             all.gyro.gyro_rads(self.setup.gyro_fs),

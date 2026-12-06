@@ -166,18 +166,18 @@ fn classify_device(params: &[f32; 7]) -> Result<Classified, Refusal> {
     }
 }
 
-pub fn classify(command: MavCmd, params: &[f32; 7]) -> Result<Classified, Refusal> {
+pub fn classify(command: MavCmd, params_any: &[f32; 7]) -> Result<Classified, Refusal> {
     match command {
-        MavCmd::MAV_CMD_PREFLIGHT_CALIBRATION => classify_calibration(params),
-        MavCmd::MAV_CMD_PREFLIGHT_STORAGE => classify_storage(params),
+        MavCmd::MAV_CMD_PREFLIGHT_CALIBRATION => classify_calibration(params_any),
+        MavCmd::MAV_CMD_PREFLIGHT_STORAGE => classify_storage(params_any),
         MavCmd::MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN => {
-            if only(params, 0, 1.0) {
+            if only(params_any, 0, 1.0) {
                 Ok(Classified::Long(Action::Reboot))
             } else {
                 Err(Refusal::Denied(NOT_YET))
             }
         }
-        MavCmd::MAV_CMD_MARV_DEVICE => classify_device(params),
+        MavCmd::MAV_CMD_MARV_DEVICE => classify_device(params_any),
         _ => Err(Refusal::Unsupported),
     }
 }
@@ -486,8 +486,8 @@ pub enum MotorTestRequest {
     },
 }
 
-pub fn classify_motor_test(params: &[f32; 7]) -> Result<(u8, MotorTestRequest), &'static str> {
-    let [p1, p2, p3, p4, p5, p6, p7] = *params;
+pub fn classify_motor_test(params_any: &[f32; 7]) -> Result<(u8, MotorTestRequest), &'static str> {
+    let [p1, p2, p3, p4, p5, p6, p7] = *params_any;
     let motor = match int(p1) {
         Some(n @ 1..=4) => n as u8,
         _ => return Err(MT_MOTOR),
@@ -563,7 +563,7 @@ impl MotorTest {
 
     pub fn admit(
         &mut self,
-        params: &[f32; 7],
+        params_any: &[f32; 7],
         book_busy: bool,
         armed: bool,
         now_us: u64,
@@ -575,7 +575,7 @@ impl MotorTest {
             motor: 0,
             level: 0,
         };
-        let (motor, request) = match classify_motor_test(params) {
+        let (motor, request) = match classify_motor_test(params_any) {
             Ok(ok) => ok,
             Err(text) => {
                 return MotorTestDecision {

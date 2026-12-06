@@ -74,7 +74,7 @@ impl Rotation {
         }
     }
 
-    pub fn rotate(self, v_any: [f32; 3]) -> [f32; 3] {
+    pub fn rotate_any(self, v_any: [f32; 3]) -> [f32; 3] {
         let [[a, b, c], [d, e, f], [g, h, i]] = self.matrix_norm();
         let [x, y, z] = v_any;
         [
@@ -203,9 +203,9 @@ mod tests {
             let rot = Rotation::from_i32(r).unwrap();
             assert_eq!(rot.as_i32(), r);
             for v in [[1.0, 2.0, 3.0], [0.3, -1.7, 2.9]] {
-                assert!(close(rot.rotate(v), ardupilot(r, v)), "{r} {v:?}");
-                assert!(close(rot.rotate_inverse_any(rot.rotate(v)), v), "{r} {v:?}");
-                assert!(close(rot.rotate(rot.rotate_inverse_any(v)), v), "{r} {v:?}");
+                assert!(close(rot.rotate_any(v), ardupilot(r, v)), "{r} {v:?}");
+                assert!(close(rot.rotate_inverse_any(rot.rotate_any(v)), v), "{r} {v:?}");
+                assert!(close(rot.rotate_any(rot.rotate_inverse_any(v)), v), "{r} {v:?}");
             }
             let m = rot.matrix_norm();
             for i in 0..3 {
@@ -248,11 +248,11 @@ mod tests {
             assert_eq!(yaw.as_i32(), k as i32);
             assert_eq!(flip.as_i32(), 8 + k as i32);
             let a = k as f32 * core::f32::consts::FRAC_PI_4;
-            assert!(close(yaw.rotate([1.0, 0.0, 0.0]), [a.cos(), a.sin(), 0.0]), "{k}");
-            assert_eq!(yaw.rotate([0.0, 0.0, 1.0]), [0.0, 0.0, 1.0]);
+            assert!(close(yaw.rotate_any([1.0, 0.0, 0.0]), [a.cos(), a.sin(), 0.0]), "{k}");
+            assert_eq!(yaw.rotate_any([0.0, 0.0, 1.0]), [0.0, 0.0, 1.0]);
             for v in [[1.0, 2.0, 3.0], [0.3, -1.7, 2.9]] {
-                let want = yaw.rotate(Rotation::Roll180.rotate(v));
-                assert!(close(flip.rotate(v), want), "{k} {v:?}");
+                let want = yaw.rotate_any(Rotation::Roll180.rotate_any(v));
+                assert!(close(flip.rotate_any(v), want), "{k} {v:?}");
             }
         }
     }
@@ -260,13 +260,13 @@ mod tests {
     #[test]
     fn the_mountings_map_the_owners_axes() {
         assert_eq!(
-            Rotation::Roll180.rotate([0.0, 0.0, 9.81]),
+            Rotation::Roll180.rotate_any([0.0, 0.0, 9.81]),
             [0.0, 0.0, -9.81]
         );
-        assert_eq!(Rotation::Roll180.rotate([1.0, 2.0, 3.0]), [1.0, -2.0, -3.0]);
+        assert_eq!(Rotation::Roll180.rotate_any([1.0, 2.0, 3.0]), [1.0, -2.0, -3.0]);
         let mag = Rotation::from_i32(10).unwrap();
-        assert_eq!(mag.rotate([0.0, 1.0, 0.0]), [1.0, 0.0, 0.0]);
-        assert_eq!(mag.rotate([1.0, 0.0, 0.0]), [0.0, 1.0, 0.0]);
-        assert_eq!(mag.rotate([0.0, 0.0, 1.0]), [0.0, 0.0, -1.0]);
+        assert_eq!(mag.rotate_any([0.0, 1.0, 0.0]), [1.0, 0.0, 0.0]);
+        assert_eq!(mag.rotate_any([1.0, 0.0, 0.0]), [0.0, 1.0, 0.0]);
+        assert_eq!(mag.rotate_any([0.0, 0.0, 1.0]), [0.0, 0.0, -1.0]);
     }
 }

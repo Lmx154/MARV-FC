@@ -570,8 +570,8 @@ impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
             land_detect_us: tuning.land_detect_us,
             last_us: None,
             ground_thrust_n: tuning.ground_thrust_g * MASS * GRAVITY_MPS2,
-            floor_n: CardAllocator::new().collective_range().0,
-            full_n: CardAllocator::new().collective_range().1,
+            floor_n: CardAllocator::new().collective_min_n(),
+            full_n: CardAllocator::new().collective_max_n(),
             speed_pending: tuning.pilot_speed_xy_mps,
             notch_pending: NOTCH_POLES_DEFAULT,
             notch: NOTCH_POLES_DEFAULT,
@@ -1837,15 +1837,12 @@ pub fn encode_nkf(
         return 0;
     }
     let inf = f32::INFINITY;
-    let sigmas = nav.sigma.map_or([inf; 6], |s| {
-        [
-            s.tilt_rad,
-            s.heading_rad,
-            s.velocity_ne_mps,
-            s.velocity_d_mps,
-            s.position_ne_m,
-            s.position_d_m,
-        ]
+    let (tilt_heading_rad, velocity_ne_d_mps, position_ne_d_m) = nav.sigma.map_or(([inf; 2], [inf; 2], [inf; 2]), |s| {
+        (
+            [s.tilt_rad, s.heading_rad],
+            [s.velocity_ne_mps, s.velocity_d_mps],
+            [s.position_ne_m, s.position_d_m],
+        )
     });
     let n = dflog::encode_nkf1(
         buf,
@@ -1862,8 +1859,19 @@ pub fn encode_nkf(
         inst,
         gyro_bias_rads,
         accel_bias_mps2,
-        sigmas,
+        tilt_heading_rad,
+        velocity_ne_d_mps,
+        position_ne_d_m,
     )
+}
+
+#[cfg(feature = "sim")]
+#[derive(Clone, Copy)]
+pub struct SimHover {
+    pub weight_n: f32,
+    pub hover_n: f32,
+    pub hover_valid: bool,
+    pub blind_trim_n: Option<f32>,
 }
 
 #[cfg(feature = "sim")]
@@ -1872,7 +1880,7 @@ impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
         self.hands_off.track_fault()
     }
 
-    pub fn sim_anchor(&self) -> Option<([f32; 2], f32)> {
+    pub fn sim_anchor(&self) -> Option<hands_off::Anchor> {
         self.hands_off.anchor()
     }
 
@@ -1881,8 +1889,8 @@ impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
         self.hands_off.sim_clear_anchor();
     }
 
-    pub fn sim_hover(&self) -> (f32, f32, bool, Option<f32>) {
-        (MASS * GRAVITY_MPS2, self.hover_n, self.hover_us >= HOVER_VALID_US, self.blind_trim_n)
+    pub fn sim_hover(&self) -> SimHover {
+        SimHover { weight_n: MASS * GRAVITY_MPS2, hover_n: self.hover_n, hover_valid: self.hover_us >= HOVER_VALID_US, blind_trim_n: self.blind_trim_n }
     }
 
     pub fn sim_td(&self) -> (u64, u64, bool) {

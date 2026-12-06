@@ -177,7 +177,7 @@ impl DeviceAdapter for Bmm350Adapter {
         let chip = self.chip()?;
         chip.interrupt_status().await.map_err(|e| kind(&e))?;
         let field = chip.read_field().await.map_err(|e| kind(&e))?;
-        let raw_ut = orientation.rotate([field.x, field.y, field.z]);
+        let raw_ut = orientation.rotate_any([field.x, field.y, field.z]);
         Ok(Reading::Mag {
             reading: MagReading {
                 field_ut: settings::apply_ut(raw_ut, &calibration),

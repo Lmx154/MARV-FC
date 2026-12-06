@@ -138,6 +138,36 @@ pub struct Reset {
     pub dp_m: [f32; 3],
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NominalState {
+    pub q_quat: [f32; 4],
+    pub v_mps: [f32; 3],
+    pub p_m: [f32; 3],
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Snapshot {
+    pub t_us: u64,
+    pub q_quat: [f32; 4],
+    pub v_mps: [f32; 3],
+    pub p_m: [f32; 3],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Biases {
+    pub bg_rads: [f32; 3],
+    pub ba_mps2: [f32; 3],
+}
+
+#[derive(Clone, Copy)]
+pub struct ErrorSigmas {
+    pub att_rad: [f32; 3],
+    pub vel_mps: [f32; 3],
+    pub pos_m: [f32; 3],
+    pub gyro_bias_rads: [f32; 3],
+    pub accel_bias_mps2: [f32; 3],
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Fifo<T: Copy + Default, const C: usize> {
     buf: [T; C],
@@ -264,8 +294,7 @@ pub struct EskfN<const R: usize> {
     interval_armed: bool,
     arm_realign: bool,
     snap_req: Option<u64>,
-    #[expect(clippy::type_complexity, reason = "the snapshot is the time and three nominal vectors")]
-    snap: Option<(u64, [f32; 4], [f32; 3], [f32; 3])>,
+    snap: Option<Snapshot>,
     reset: Option<Reset>,
     reset_job: bool,
     #[cfg(test)]
@@ -345,7 +374,7 @@ pub fn yaw_innov_rad(q_quat: &[f32; 4], m_b_ut: &[f32; 3], dec_rad: f32) -> f32 
     wrap(dec_rad - atan2f(m[1], m[0]))
 }
 
-pub fn yaw_h(q_quat: &[f32; 4], m_b_ut: &[f32; 3]) -> Option<[f32; 3]> {
+pub fn yaw_jacobian_ratio(q_quat: &[f32; 4], m_b_ut: &[f32; 3]) -> Option<[f32; 3]> {
     let m = mag_ned(q_quat, m_b_ut);
     let c = m[0] * m[0] + m[1] * m[1];
     let norm2 = c + m[2] * m[2];
@@ -493,16 +522,15 @@ impl<const R: usize> EskfN<R> {
         self.horizon_us
     }
 
-    pub fn nominal(&self) -> ([f32; 4], [f32; 3], [f32; 3]) {
-        (self.nom.q_quat, self.nom.v_mps, self.nom.p_m)
+    pub fn nominal(&self) -> NominalState {
+        NominalState { q_quat: self.nom.q_quat, v_mps: self.nom.v_mps, p_m: self.nom.p_m }
     }
 
     pub fn set_snap_request(&mut self, t_us: Option<u64>) {
         self.snap_req = t_us;
     }
 
-    #[expect(clippy::type_complexity, reason = "the snapshot is the time and three nominal vectors")]
-    pub fn snapshot(&self) -> Option<(u64, [f32; 4], [f32; 3], [f32; 3])> {
+    pub fn snapshot(&self) -> Option<Snapshot> {
         self.snap
     }
 
@@ -510,12 +538,14 @@ impl<const R: usize> EskfN<R> {
         self.reset
     }
 
-    pub fn biases(&self) -> ([f32; 3], [f32; 3]) {
-        (self.nom.bg_rads, self.nom.ba_mps2)
+    pub fn biases(&self) -> Biases {
+        Biases { bg_rads: self.nom.bg_rads, ba_mps2: self.nom.ba_mps2 }
     }
 
-    pub fn sigmas(&self) -> [f32; N] {
-        core::array::from_fn(|i| sqrtf(self.p[i][i].max(0.0)))
+    pub fn sigmas(&self) -> ErrorSigmas {
+        let s: [f32; N] = core::array::from_fn(|i| sqrtf(self.p[i][i].max(0.0)));
+        let block = |b: usize| [s[b], s[b + 1], s[b + 2]];
+        ErrorSigmas { att_rad: block(ATT), vel_mps: block(VEL), pos_m: block(POS), gyro_bias_rads: block(GYRO_BIAS), accel_bias_mps2: block(ACCEL_BIAS) }
     }
 
     fn event(&mut self, src: u8, inn: f32, var: f32, ok: u8) {
@@ -587,7 +617,7 @@ impl<const R: usize> EskfN<R> {
                 self.vd_s += self.nom.v_mps[2] - v0;
             }
             if Some(s.t_us) == self.snap_req {
-                self.snap = Some((s.t_us, self.nom.q_quat, self.nom.v_mps, self.nom.p_m));
+                self.snap = Some(Snapshot { t_us: s.t_us, q_quat: self.nom.q_quat, v_mps: self.nom.v_mps, p_m: self.nom.p_m });
             }
         } else {
             for i in 0..3 {
@@ -891,7 +921,7 @@ impl<const R: usize> EskfN<R> {
 
     fn mag_job(&mut self, m_b: [f32; 3]) {
         let q = self.nom.q_quat;
-        let Some(hy) = yaw_h(&q, &m_b) else {
+        let Some(hy) = yaw_jacobian_ratio(&q, &m_b) else {
             self.mag_refuse(self.horizon());
             return;
         };
@@ -967,7 +997,7 @@ impl<const R: usize> EskfN<R> {
         let r = rotation_norm(&self.nom.q_quat);
         let m_b = w.field_ut;
         let m: [f32; 3] = core::array::from_fn(|i| r[i][0] * m_b[0] + r[i][1] * m_b[1] + r[i][2] * m_b[2]);
-        if !healthy(&m, &e) || yaw_h(&self.nom.q_quat, &m_b).is_none() {
+        if !healthy(&m, &e) || yaw_jacobian_ratio(&self.nom.q_quat, &m_b).is_none() {
             self.mag_refuse(w.t_us);
             return;
         }
@@ -1730,9 +1760,9 @@ pub(crate) mod tests {
                     let m_b: [f32; 3] = core::array::from_fn(|i| (0..3).map(|j| r[j][i] * m_ned[j]).sum());
                     let err = 3.0f32.to_radians();
                     let q = normalized(qmul(&[cosf(0.5 * err), 0.6 * sinf(0.5 * err), -0.48 * sinf(0.5 * err), 0.64 * sinf(0.5 * err)], &q_true));
-                    let h = yaw_h(&q, &m_b).expect("a horizontal field");
+                    let h = yaw_jacobian_ratio(&q, &m_b).expect("a horizontal field");
                     if inc_deg == 60.0 && roll == 0.0 && pitch == 0.0 && k == 0 {
-                        h60 = Some(yaw_h(&q_true, &m_b).unwrap());
+                        h60 = Some(yaw_jacobian_ratio(&q_true, &m_b).unwrap());
                     }
                     for j in 0..3 {
                         let eps = 1e-3f32;
@@ -1750,7 +1780,7 @@ pub(crate) mod tests {
         }
         println!("c11: H against finite differences of the innovation, {n} entries, worst relative difference {worst:e}; H at 60 deg, level {h60:?}");
         assert!(worst < 2e-3, "H differs by {worst}");
-        assert_eq!(yaw_h(&[1.0, 0.0, 0.0, 0.0], &[0.0, 0.0, 50.0]), None);
+        assert_eq!(yaw_jacobian_ratio(&[1.0, 0.0, 0.0, 0.0], &[0.0, 0.0, 50.0]), None);
         let t = Tuning::DEFAULT;
         let mut f = Eskf::new(&t).unwrap();
         let mut w = World::new(&t);
@@ -1961,9 +1991,9 @@ pub(crate) mod tests {
         let q = [1.0, 0.0, 0.0, 0.0];
         let edge = sqrtf(f32::EPSILON);
         let field = |horizontal: f32| [horizontal * 50.0, 0.0, 50.0 * sqrtf(1.0 - horizontal * horizontal)];
-        assert_eq!(yaw_h(&q, &field(0.5 * edge)), None);
-        assert!(yaw_h(&q, &field(2.0 * edge)).is_some());
-        assert_eq!(yaw_h(&q, &[f32::NAN, 0.0, 50.0]), None);
+        assert_eq!(yaw_jacobian_ratio(&q, &field(0.5 * edge)), None);
+        assert!(yaw_jacobian_ratio(&q, &field(2.0 * edge)).is_some());
+        assert_eq!(yaw_jacobian_ratio(&q, &[f32::NAN, 0.0, 50.0]), None);
         assert_eq!((wrap(PI), wrap(-PI), wrap(0.0)), (PI, -PI, 0.0));
         assert!(wrap(PI + 0.5) < -PI + 0.6 && wrap(PI + 0.5) > -PI);
         assert!(wrap(-PI - 0.5) > PI - 0.6 && wrap(-PI - 0.5) < PI);
@@ -2176,7 +2206,7 @@ pub(crate) mod tests {
         for secs in [10.0, 60.0] {
             let (mut f, mut w) = flying(&t, secs, [0.0; 3]);
             w.mag_rot = 90.0_f64.to_radians();
-            let sig = (f.sigmas()[ATT + 2], f.sigmas()[GYRO_BIAS + 2]);
+            let sig = (f.sigmas().att_rad[2], f.sigmas().gyro_bias_rads[2]);
             run(&mut f, &mut w, 8.0, |_| true, |_, _, _| {});
             out += &std::format!(" after {secs} s: yaw sigma {:.3} rad, bg_z sigma {:.4} rad/s, gated {}, resets {};", sig.0, sig.1, f.stats().mag_gated, f.stats().yaw_resets);
         }
@@ -2292,7 +2322,7 @@ pub(crate) mod tests {
             }
         });
         let (a, b) = (first_gated.expect("gated"), reset.unwrap_or_else(|| panic!("no yaw reset: {:?}", f.stats())));
-        let (bg, ba) = biases.unwrap();
+        let Biases { bg_rads: bg, ba_mps2: ba } = biases.unwrap();
         println!("c8b: first gated to reset {} s; biases at the reset {bg:?} {ba:?}; resets {}", (b - a) as f64 * 1e-6, f.stats().yaw_resets);
         assert_eq!(f.stats().yaw_resets, 1);
         assert!(!f.global_off);
@@ -2453,13 +2483,13 @@ pub(crate) mod tests {
             let mut w = World::new(&t);
             w.expected = None;
             run(&mut f, &mut w, 2.0, |_| true, |_, _, _| {});
-            let ba0 = f.biases().1;
+            let ba0 = f.biases().ba_mps2;
             let (mut by_noaid, mut by_noaid_z) = (0.0f32, 0.0f32);
-            let mut prev = f.biases().1;
+            let mut prev = f.biases().ba_mps2;
             for a in [1.0, -1.0, 0.0] {
                 w.a = [a, 0.0, 0.0];
                 run(&mut f, &mut w, 2.0, |_| true, |f, _, _| {
-                    let ba = f.biases().1;
+                    let ba = f.biases().ba_mps2;
                     if f.events().any(|e| e.src == code::NOAID) {
                         by_noaid += (ba[0] - prev[0]).abs() + (ba[1] - prev[1]).abs();
                         by_noaid_z += (ba[2] - prev[2]).abs();
@@ -2467,7 +2497,7 @@ pub(crate) mod tests {
                     prev = ba;
                 });
             }
-            let ba = f.biases().1;
+            let ba = f.biases().ba_mps2;
             let c = 0.5 * sqrtf(f.p[POS][POS] * f.p[ACCEL_BIAS + 2][ACCEL_BIAS + 2]);
             f.p[POS][ACCEL_BIAS + 2] = c;
             f.p[ACCEL_BIAS + 2][POS] = c;
@@ -2504,7 +2534,7 @@ pub(crate) mod tests {
                     course.push(f.nom.v_mps[0]);
                 }
             });
-            (sum / n as f32, course, f.sigmas()[VEL])
+            (sum / n as f32, course, f.sigmas().vel_mps[0])
         };
         let (a, b) = (left(Tuning::DEFAULT.nav_noaid_sigma_dis_m), left(Tuning::DEFAULT.nav_noaid_sigma_m));
         println!("b6: mean |vN| over 4 s after a 5 m/s injection, vN every 0.5 s, vN sigma at the end: disarmed noise {a:?}; armed noise {b:?}");
@@ -3074,7 +3104,7 @@ pub(crate) mod tests {
             if w.t_us() >= 10_000_000 && w.t_us() < 20_000_000 {
                 let sg = f.sigmas();
                 for i in 0..3 {
-                    worst[i] = worst[i].max(sg[POS + i]);
+                    worst[i] = worst[i].max(sg.pos_m[i]);
                 }
             }
         }
@@ -3156,7 +3186,7 @@ pub(crate) mod tests {
                 m.set_armed(armed);
                 let (nf, nm) = (f.update(&s), m.update(&s));
                 assert_eq!(rate_bits(&nf), rate_bits(&nm), "{aiding:?} step {k}");
-                assert_eq!(f.biases().0.map(f32::to_bits), [0; 3], "{aiding:?} step {k}: the gyro bias moved");
+                assert_eq!(f.biases().bg_rads.map(f32::to_bits), [0; 3], "{aiding:?} step {k}: the gyro bias moved");
                 moved = moved.max(nf.rates_rads.iter().fold(0.0, |a, v| fabsf(*v).max(a)));
             }
             assert!(moved > 0.1, "the gyro did not move: {moved}");
@@ -3175,7 +3205,7 @@ pub(crate) mod tests {
             let mut s = w.step();
             s.imu1.reading.gyro_rads = off;
             let (nf, nm) = (f.update(&s), m.update(&s));
-            bg = f.biases().0;
+            bg = f.biases().bg_rads;
             assert_eq!(nf.rates_rads[2].to_bits(), nm.rates_rads[2].to_bits(), "z rate differs from Mahony's");
             for i in 0..2 {
                 let d = f64::from(nm.rates_rads[i]) - f64::from(nf.rates_rads[i]) - f64::from(bg[i]);
@@ -3367,7 +3397,7 @@ pub(crate) mod tests {
                 assert_eq!(na, nb, "j {j} step {i}");
                 assert_eq!(bits(&a), bits(&b), "j {j} step {i}");
                 assert!(a.arm_f.is_none() && na.valid.tilt);
-                let (g, bg) = (a.horizon_gyro, a.biases().0);
+                let (g, bg) = (a.horizon_gyro, a.biases().bg_rads);
                 assert_eq!(rate_bits(&na), [g[0] - bg[0], g[1] - bg[1], g[2] - bg[2]].map(f32::to_bits));
             }
         }
@@ -3615,7 +3645,7 @@ pub(crate) mod tests {
             s.imu1.reading.accel_mps2 = rest_force(tilt.0, tilt.1, off);
             f.set_armed(w.t_us() as f64 * 1e-6 >= arm_s);
             let nav = f.update(&s);
-            let ba = f.biases().1;
+            let ba = f.biases().ba_mps2;
             exact &= ba[0].to_bits() == 0 && ba[1].to_bits() == 0;
             worst = [worst[0].max(fabsf(ba[0])), worst[1].max(fabsf(ba[1]))];
             if w.t_us() as f64 * 1e-6 >= 0.5 * secs {
@@ -3635,7 +3665,7 @@ pub(crate) mod tests {
         assert!(exact, "b_a,x or b_a,y left 0.0");
         assert!(f.stats().baro_fused > 1000 && f.stats().predicts > 1000);
         let (c, worst, exact_c, _) = held_tilted(&t, tilt, off, 70.0, 25.0, false);
-        println!("e1 t1: offset {off:?}; masked ba {:?} (bit-exact zero every step); mask off: ba {:?}, largest |ba_x| {:e}, |ba_y| {:e}", f.biases().1, c.biases().1, worst[0], worst[1]);
+        println!("e1 t1: offset {off:?}; masked ba {:?} (bit-exact zero every step); mask off: ba {:?}, largest |ba_x| {:e}, |ba_y| {:e}", f.biases().ba_mps2, c.biases().ba_mps2, worst[0], worst[1]);
         assert!(!exact_c && worst[0] > 0.0 && worst[1] > 0.0, "the control did not move: {worst:?}");
     }
 
@@ -3660,7 +3690,7 @@ pub(crate) mod tests {
                     n += 1;
                 }
             }
-            (f.biases().1, (sq / f64::from(n)).sqrt(), vmax)
+            (f.biases().ba_mps2, (sq / f64::from(n)).sqrt(), vmax)
         };
         let (ba, rms, vmax) = run(false);
         let (ba_m, rms_m, vmax_m) = run(true);
@@ -3877,7 +3907,7 @@ pub(crate) mod tests {
                 assert_eq!(a.update(&s), b.update(&s));
                 assert_eq!(a.biases(), b.biases());
                 assert_eq!(bits(&a), bits(&b));
-                ba_moved |= a.biases().1 != [0.0; 3];
+                ba_moved |= a.biases().ba_mps2 != [0.0; 3];
             }
             assert_eq!(a.stats(), b.stats());
             println!("e1 f/i {aiding:?}: stats {:?}, accelerometer bias ever non-zero {ba_moved}", a.stats());
@@ -4030,7 +4060,7 @@ pub(crate) mod tests {
                     n += 1;
                 }
             }
-            (f.biases().1, (sq / f64::from(n)).sqrt(), vmax)
+            (f.biases().ba_mps2, (sq / f64::from(n)).sqrt(), vmax)
         };
         let (ba, rms, vmax) = run(false);
         let (ba_m, rms_m, vmax_m) = run(true);
@@ -4063,7 +4093,7 @@ pub(crate) mod tests {
                 if !checked {
                     continue;
                 }
-                let bg = f.biases().0;
+                let bg = f.biases().bg_rads;
                 bg_min = bg_min.min(fabsf(bg[2]));
                 if aiding == Aiding::Full {
                     nonzero += u32::from(bg[2] != 0.0);
@@ -4137,10 +4167,11 @@ pub(crate) mod tests {
 
     fn g1_bits<const R: usize>(e: &EskfN<R>) -> Vec<u32> {
         let n = &e.nom;
-        let (bg, ba) = e.biases();
+        let Biases { bg_rads: bg, ba_mps2: ba } = e.biases();
         let mut v: Vec<u32> = n.q_quat.iter().chain(&n.v_mps).chain(&n.p_m).chain(&n.bg_rads).chain(&n.ba_mps2).chain(&n.dvel_mps).chain(&e.hold_ne).chain(&e.rates_lpf).chain(&bg).chain(&ba).map(|x| x.to_bits()).collect();
         v.extend(e.p.iter().flatten().map(|x| x.to_bits()));
-        v.extend(e.sigmas().map(f32::to_bits));
+        let sg = e.sigmas();
+        v.extend(sg.att_rad.iter().chain(&sg.vel_mps).chain(&sg.pos_m).chain(&sg.gyro_bias_rads).chain(&sg.accel_bias_mps2).map(|x| x.to_bits()));
         v.push(n.dt_sum_s.to_bits());
         v
     }
@@ -4289,11 +4320,11 @@ pub(crate) mod tests {
 
     fn g1_check_snap(f: &Eskf, pre: &Eskf, s: &Sensors, req: Option<u64>, k: usize) -> bool {
         let (_, expected, integrated) = g1_after_integration(pre, s, req);
-        let snap = f.snapshot();
+        let snap = f.snapshot().map(|s| (s.t_us, s.q_quat, s.v_mps, s.p_m));
         assert_eq!(g1_snap_bits(snap), g1_snap_bits(expected), "step {k}: request {req:?}, {integrated} integrated");
         if let Some((_, q, v, p)) = snap {
             if integrated == 1 && f.events().count() == 0 && f.last_reset().is_none() {
-                assert_eq!(g1_snap_bits(Some((0, q, v, p))), g1_snap_bits(Some((0, f.nominal().0, f.nominal().1, f.nominal().2))), "step {k}");
+                assert_eq!(g1_snap_bits(Some((0, q, v, p))), g1_snap_bits(Some((0, f.nominal().q_quat, f.nominal().v_mps, f.nominal().p_m))), "step {k}");
             }
         }
         snap.is_some()
@@ -4324,7 +4355,7 @@ pub(crate) mod tests {
             let ns = sticky.update(s);
             if g1_check_snap(&sticky, &pre, s, req, k) {
                 seen_sticky += 1;
-                same_as_nominal += usize::from(sticky.events().count() == 0 && sticky.nominal().0.map(f32::to_bits) == sticky.snapshot().unwrap().1.map(f32::to_bits));
+                same_as_nominal += usize::from(sticky.events().count() == 0 && sticky.nominal().q_quat.map(f32::to_bits) == sticky.snapshot().unwrap().q_quat.map(f32::to_bits));
                 req = None;
             }
             let req_f = front.ring.front().map(|e| e.t_us);
@@ -4358,6 +4389,7 @@ pub(crate) mod tests {
             let st1 = *f.stats();
             let (before, _, _) = g1_after_integration(&pre, s, None);
             let after = f.nominal();
+            let after = (after.q_quat, after.v_mps, after.p_m);
             let d = |a: u32, b: u32| a.wrapping_sub(b);
             let yaw = d(st1.yaw_aligns + st1.yaw_resets, st0.yaw_aligns + st0.yaw_resets);
             let (gps, height, reinit) = (d(st1.gps_resets, st0.gps_resets), d(st1.height_resets, st0.height_resets), d(st1.reinits, st0.reinits));

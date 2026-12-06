@@ -10,7 +10,7 @@ use embassy_rp::spi::{self, Spi};
 use embassy_time::{Duration, Instant, block_for};
 use embedded_hal_async::delay::DelayNs;
 use embedded_hal_bus::spi::{DeviceError, ExclusiveDevice, NoDelay};
-use fw_core::calib::ImuOffsets;
+use fw_core::calib::{GyroAccel, ImuOffsets};
 use fw_core::health::{ErrorKind, Limits};
 use fw_core::selftest::{Verdict, axes};
 use fw_core::xcore::TripleReader;
@@ -161,7 +161,10 @@ impl ImuAdapter for Icm45686Adapter {
         }
         let sample = self.call().read().await.map_err(|e| kind(&e))?;
         let (offsets, _) = self.offsets.read();
-        let (gyro_rads, accel_ms2) = offsets.publish(
+        let GyroAccel {
+            gyro_rads,
+            accel_mps2: accel_ms2,
+        } = offsets.publish(
             MOUNT,
             self.setup.board,
             sample.gyro_rads(self.setup.gyro_fs),

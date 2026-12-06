@@ -824,13 +824,19 @@ pub fn encode_nkf2(
     inst: u8,
     gyro_bias_rads: [f32; 3],
     accel_bias_mps2: [f32; 3],
-    sigmas: [f32; 6],
+    tilt_heading_rad: [f32; 2],
+    velocity_ne_d_mps: [f32; 2],
+    position_ne_d_m: [f32; 2],
 ) -> usize {
     let Some(mut w) = Writer::start(out, &NKF2) else {
         return 0;
     };
     w.u64(time_us);
     w.u8(inst);
+    let [tilt, heading] = tilt_heading_rad;
+    let [velocity_ne, velocity_d] = velocity_ne_d_mps;
+    let [position_ne, position_d] = position_ne_d_m;
+    let sigmas = [tilt, heading, velocity_ne, velocity_d, position_ne, position_d];
     for v in gyro_bias_rads.into_iter().chain(accel_bias_mps2).chain(sigmas) {
         w.f32(v);
     }
@@ -1013,7 +1019,7 @@ mod tests {
         out.push((ID_GPV, b[..n].to_vec()));
         let n = encode_nkf1(&mut b, 1, 1, [1.0; 4], [2.0; 3], [3.0; 3], 4);
         out.push((ID_NKF1, b[..n].to_vec()));
-        let n = encode_nkf2(&mut b, 1, 1, [1.0; 3], [2.0; 3], [3.0; 6]);
+        let n = encode_nkf2(&mut b, 1, 1, [1.0; 3], [2.0; 3], [3.0; 2], [3.0; 2], [3.0; 2]);
         out.push((ID_NKF2, b[..n].to_vec()));
         let n = encode_nki(&mut b, 1, 1, 4, 1.0, 2.0, 1);
         out.push((ID_NKI, b[..n].to_vec()));
@@ -1444,7 +1450,7 @@ mod tests {
     fn golden_nkf2() {
         let mut b = [0xEEu8; 64];
         let inf = f32::INFINITY;
-        let n = encode_nkf2(&mut b, 7, 0, [0.0; 3], [0.0, 0.0, 0.125], [inf, inf, inf, 0.5, inf, 2.0]);
+        let n = encode_nkf2(&mut b, 7, 0, [0.0; 3], [0.0, 0.0, 0.125], [inf, inf], [inf, 0.5], [inf, 2.0]);
         assert_eq!(n, 60);
         let floats: [f32; 12] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.125, inf, inf, inf, 0.5, inf, 2.0];
         let mut want = cat(&[&[0xA3, 0x95, 0x94], &7u64.to_le_bytes(), &[0]]);
@@ -1457,7 +1463,7 @@ mod tests {
         assert_eq!(NKF2.format, "QBffffffffffff");
         assert_eq!(NKF2.columns, "TimeUS,I,GBX,GBY,GBZ,ABX,ABY,ABZ,STlt,SHdg,SVne,SVd,SPne,SPd");
         assert_eq!(ID_NKF2, 148);
-        assert_eq!(encode_nkf2(&mut [0u8; 59], 7, 0, [0.0; 3], [0.0; 3], [0.0; 6]), 0);
+        assert_eq!(encode_nkf2(&mut [0u8; 59], 7, 0, [0.0; 3], [0.0; 3], [0.0; 2], [0.0; 2], [0.0; 2]), 0);
     }
 
     #[test]

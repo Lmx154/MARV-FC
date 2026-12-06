@@ -2,7 +2,7 @@ extern crate std;
 
 use super::althold_tests::{ALTITUDE, ANGLE, DT_US, TestFlight, flight, input, nav_at};
 use super::*;
-use crate::hands_off::Command;
+use crate::hands_off::{Anchor, Command};
 #[cfg(not(feature = "restart-bench"))]
 use crate::hands_off::{Link, StationCommand};
 use core::cell::Cell;
@@ -652,7 +652,7 @@ fn h12_a_vehicle_that_drifts_away_in_hold_lands_braking_in_the_step_its_distance
     fly.lose();
     assert_eq!(fly.state(), State::Hold);
     let target = fly.f.shaper.target_ne.expect("the hold point");
-    assert_eq!(fly.f.hands_off.anchor(), Some((target, 0.0)));
+    assert_eq!(fly.f.hands_off.anchor(), Some(Anchor { ne_m: target, braking_m: 0.0 }));
     let mut over = false;
     for k in 0..20_000 {
         fly.drift(1.0);
@@ -795,7 +795,7 @@ fn h13_the_controller_s_limit_is_v_ho_in_the_hands_off_states_and_x_follows_the_
         fly.lose();
         assert_eq!(fly.state(), State::Hold);
         assert_eq!(fly.f.controller.speed_limit_xy(), v_ho, "hold {v}");
-        let a = fly.f.hands_off.anchor().expect("the anchor").0;
+        let a = fly.f.hands_off.anchor().expect("the anchor").ne_m;
         let mut tripped = false;
         for k in 0..20_000 {
             fly.drift(1.0);
@@ -831,7 +831,7 @@ fn h13_brake_forever_a_vehicle_that_never_slows_below_0_8_m_s_trips_at_x_plus_b(
     fly.lose();
     assert_eq!(fly.state(), State::Hold);
     let b = v * v / (2.0 * Tuning::GUIDANCE_ACC_MPS2);
-    assert_eq!(fly.f.hands_off.anchor(), Some(([entry[0], entry[1]], b)));
+    assert_eq!(fly.f.hands_off.anchor(), Some(Anchor { ne_m: [entry[0], entry[1]], braking_m: b }));
     let bound = hands_off::track_fault_m(Tuning::DEFAULT.pilot_speed_xy_mps) + b;
     for k in 0..20_000 {
         fly.drift(v);
@@ -855,8 +855,8 @@ fn h13_a_creep_with_tier_dips_and_re_captures_keeps_the_anchor_and_trips_on_a_di
     fly.lose();
     assert_eq!(fly.state(), State::Hold);
     let anchor = fly.f.hands_off.anchor();
-    assert_eq!(anchor.map(|(_, b)| b), Some(0.0));
-    let a = anchor.expect("the anchor").0;
+    assert_eq!(anchor.map(|Anchor { braking_m: b, .. }| b), Some(0.0));
+    let a = anchor.expect("the anchor").ne_m;
     let x = hands_off::track_fault_m(Tuning::DEFAULT.pilot_speed_xy_mps);
     let dip = Valid { heading: false, ..POSITION };
     let mut captures = std::collections::BTreeSet::new();
@@ -895,7 +895,7 @@ fn h13_a_stale_pilot_target_5_5_m_away_at_stick_loss_does_not_trip() {
     assert_eq!(fly.state(), State::Hold);
     let here = [n.position_m[0], n.position_m[1]];
     assert_eq!(fly.f.shaper.target_ne, Some(here), "re-captured at the entry");
-    assert_eq!(fly.f.hands_off.anchor(), Some((here, 0.0)));
+    assert_eq!(fly.f.hands_off.anchor(), Some(Anchor { ne_m: here, braking_m: 0.0 }));
     for k in 0..2_000 {
         let o = fly.quiet();
         assert_eq!((fly.state(), o.mode), (State::Hold, Mode::Position), "step {k}");
@@ -999,7 +999,7 @@ fn h14_the_braking_setpoint_is_this_step_s_position_with_no_feed_forward_never_c
     }
     let mut fly = Fly::new(true, true, POSITION);
     fly.lose();
-    let a = fly.f.hands_off.anchor().expect("the anchor").0;
+    let a = fly.f.hands_off.anchor().expect("the anchor").ne_m;
     fly.f.battery_critical = true;
     fly.quiet();
     assert_eq!(fly.state(), State::Land);
@@ -1023,7 +1023,7 @@ fn h14_the_braking_setpoint_is_this_step_s_position_with_no_feed_forward_never_c
 fn h14_a_level_land_does_not_read_the_anchor_and_the_flags_back_give_braking() {
     let mut fly = Fly::new(true, true, POSITION);
     fly.lose();
-    let a = fly.f.hands_off.anchor().expect("the anchor").0;
+    let a = fly.f.hands_off.anchor().expect("the anchor").ne_m;
     fly.set_valid(Valid { heading: false, ..POSITION });
     for k in 0..8_000 {
         fly.drift_landing(0.8);
@@ -2010,7 +2010,7 @@ fn n4_blind_probe_in_the_air_aborts_and_blind_never_stops() {
         let (stopped, started, aborted, min_thrust, fell) = blind_air_run(gain, 60);
         std::println!("gain {gain}: stopped {stopped}, probes {started} started {aborted} aborted, lowest collective {min_thrust} N, {fell} m down");
         assert!(!stopped, "gain {gain}");
-        assert!(min_thrust > CardAllocator::new().collective_range().0, "gain {gain}: the probe never reached the floor");
+        assert!(min_thrust > CardAllocator::new().collective_min_n(), "gain {gain}: the probe never reached the floor");
         assert!(started > 5 && aborted + 1 >= started, "gain {gain}: {started} {aborted}");
     }
 }
@@ -2570,7 +2570,7 @@ fn n13_blind_correction_gives_0_3_down_once_and_is_clamped() {
         assert!((c - trim.expect("made")).abs() <= 1e-5 * MG, "the probe ramps from the corrected collective");
     }
     let (_, lo, _, _) = blind_plant(MG, 3.0, 1_000);
-    assert_eq!(lo, Some(CardAllocator::new().collective_range().0), "clamped at the idle floor");
+    assert_eq!(lo, Some(CardAllocator::new().collective_min_n()), "clamped at the idle floor");
 }
 
 #[test]

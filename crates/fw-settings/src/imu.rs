@@ -392,9 +392,9 @@ mod tests {
     #[test]
     fn h2_the_imu_mounts_turn_chip_gravity_at_rest_into_minus_z_frd_and_x_forward_and_y_left_into_forward_and_right() {
         for mount in [IMU1_MOUNT, IMU2_MOUNT] {
-            assert_eq!(mount.rotate([0.0, 0.0, 9.81]), [0.0, 0.0, -9.81]);
-            assert_eq!(mount.rotate([1.0, 0.0, 0.0]), [1.0, 0.0, 0.0]);
-            assert_eq!(mount.rotate([0.0, 1.0, 0.0]), [0.0, -1.0, 0.0]);
+            assert_eq!(mount.rotate_any([0.0, 0.0, 9.81]), [0.0, 0.0, -9.81]);
+            assert_eq!(mount.rotate_any([1.0, 0.0, 0.0]), [1.0, 0.0, 0.0]);
+            assert_eq!(mount.rotate_any([0.0, 1.0, 0.0]), [0.0, -1.0, 0.0]);
         }
     }
 

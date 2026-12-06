@@ -531,7 +531,7 @@ mod tests {
         s.push(ID_NKF1, 20, |b| {
             encode_nkf1(b, 20, 1, [1.0; 4], [0.0; 3], [0.0; 3], 1)
         });
-        s.push(ID_NKF2, 21, |b| encode_nkf2(b, 21, 1, [0.0; 3], [0.0; 3], [1.0; 6]));
+        s.push(ID_NKF2, 21, |b| encode_nkf2(b, 21, 1, [0.0; 3], [0.0; 3], [1.0; 2], [1.0; 2], [1.0; 2]));
         s.push(ID_NKI, 22, |b| encode_nki(b, 22, 1, 4, 0.5, 0.25, 1));
         s.push(ID_MODE, 23, |b| encode_mode(b, 23, 2, 1));
         s.push(ID_SPN, 24, |b| encode_spn(b, 24, [0.0; 3], [0.0, 0.0, 0.5], 0.0));

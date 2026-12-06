@@ -21,6 +21,12 @@ const _: () = assert!(COUNT_MAX * COVERAGE_UNIT_COUNT > crate::motor_learn::W_CA
 
 pub const PAIRS: usize = KNOTS.div_ceil(2);
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Knot {
+    pub theta_rads_per_v: f32,
+    pub w_count: f32,
+}
+
 const CODE_MAX: f32 = 4095.0;
 const HALF_COUNT_MAX: f32 = 15.0;
 
@@ -31,13 +37,13 @@ pub fn half(theta_rads_per_v: f32, w_count: f32, prior_rads_per_v: f32) -> u16 {
     code | count << 12
 }
 
-pub fn unhalf(h: u16, prior_rads_per_v: f32) -> Option<(f32, f32)> {
+pub fn unhalf(h: u16, prior_rads_per_v: f32) -> Option<Knot> {
     let code = h & 0x0FFF;
     if code == 0 {
         return None;
     }
     let f = f32::from(code - 1) / (CODE_MAX - 1.0);
-    Some((prior_rads_per_v * (CLAMP_LO_RATIO + f * (CLAMP_HI_RATIO - CLAMP_LO_RATIO)), f32::from(h >> 12) * W_COVERED_COUNT))
+    Some(Knot { theta_rads_per_v: prior_rads_per_v * (CLAMP_LO_RATIO + f * (CLAMP_HI_RATIO - CLAMP_LO_RATIO)), w_count: f32::from(h >> 12) * W_COVERED_COUNT })
 }
 
 pub fn half_covered(h: u16) -> bool {
@@ -102,13 +108,13 @@ pub fn card_hash() -> i32 {
     if folded == 0 { 1 } else { folded as i32 }
 }
 
-pub fn unpack(v: i32) -> Option<(f32, f32)> {
+pub fn unpack(v: i32) -> Option<Knot> {
     let u = v as u32;
     let centi = u & 0xFFFF;
     if u >> 24 != 0 || centi == 0 {
         return None;
     }
-    Some((centi as f32 * 0.01, ((u >> 16) & 0xFF) as f32 * COVERAGE_UNIT_COUNT))
+    Some(Knot { theta_rads_per_v: centi as f32 * 0.01, w_count: ((u >> 16) & 0xFF) as f32 * COVERAGE_UNIT_COUNT })
 }
 
 pub fn covered(v: i32) -> bool {
@@ -153,7 +159,7 @@ pub fn start(l: &mut Learner, s: &Saved) -> Start {
             let mut n = 0;
             for m in 0..4 {
                 for (k, &p) in prior.0.iter().enumerate() {
-                    if let Some((theta, w)) = unhalf(s.knot(m, k), p) {
+                    if let Some(Knot { theta_rads_per_v: theta, w_count: w }) = unhalf(s.knot(m, k), p) {
                         l.start_knot(m, k, theta, w);
                         n += 1;
                     }
@@ -183,7 +189,7 @@ pub fn merge(stored: &Saved, live: &LiveMap, prior: &Prior, kf_card_n_per_rads2:
 }
 
 pub fn saved_knot(s: &Saved, prior: &Prior, m: usize, k: usize) -> i32 {
-    prior.0.get(k).and_then(|&p| unhalf(s.knot(m, k), p)).map_or(0, |(theta, w)| pack(theta, w))
+    prior.0.get(k).and_then(|&p| unhalf(s.knot(m, k), p)).map_or(0, |Knot { theta_rads_per_v: theta, w_count: w }| pack(theta, w))
 }
 
 pub fn live_knot(live: &LiveMap, m: usize, k: usize) -> i32 {
@@ -291,7 +297,7 @@ mod tests {
         let v = pack(62.525, 4421.3);
         assert_eq!(v, 6253 | 176 << 16);
         assert!(v < 1 << 24);
-        let (theta, w) = unpack(v).unwrap();
+        let Knot { theta_rads_per_v: theta, w_count: w } = unpack(v).unwrap();
         assert!((theta - 62.53).abs() < 1e-4);
         assert_eq!(w, 4400.0);
         assert!(covered(pack(50.0, 200.0)));
@@ -309,13 +315,13 @@ mod tests {
     fn half_words_round_trip_and_pair_up() {
         let p = 60.0;
         for r in [0.7f32, 0.85, 1.0, 1.0421, 1.15] {
-            let (theta, w) = unhalf(half(r * p, 4421.0, p), p).unwrap();
+            let Knot { theta_rads_per_v: theta, w_count: w } = unhalf(half(r * p, 4421.0, p), p).unwrap();
             assert!((theta / (r * p) - 1.0).abs() < 6e-5, "{r}: {theta}");
             assert_eq!(w, 3000.0, "count saturates at 15 x 200");
         }
         assert!(half_covered(half(p, 200.0, p)));
         assert!(!half_covered(half(p, 199.0, p)));
-        assert_eq!(unhalf(half(p, 199.0, p), p).unwrap().1, 0.0);
+        assert_eq!(unhalf(half(p, 199.0, p), p).unwrap().w_count, 0.0);
         assert_ne!(half(0.0, 0.0, p), 0, "never the nothing-saved value");
         assert_eq!(unhalf(0, p), None);
         assert_eq!(unhalf(0x5000, p), None, "a count without a code");
@@ -409,7 +415,7 @@ mod tests {
         let (new, n) = merge(&stored, &live, &prior, KF);
         assert_eq!(n, 8, "knots 4 and 6 of four motors");
         for m in 0..4 {
-            let (t4, w4) = unhalf(new.knot(m, 4), prior.0[4]).unwrap();
+            let Knot { theta_rads_per_v: t4, w_count: w4 } = unhalf(new.knot(m, 4), prior.0[4]).unwrap();
             assert!((t4 / b.theta_rads_per_v(m)[4] - 1.0).abs() < 1e-4, "newly covered: replaced");
             assert_eq!(w4, (b.weights_count(m)[4] / 200.0).floor() * 200.0);
             assert_eq!(new.knot(m, 6), stored.knot(m, 6), "kept: covered from the saved count, re-encoded exactly");
@@ -457,7 +463,7 @@ mod tests {
         assert_eq!(r(68, false, &stored, Some(&live)), Ok(live.kf_n_per_rads2.to_bits() as i32));
         let saved6 = r(100 + 6, false, &stored, None).unwrap();
         assert!(covered(saved6));
-        assert!((unpack(saved6).unwrap().0 / live.theta_rads_per_v[0][6] - 1.0).abs() < 2e-4);
+        assert!((unpack(saved6).unwrap().theta_rads_per_v / live.theta_rads_per_v[0][6] - 1.0).abs() < 2e-4);
         assert_eq!(r(100 + 3, false, &stored, None), Ok(0), "nothing saved there");
         assert_eq!(r(169, false, &stored, None), Ok(1));
         assert_eq!(r(169, false, &Saved::NONE, None), Ok(0));
@@ -475,7 +481,7 @@ mod tests {
         let p = Prior::card();
         let v = prior_knot(&p, 4);
         assert_eq!(v >> 16, 0);
-        assert!((unpack(v).unwrap().0 - p.0[4]).abs() <= 0.005 + 1e-4);
+        assert!((unpack(v).unwrap().theta_rads_per_v - p.0[4]).abs() <= 0.005 + 1e-4);
         assert_eq!(prior_knot(&p, KNOTS), 0);
     }
 
@@ -488,8 +494,8 @@ mod tests {
         assert_eq!(half(1e9, 1e9, p), 0xFFFF, "above the band and over count: 4095 and 15");
         assert_eq!(half(p, 1e9, p) >> 12, 15);
         assert_eq!(half(p, 0.0, p) >> 12, 0);
-        let (lo, _) = unhalf(1, p).unwrap();
-        let (hi, _) = unhalf(4095, p).unwrap();
+        let Knot { theta_rads_per_v: lo, .. } = unhalf(1, p).unwrap();
+        let Knot { theta_rads_per_v: hi, .. } = unhalf(4095, p).unwrap();
         assert!((lo / (CLAMP_LO_RATIO * p) - 1.0).abs() < 1e-6 && (hi / (CLAMP_HI_RATIO * p) - 1.0).abs() < 1e-6);
     }
 

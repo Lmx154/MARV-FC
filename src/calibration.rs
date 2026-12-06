@@ -4,8 +4,8 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use fw_core::calib::{
-    ACCEL_OFFSET_MAX_MPS2, Failure, GYRO_FULL_SCALE_RADS, IMUS, ImuOffsets, Kind, MagCal, MagFit,
-    MagOutcome, Outcome, Run, Stats3, norm3_any, sqrt_any,
+    ACCEL_OFFSET_MAX_MPS2, Failure, GYRO_FULL_SCALE_RADS, GyroAccel, IMUS, ImuOffsets, Kind, MagCal,
+    MagFit, MagOutcome, Outcome, Run, Stats3, norm3_any, sqrt_any,
 };
 use fw_core::health::State;
 use fw_core::rotation::Rotation;
@@ -181,7 +181,10 @@ fn observe() -> Option<(Kind, Outcome, u8)> {
             }
             let off = core.in_force.get(imu).copied().unwrap_or(ImuOffsets::ZERO);
             if let Some(run) = core.run.as_mut() {
-                let (g, a) = off.unpublish(core.board, gyro_rads, accel_mps2);
+                let GyroAccel {
+                    gyro_rads: g,
+                    accel_mps2: a,
+                } = off.unpublish(core.board, gyro_rads, accel_mps2);
                 run.push(imu, seq, g, a);
             }
         }

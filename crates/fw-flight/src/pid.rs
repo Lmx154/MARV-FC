@@ -379,7 +379,7 @@ impl Controller for CascadedPid {
 
         let [sx, sy, sz] = rate_sp;
         let rates = if self.notch_on {
-            self.notch.apply(nav.rates_rads)
+            self.notch.apply_rads(nav.rates_rads)
         } else {
             nav.rates_rads
         };

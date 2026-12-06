@@ -18,8 +18,12 @@ impl CardAllocator {
         }
     }
 
-    pub fn collective_range(&self) -> (f32, f32) {
-        (4.0 * self.t_lo_n, 4.0 * self.t_hi_n)
+    pub fn collective_min_n(&self) -> f32 {
+        4.0 * self.t_lo_n
+    }
+
+    pub fn collective_max_n(&self) -> f32 {
+        4.0 * self.t_hi_n
     }
 
     fn thrusts(&self, demand: &ThrustTorque) -> ([f32; 4], Saturation) {
@@ -255,7 +259,7 @@ mod tests {
         for t in u {
             assert!(t >= alloc.t_lo_n && t <= alloc.t_hi_n, "{u:?}");
         }
-        let (lo, hi) = alloc.collective_range();
+        let (lo, hi) = (alloc.collective_min_n(), alloc.collective_max_n());
         for c in [1.2 * lo, hover, 0.9 * hi] {
             let (u, _) = alloc.thrusts(&demand(c, [0.3, -0.2, 0.0]));
             assert!(u.iter().sum::<f32>() <= c + 1e-3, "{c}: {u:?}");

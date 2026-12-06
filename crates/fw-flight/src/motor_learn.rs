@@ -61,10 +61,16 @@ impl Prior {
     }
 }
 
-pub fn hat(level: u16) -> (usize, f32) {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HatWeight {
+    pub knot: usize,
+    pub weight_frac: f32,
+}
+
+pub fn hat(level: u16) -> HatWeight {
     let l = level.min(LEVEL_TOP);
     let k = usize::from(l / KNOT_STEP).min(KNOTS - 2);
-    (k, (f32::from(l) - (k as u16 * KNOT_STEP) as f32) / f32::from(KNOT_STEP))
+    HatWeight { knot: k, weight_frac: (f32::from(l) - (k as u16 * KNOT_STEP) as f32) / f32::from(KNOT_STEP) }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -91,13 +97,19 @@ pub struct PlateauEvent {
     pub predicted_rads: f32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LearnSample {
+    pub predicted_rads: f32,
+    pub measured_rads: f32,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Motor {
     theta: [f32; KNOTS],
     w: [f32; KNOTS],
     short_since: Option<u64>,
     plateau: bool,
-    last_predicted_measured_rads: (f32, f32),
+    last_predicted_measured_rads: LearnSample,
 }
 
 #[derive(Clone, Debug)]
@@ -122,7 +134,7 @@ impl Learner {
             w: [0.0; KNOTS],
             short_since: None,
             plateau: false,
-            last_predicted_measured_rads: (0.0, 0.0),
+            last_predicted_measured_rads: LearnSample { predicted_rads: 0.0, measured_rads: 0.0 },
         };
         Learner {
             prior,
@@ -152,7 +164,7 @@ impl Learner {
     }
 
     pub fn theta_at_rads_per_v(&self, m: usize, level: u16) -> f32 {
-        let (k, a) = hat(level);
+        let HatWeight { knot: k, weight_frac: a } = hat(level);
         let t = &self.m[m].theta;
         (1.0 - a) * t[k] + a * t[k + 1]
     }
@@ -166,7 +178,7 @@ impl Learner {
     }
 
     pub fn level_covered(&self, m: usize, level: u16) -> bool {
-        let (k, a) = hat(level);
+        let HatWeight { knot: k, weight_frac: a } = hat(level);
         self.covered(m, k) && (a <= 0.0 || self.covered(m, k + 1))
     }
 
@@ -174,7 +186,7 @@ impl Learner {
         self.m[m].plateau
     }
 
-    pub fn last_sample(&self, m: usize) -> (f32, f32) {
+    pub fn last_sample(&self, m: usize) -> LearnSample {
         self.m[m].last_predicted_measured_rads
     }
 
@@ -289,7 +301,7 @@ impl Learner {
                 mo.plateau = false;
             }
             if inp.new_omega[m] && inp.lifted && !inp.blind && !inp.touchdown && self.steady(m, now) {
-                self.m[m].last_predicted_measured_rads = (pred, inp.omega_rads[m]);
+                self.m[m].last_predicted_measured_rads = LearnSample { predicted_rads: pred, measured_rads: inp.omega_rads[m] };
                 self.learn(m, c, inp.omega_rads[m] / inp.pack_v);
             }
         }
@@ -298,7 +310,7 @@ impl Learner {
     }
 
     fn learn(&mut self, m: usize, level: u16, y: f32) {
-        let (k, a) = hat(level);
+        let HatWeight { knot: k, weight_frac: a } = hat(level);
         let phi = [1.0 - a, a];
         let mo = &mut self.m[m];
         let lambda = 1.0 - 1.0 / W_CAP_COUNT;
@@ -409,13 +421,13 @@ mod tests {
 
     #[test]
     fn hat_weights() {
-        assert_eq!(hat(0), (0, 0.0));
-        assert_eq!(hat(125), (1, 0.0));
-        let (k, a) = hat(300);
+        assert_eq!(hat(0), HatWeight { knot: 0, weight_frac: 0.0 });
+        assert_eq!(hat(125), HatWeight { knot: 1, weight_frac: 0.0 });
+        let HatWeight { knot: k, weight_frac: a } = hat(300);
         assert_eq!(k, 2);
         assert!((a - 0.4).abs() < 1e-6);
-        assert_eq!(hat(2000), (15, 1.0));
-        assert_eq!(hat(5000), (15, 1.0));
+        assert_eq!(hat(2000), HatWeight { knot: 15, weight_frac: 1.0 });
+        assert_eq!(hat(5000), HatWeight { knot: 15, weight_frac: 1.0 });
     }
 
     #[test]
@@ -657,9 +669,9 @@ mod tests {
     #[test]
     fn last_sample_is_the_latest_learned_prediction_and_measurement() {
         let mut l = learner();
-        assert_eq!(l.last_sample(0), (0.0, 0.0));
+        assert_eq!(l.last_sample(0), LearnSample { predicted_rads: 0.0, measured_rads: 0.0 });
         run(&mut l, 0, 40, |t| inp(t, 500, 1.1, 15.0));
-        let (pred, meas) = l.last_sample(0);
+        let LearnSample { predicted_rads: pred, measured_rads: meas } = l.last_sample(0);
         let w = 1.1 * 15.0 * prior().0[4];
         assert!((meas - w).abs() < 1e-3, "{meas} vs {w}");
         assert!((pred - w).abs() < 1e-2, "{pred}");
@@ -669,7 +681,7 @@ mod tests {
             l.update(&inp(t, 500, 1.1, 15.0));
             t += 5_000;
         }
-        assert!((l.last_sample(0).0 - 15.0 * prior().0[4]).abs() < 1e-3, "{:?}", l.last_sample(0));
+        assert!((l.last_sample(0).predicted_rads - 15.0 * prior().0[4]).abs() < 1e-3, "{:?}", l.last_sample(0));
     }
 
     #[test]

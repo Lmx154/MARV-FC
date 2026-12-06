@@ -338,9 +338,9 @@ mod tests {
         let r = orientation(Some(default));
         assert_eq!(default, 10);
         assert_eq!(r, Rotation::Roll180Yaw90);
-        assert_eq!(r.rotate([0.0, 1.0, 0.0]), [1.0, 0.0, 0.0]);
-        assert_eq!(r.rotate([1.0, 0.0, 0.0]), [0.0, 1.0, 0.0]);
-        assert_eq!(r.rotate([0.0, 0.0, 1.0]), [0.0, 0.0, -1.0]);
+        assert_eq!(r.rotate_any([0.0, 1.0, 0.0]), [1.0, 0.0, 0.0]);
+        assert_eq!(r.rotate_any([1.0, 0.0, 0.0]), [0.0, 1.0, 0.0]);
+        assert_eq!(r.rotate_any([0.0, 0.0, 1.0]), [0.0, 0.0, -1.0]);
         assert_eq!(orientation(None), r);
     }
 

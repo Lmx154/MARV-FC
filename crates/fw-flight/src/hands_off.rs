@@ -304,6 +304,12 @@ pub struct Home {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Anchor {
+    pub ne_m: [f32; 2],
+    pub braking_m: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Output {
     pub state: State,
     pub hands_off: bool,
@@ -345,7 +351,7 @@ pub struct HandsOff {
     below_t2_since: Option<u64>,
     track_fault: bool,
     track_covered: bool,
-    anchor: Option<([f32; 2], f32)>,
+    anchor: Option<Anchor>,
     anchor_pending: bool,
     reason: Option<Reason>,
     low_done: bool,
@@ -405,7 +411,7 @@ impl HandsOff {
         self.track_fault
     }
 
-    pub fn anchor(&self) -> Option<([f32; 2], f32)> {
+    pub fn anchor(&self) -> Option<Anchor> {
         self.anchor
     }
 
@@ -439,7 +445,7 @@ impl HandsOff {
             State::Land => !self.track_fault && instant == Tier::T3,
             _ => false,
         };
-        if let Some(([an, ae], b)) = self.anchor
+        if let Some(Anchor { ne_m: [an, ae], braking_m: b }) = self.anchor
             && anchor_read
             && i.armed
             && i.airborne
@@ -516,7 +522,7 @@ impl HandsOff {
         let [vn, ve] = i.velocity_ne_mps;
         let finite = i.position_ne_m.iter().chain(i.velocity_ne_mps.iter()).all(|v| v.is_finite());
         if self.anchor_pending && i.position_ne_valid && i.velocity_ne_valid && finite {
-            self.anchor = Some((i.position_ne_m, (vn * vn + ve * ve) / (2.0 * Tuning::GUIDANCE_ACC_MPS2)));
+            self.anchor = Some(Anchor { ne_m: i.position_ne_m, braking_m: (vn * vn + ve * ve) / (2.0 * Tuning::GUIDANCE_ACC_MPS2) });
             self.anchor_pending = false;
         }
     }
@@ -3128,9 +3134,9 @@ mod tests {
     fn h13_the_anchor_and_the_braking_allowance_are_set_at_the_entry_step() {
         assert_eq!(Rig::pilot().h.anchor(), None);
         let r = hold_from([20.0, -7.0], [3.0, -4.0]);
-        assert_eq!(r.h.anchor(), Some(([20.0, -7.0], 25.0 / 6.0)));
+        assert_eq!(r.h.anchor(), Some(Anchor { ne_m: [20.0, -7.0], braking_m: 25.0 / 6.0 }));
         let r = hold_from([20.0, -7.0], [20.0, 0.0]);
-        assert_eq!(r.h.anchor(), Some(([20.0, -7.0], 400.0 / 6.0)), "67 m at 20 m/s");
+        assert_eq!(r.h.anchor(), Some(Anchor { ne_m: [20.0, -7.0], braking_m: 400.0 / 6.0 }), "67 m at 20 m/s");
     }
 
     #[test]
@@ -3140,24 +3146,24 @@ mod tests {
         r.i.position_ne_m = [40.0, 10.0];
         r.i.velocity_ne_mps = [0.0, 3.0];
         assert_eq!(r.cmd(Command::Pause).state, State::Hold);
-        assert_eq!(r.h.anchor(), Some(([40.0, 10.0], 1.5)));
+        assert_eq!(r.h.anchor(), Some(Anchor { ne_m: [40.0, 10.0], braking_m: 1.5 }));
         let mut r = Rig::auto();
         r.i.position_ne_m = [41.0, 10.0];
         let t = r.now() + 1_000;
         assert_eq!(r.report(t, Switch3::Low).state, State::Takeover);
-        assert_eq!(r.h.anchor(), Some(([41.0, 10.0], 0.0)));
+        assert_eq!(r.h.anchor(), Some(Anchor { ne_m: [41.0, 10.0], braking_m: 0.0 }));
         let mut r = Rig::auto();
         r.i.position_ne_m = [42.0, 10.0];
         let out = r.cmd(Command::Land);
         assert_eq!((out.state, out.land_holds_position), (State::Land, true));
-        assert_eq!(r.h.anchor(), Some(([42.0, 10.0], 0.0)));
+        assert_eq!(r.h.anchor(), Some(Anchor { ne_m: [42.0, 10.0], braking_m: 0.0 }));
         let mut r = Rig::ret();
         assert_eq!(r.h.anchor(), None);
         r.i.position_ne_m = HOME_NE;
         r.i.home_reached = true;
         let out = r.step();
         assert_eq!((out.state, out.land_holds_position), (State::Land, true));
-        assert_eq!(r.h.anchor(), Some((HOME_NE, 0.0)));
+        assert_eq!(r.h.anchor(), Some(Anchor { ne_m: HOME_NE, braking_m: 0.0 }));
         let mut r = Rig::auto();
         r.drop_tier(Tier::T2);
         let out = r.hold_drop();
@@ -3168,7 +3174,7 @@ mod tests {
     #[test]
     fn h13_the_anchor_is_kept_through_a_tier_dip_and_hold_takeover_hold_and_re_set_after_a_hand_back() {
         let mut r = hold_from([10.0, 10.0], [0.0, 0.0]);
-        let a = Some(([10.0, 10.0], 0.0));
+        let a = Some(Anchor { ne_m: [10.0, 10.0], braking_m: 0.0 });
         assert_eq!(r.h.anchor(), a);
         r.i.position_ne_m = [12.0, 10.0];
         r.i.tier = Tier::T2;
@@ -3196,7 +3202,7 @@ mod tests {
         r.i.velocity_ne_mps = [0.0, 0.0];
         let t = r.last_report() + LOSS + 1;
         assert_eq!(r.heartbeat(t).state, State::Hold);
-        assert_eq!(r.h.anchor(), Some(([30.0, 10.0], 0.0)));
+        assert_eq!(r.h.anchor(), Some(Anchor { ne_m: [30.0, 10.0], braking_m: 0.0 }));
     }
 
     #[test]
@@ -3206,7 +3212,7 @@ mod tests {
         let over = f32::from_bits(bound.to_bits() + 1);
         for (n, trips) in [(bound, false), (-bound, false), (over, true), (-over, true), (f32::INFINITY, true), (f32::NAN, true)] {
             let mut r = hold_from([0.0, 0.0], [3.0, 0.0]);
-            assert_eq!(r.h.anchor(), Some(([0.0, 0.0], 1.5)));
+            assert_eq!(r.h.anchor(), Some(Anchor { ne_m: [0.0, 0.0], braking_m: 1.5 }));
             r.i.position_ne_m = [n, 0.0];
             let out = r.step();
             assert_eq!(r.h.track_fault(), trips, "{n}");
@@ -3260,7 +3266,7 @@ mod tests {
             r.i.tier = Tier::T3;
             let out = r.step();
             assert_eq!((out.state, out.demand), (State::Hold, Demand::Position), "case {k}");
-            assert_eq!(r.h.anchor(), Some(([26.0, 0.0], 1.2 * 1.2 / 6.0)), "case {k}");
+            assert_eq!(r.h.anchor(), Some(Anchor { ne_m: [26.0, 0.0], braking_m: 1.2 * 1.2 / 6.0 }), "case {k}");
             assert!(!r.h.track_fault(), "case {k}");
         }
     }
@@ -3347,7 +3353,7 @@ mod tests {
 
     #[test]
     fn h14_the_anchor_is_read_in_takeover_on_a_t2_step_and_in_land_only_while_it_holds() {
-        let a = Some(([10.0, 10.0], 0.0));
+        let a = Some(Anchor { ne_m: [10.0, 10.0], braking_m: 0.0 });
         let mut r = Rig::takeover();
         assert_eq!(r.h.anchor(), a);
         r.i.tier = Tier::T2;
@@ -4189,7 +4195,7 @@ mod tests {
 
     #[test]
     fn an_entry_from_hold_or_land_does_not_set_a_new_anchor() {
-        let a = Some(([10.0, 10.0], 0.0));
+        let a = Some(Anchor { ne_m: [10.0, 10.0], braking_m: 0.0 });
         let mut r = Rig::hold();
         assert_eq!(r.h.anchor(), a);
         r.i.position_ne_m = [12.0, 10.0];
