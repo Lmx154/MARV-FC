@@ -1,6 +1,3 @@
-//! IMU2: LSM6DSK320X on SPI1 (SCK GPIO10, MOSI GPIO11, MISO GPIO8, CS GPIO9, 8 MHz, mode 0) with DMA channels 2 and 3, data-ready on INT1 (GPIO7; INT2 on GPIO6 is not used); a flight-core device.
-//! Everything here except [`CELLS`] runs on core 1: [`adapter`] is called inside core 1's entry, so the DMA and GPIO interrupts land there, and [`task`] runs `fw_flight::imu` on core 1's executor. No log here.
-
 use core::convert::Infallible;
 
 use crate::flight_latency::{Stretch, measured};
@@ -22,9 +19,7 @@ use fw_flight::imu::{
 use fw_settings::imu::{IMU2_MOUNT as MOUNT, Imu2Setup};
 use lsm6dsk320x::{ChannelResult, Error, Lsm6dsk320x, SelfTestConfig};
 
-/// The cells between core 0 and the IMU2 task.
 pub static CELLS: ImuCells = ImuCells::new();
-/// The IMU2 task's longest stretch without a yield and its yield count.
 static STRETCH: Stretch = Stretch::new();
 
 const SPI_HZ: u32 = 8_000_000;
@@ -39,7 +34,6 @@ pub struct Parts {
     pub tx_dma: Peri<'static, DMA_CH2>,
     pub rx_dma: Peri<'static, DMA_CH3>,
     pub offsets: TripleReader<'static, ImuOffsets>,
-    /// The chip's configuration, full scales and sample period, read from the settings at boot and handed over by value (`fw_settings::imu::imu2_setup`).
     pub setup: Imu2Setup,
 }
 
@@ -52,7 +46,6 @@ pub struct Lsm6dsk320xAdapter {
     calls: u32,
     step: usize,
     offsets: TripleReader<'static, ImuOffsets>,
-    /// The boot setup: `init`, `apply` and the restart configure with it, `acquire` scales with it.
     setup: Imu2Setup,
 }
 
@@ -106,8 +99,6 @@ impl Lsm6dsk320xAdapter {
 }
 
 impl ImuAdapter for Lsm6dsk320xAdapter {
-    /// INT1 is latched: high until the sample is read, so the level (not an edge) says a sample
-    /// is waiting.
     async fn data_ready(&mut self) {
         self.int1.wait_for_high().await;
     }
@@ -118,10 +109,6 @@ impl ImuAdapter for Lsm6dsk320xAdapter {
         })
     }
 
-    /// Temperature, gyroscope, low-g (and the unused high-g registers) in one transaction; the
-    /// read clears INT1 and the data-ready flags. STATUS_REG is not clear-on-read (its flags clear
-    /// when the data is read), so no status read is needed with the sample. The chip has no
-    /// reset flag: a power-on reset shows as a timeout or a configuration mismatch.
     async fn acquire(&mut self) -> Result<ImuReading, ErrorKind> {
         let all = self.call().read_all().await.map_err(|e| kind(&e))?;
         let (offsets, _) = self.offsets.read();
@@ -162,7 +149,6 @@ impl ImuAdapter for Lsm6dsk320xAdapter {
         }
     }
 
-    /// K = samples per second / registers per pass: one pass in about 1 s.
     fn verify_every(&self) -> u32 {
         let steps = u32::try_from(self.chip.verify_steps()).unwrap_or(u32::MAX);
         (1_000_000 / self.setup.period_us.max(1) / steps.max(1)).max(1)
@@ -172,7 +158,6 @@ impl ImuAdapter for Lsm6dsk320xAdapter {
         self.int1.is_high()
     }
 
-    /// Configure in place, then one read discarded (a data-ready flag survives `configure`).
     async fn apply<D: DelayNs>(&mut self, delay: &mut D) -> Result<(), ErrorKind> {
         self.step = 0;
         let config = self.setup.config;
@@ -187,18 +172,14 @@ impl ImuAdapter for Lsm6dsk320xAdapter {
             .map_err(|e| kind(&e))
     }
 
-    /// The driver's `recover` waits for nothing: re-frame, identity, `verify`.
     async fn recover<D: DelayNs>(&mut self, _delay: &mut D) -> Result<(), ErrorKind> {
         self.call().recover().await.map_err(|e| kind(&e))
     }
 
-    /// SPI has no bus clear: init and configure again.
     async fn restart<D: DelayNs>(&mut self, delay: &mut D) -> Result<(), ErrorKind> {
         self.init(delay).await.map_err(|e| kind(&e))
     }
 
-    /// The driver's self-test with its defaults (low-g, gyroscope and high-g, positive stimulus, 100 ms settle); it restores the configuration only on success, and the restart that follows
-    /// configures the device in any case.
     async fn self_test<D: DelayNs>(&mut self, delay: &mut D) -> Verdict {
         self.step = 0;
         let result = self.call().self_test(delay, &SelfTestConfig::new()).await;

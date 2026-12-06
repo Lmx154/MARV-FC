@@ -1,13 +1,7 @@
-//! The I2C bus clear, shared by the core-0 devices on an I2C bus (the barometer on I2C1, the
-//! magnetometer on I2C0): neither the drivers nor embassy-rp 0.10 offer one.
-
 use embassy_rp::Peri;
 use embassy_rp::gpio::{Flex, Pin, Pull};
 use embassy_time::{Duration, block_for};
 
-/// Up to 9 SCL pulses while SDA is held low, then a START and a STOP (as `bmp581_cancel`'s
-/// `bus_clear`). Called only while no bus object exists on these pins. Returns (SDA low, SCL
-/// low, pulses).
 pub fn bus_clear<SCL: Pin, SDA: Pin>(
     scl: &mut Peri<'static, SCL>,
     sda: &mut Peri<'static, SDA>,
@@ -16,9 +10,6 @@ pub fn bus_clear<SCL: Pin, SDA: Pin>(
     (sda_low, scl_low, pulses)
 }
 
-/// The bus clear at boot, before the first transaction on the bus: one `[INFO]` line with the
-/// levels of SDA and SCL before and after it and the pulses given, a warning when the bus is
-/// still not idle (the device then reports its own failure).
 pub fn clear_at_boot<SCL: Pin, SDA: Pin>(
     name: &'static str,
     scl: &mut Peri<'static, SCL>,

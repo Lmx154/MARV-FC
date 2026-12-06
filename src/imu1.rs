@@ -1,6 +1,3 @@
-//! IMU1: ICM-45686 on SPI0 (SCK GPIO18, MOSI GPIO19, MISO GPIO16, CS GPIO20, 8 MHz, mode 0) with DMA channels 0 and 1, data-ready on INT1 (GPIO15); a flight-core device.
-//! Everything here except [`CELLS`] runs on core 1: [`adapter`] is called inside core 1's entry, so the DMA and GPIO interrupts land there, and [`task`] runs `fw_flight::imu` on core 1's executor. No log here.
-
 use core::convert::Infallible;
 use core::future::poll_fn;
 use core::task::Poll;
@@ -24,9 +21,7 @@ use fw_flight::imu::{
 use fw_settings::imu::{IMU1_MOUNT as MOUNT, Imu1Setup};
 use icm45686::{AxisVerdict, Error, Icm45686, SelfTestConfig};
 
-/// The cells between core 0 and the IMU1 task.
 pub static CELLS: ImuCells = ImuCells::new();
-/// The IMU1 task's longest stretch without a yield and its yield count.
 static STRETCH: Stretch = Stretch::new();
 
 const SPI_HZ: u32 = 8_000_000;
@@ -41,15 +36,12 @@ pub struct Parts {
     pub tx_dma: Peri<'static, DMA_CH0>,
     pub rx_dma: Peri<'static, DMA_CH1>,
     pub offsets: TripleReader<'static, ImuOffsets>,
-    /// The chip's configuration, full scales and sample period, read from the settings at boot and handed over by value (`fw_settings::imu::imu1_setup`).
     pub setup: Imu1Setup,
 }
 
 type Dev = ExclusiveDevice<Spi<'static, SPI0, spi::Async>, Output<'static>, NoDelay>;
 type DevError = DeviceError<spi::Error, Infallible>;
 
-/// The flight core's delay, on the time driver's counter: no timer queue, no lock. A wait shorter than 50 us is a busy wait (a verify step waits 10 us twice, so the sample loop never yields inside one);
-/// a longer wait polls the clock and yields to the executor between polls (`wake_by_ref`), so the other flight-core tasks run meanwhile. Both IMU tasks wait through it.
 pub struct SpinDelay;
 
 impl SpinDelay {
@@ -90,10 +82,8 @@ pub struct Icm45686Adapter {
     int1: Input<'static>,
     calls: u32,
     step: usize,
-    /// The driver's `verify_steps()`, asked after every operation that can change it (the driver rebuilds the list at every call).
     steps: usize,
     offsets: TripleReader<'static, ImuOffsets>,
-    /// The boot setup: `init`, `apply` and the restart configure with it, `acquire` scales with it.
     setup: Imu1Setup,
 }
 
@@ -140,8 +130,6 @@ impl Icm45686Adapter {
         &mut self.chip
     }
 
-    /// Init and configure, then one status read: INT1_STATUS0 is clear-on-read, so the first
-    /// sample's status is not the reset's.
     async fn init<D: DelayNs>(&mut self, delay: &mut D) -> Result<(), Error<DevError>> {
         let config = self.setup.config;
         self.step = 0;
@@ -154,8 +142,6 @@ impl Icm45686Adapter {
 }
 
 impl ImuAdapter for Icm45686Adapter {
-    /// INT1 is latched: high until the status is read, so the level (not an edge) says a sample
-    /// is waiting.
     async fn data_ready(&mut self) {
         self.int1.wait_for_high().await;
     }
@@ -169,8 +155,6 @@ impl ImuAdapter for Icm45686Adapter {
     async fn acquire(&mut self) -> Result<ImuReading, ErrorKind> {
         #[cfg(feature = "hang-flight")]
         crate::watchdog::hang_point_flight();
-        // INT1_STATUS0 is clear-on-read: reading it with every sample keeps the data-ready flag
-        // that `status` sees after a late CHECK fresh.
         let int = self.call().interrupt_status().await.map_err(|e| kind(&e))?;
         if int.reset_done {
             return Err(ErrorKind::Por);
@@ -216,7 +200,6 @@ impl ImuAdapter for Icm45686Adapter {
         }
     }
 
-    /// K = samples per second / registers per pass: one pass in about 1 s.
     fn verify_every(&self) -> u32 {
         let steps = u32::try_from(self.steps).unwrap_or(u32::MAX);
         (1_000_000 / self.setup.period_us.max(1) / steps.max(1)).max(1)
@@ -240,14 +223,10 @@ impl ImuAdapter for Icm45686Adapter {
         recovered.map_err(|e| kind(&e))
     }
 
-    /// SPI has no bus clear: init and configure again.
     async fn restart<D: DelayNs>(&mut self, delay: &mut D) -> Result<(), ErrorKind> {
         self.init(delay).await.map_err(|e| kind(&e))
     }
 
-    /// The driver's self-test with the vendor's defaults (both sensors, 320 ms, 50 %). It begins and
-    /// ends with a soft reset and leaves the driver unconfigured: the restart that follows
-    /// configures it.
     async fn self_test<D: DelayNs>(&mut self, delay: &mut D) -> Verdict {
         self.step = 0;
         let result = self.call().self_test(delay, &SelfTestConfig::new()).await;
@@ -301,8 +280,6 @@ pub async fn task(
     steer: Option<&'static mut crate::flight::BoardMix>,
     learner: Option<&'static mut fw_flight::motor_learn::Learner>,
 ) -> ! {
-    // The flight code is built here, inside the task, on core 1, and owned by it (the steering estimator by
-    // reference).
     let task = crate::flight::Stepper::new(rc, steer, learner, period_us).and_then(|stepper| {
         ImuTask::new(
             &CELLS,

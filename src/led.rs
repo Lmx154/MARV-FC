@@ -1,7 +1,3 @@
-//! The status LED (D20, one WS2812C on GPIO43): a core-0 task on PIO1 state machine 1 that shows the boot roll call, the running display and the one-off flashes of `fw_core::led`.
-//! Every 20 ms it gathers what the display reads (the device rows, the motor spin, the calibration flag, the open log, the GNSS fix, `LED_BRIGHT`), asks `fw_core::led`
-//! and writes the LED only when the colour or the brightness changed. Nothing depends on the LED: if the transport cannot be built the task logs once and ends.
-
 use core::sync::atomic::{AtomicU8, Ordering};
 
 use embassy_rp::peripherals::{PIN_43, PIO1};
@@ -24,25 +20,17 @@ bind_interrupts!(struct Irqs {
     PIO1_IRQ_0 => pio::InterruptHandler<PIO1>;
 });
 
-/// How often the task looks at the inputs (ms).
 const TICK_MS: u64 = 20;
-/// `LED_BRIGHT` is read from the store every this many ticks (13 x 20 ms = 260 ms), not at every tick: the
-/// name lookup holds the store's critical section, whose spinlock both cores share.
 const LEVEL_EVERY: u32 = 13;
-/// The latest GNSS sample counts for the green pulse while it is younger than this (us).
 const GNSS_FRESH_US: u64 = 3_000_000;
-/// `LED_BRIGHT` when the store cannot be read (the table's default).
 const DEFAULT_LEVEL: i32 = 1;
 
 const NONE: u8 = 0;
 const GOOD: u8 = 1;
 const BAD: u8 = 2;
 
-/// The event waiting for the task: [`NONE`], [`GOOD`] or [`BAD`]. A newer event replaces an older one.
 static EVENT: AtomicU8 = AtomicU8::new(NONE);
 
-/// A settings save or a calibration ended: `good` (accepted) three green flashes, otherwise three red.
-/// Any core-0 code may call it; the task shows it once the roll call is over.
 pub fn event(good: bool) {
     EVENT.store(if good { GOOD } else { BAD }, Ordering::Relaxed);
 }

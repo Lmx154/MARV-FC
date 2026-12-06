@@ -1,19 +1,3 @@
-//! The GNSS receiver: u-blox SAM-M10Q on UART1 (GPIO24 = the board's TX, GPIO25 = RX, 115200 8N1 once configured), a core-0 device,
-//! a buffered UART read in thread mode without DMA, UBX only through the `sam-m10q` driver.
-//! Every configuration (start, restart, recover after the deadline, and apply, which a `GPS_RATE_MS` write raises) is the driver's whole `configure`:
-//! a baud scan (115200, 9600, 38400, a UBX-MON-VER poll at each), the switch to 115200, one CFG-VALSET to RAM only (UBX only, NMEA off, the measurement period of `GPS_RATE_MS`,
-//! one NAV-PVT per epoch, dynamic model 8, the driver's constellation set) whose ACK is required, and 500 ms of settling; nothing is saved.
-//! It takes up to 5.6 s; the scan starts at 115200, so a receiver at 9600 or 38400 is found only after the silent 1 s probes before it. The MON-VER strings are logged once per successful configure.
-//! A configure that fails is a device error: `start` returns `StartFailure`, `recover`, `restart` and `apply` return `ErrorKind::Bus`, the first try's failure is the WARNING `GNSS: configure failed (<reason>)`,
-//! the reason and the counts are on the `[STAT]` line, and a failed apply is tried again `fw_settings::gnss::CONFIGURE_RETRY_MS` later (the adapter raises the row's APPLY request from `data_ready`).
-//! The start never gives up: the health row retries it every `CONFIGURE_RETRY_MS` after its normal start retries (`Limits::start_forever_ms`), and those retries are quiet like the apply's.
-//! A retry that succeeds is the INFO `GNSS: configured on try <n>`.
-//! "Ok" means NAV-PVT frames keep arriving: one sample is one NAV-PVT, whether or not it holds a 3D fix. 2.5 s without one (`DEADLINE_US`) is one error event (`ErrorKind::Timeout`);
-//! a bad checksum, an oversize or an unknown frame and a UART error are counted and are not error events by themselves.
-//! A UART error never reaches the driver (it would end a `configure` in the middle of a baud probe, where framing errors are expected): `GnssUart::read` counts it and reads on.
-//! The driver's `read_pvt` is droppable (dropping any future loses nothing it already read; the UART's read is cancel safe), so the data-ready wait is the read of the next NAV-PVT and the timeout or the wake signal may drop it at any await.
-//! It returns on the checksum byte of the frame, so the sample's `t_us`, taken by `device::read` right after `data_ready` returns, is the time the frame arrived.
-
 use core::cell::Cell;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -44,10 +28,7 @@ bind_interrupts!(struct Irqs {
 });
 
 pub const PERIOD_US: u32 = 1_000_000;
-/// The deadline T of the data-ready wait: 2.5 s of silence is one error event (Betaflight's figure), instead of the 3 P the other rows use.
 pub const DEADLINE_US: u32 = 2_500_000;
-/// The UART's receive buffer (4096 bytes: 8 s of NAV-PVT frames at 5 Hz) and its transmit buffer; the driver's
-/// CFG-VALSET frame (109 bytes) goes through it in pieces.
 const RX_BUFFER: usize = 4096;
 const TX_BUFFER: usize = 64;
 const RETRY_POLL: Duration = Duration::from_millis(100);
@@ -62,8 +43,6 @@ fn count(counter: &AtomicU32) {
     let _ = counter.update(Ordering::Relaxed, Ordering::Relaxed, |n| n.saturating_add(1));
 }
 
-/// UART1 as the driver wants it: `BufferedUart` with the baud rate settable, receive errors counted and read past, and a `flush` that returns when the last byte has left the UART (the driver changes the baud rate right after
-/// it, and `BufferedUart::flush` returns when the software buffer is empty, up to 32 FIFO bytes earlier).
 struct GnssUart(BufferedUart);
 
 impl ErrorType for GnssUart {
@@ -71,7 +50,6 @@ impl ErrorType for GnssUart {
 }
 
 impl Read for GnssUart {
-    /// Reads, counting and skipping a receive error; a yield between keeps an erroring line from starving the executor and lets the driver's deadline be polled. Droppable at the yield and at the read.
     async fn read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
         loop {
             match self.0.read(buf).await {
@@ -120,7 +98,6 @@ enum ConfigureError {
 }
 
 impl ConfigureError {
-    /// At most 24 characters: `GNSS: configure failed (` + this + `)` is one 50-character STATUSTEXT.
     fn reason(self) -> &'static str {
         match self {
             Self::Stored => "stored value refused",
@@ -200,7 +177,6 @@ pub fn totals() -> Totals {
     TOTALS.lock(Cell::get)
 }
 
-/// The GPS time of week of the latest NAV-PVT (iTOW, ms) and its velocity, which keys it to its reading.
 #[derive(Clone, Copy)]
 struct PvtTow {
     vel_ned_mm_s: Option<[i32; 3]>,
@@ -209,8 +185,6 @@ struct PvtTow {
 
 static PVT_TOW: CriticalSectionMutex<Cell<Option<PvtTow>>> = CriticalSectionMutex::new(Cell::new(None));
 
-/// The iTOW (GPS time of week, ms) of the latest NAV-PVT when its velocity is `vel_ned_mm_s`: what the log's GPV
-/// record takes besides the reading (the reading has no time of week).
 pub fn pvt_tow_ms(vel_ned_mm_s: [i32; 3]) -> Option<u32> {
     PVT_TOW
         .lock(Cell::get)
@@ -218,8 +192,6 @@ pub fn pvt_tow_ms(vel_ned_mm_s: [i32; 3]) -> Option<u32> {
         .map(|p| p.tow_ms)
 }
 
-/// The PPS latency measurement (measure only): the edges of GPIO5 (`pps_task`) and the whole-second fixes
-/// (`to_flight`), both on core 0.
 static PPS: CriticalSectionMutex<Cell<Pps>> = CriticalSectionMutex::new(Cell::new(Pps::ZERO));
 static PPS_PAIR: CriticalSectionMutex<Cell<Option<(u32, PpsPair)>>> = CriticalSectionMutex::new(Cell::new(None));
 
@@ -230,8 +202,6 @@ pub fn pps_pair(seq: u32) -> Option<PpsPair> {
         .map(|(_, pair)| pair)
 }
 
-/// Stamps every rising edge of the receiver's PPS (GPIO5) with the board clock. The stamp is taken when this task
-/// runs after the GPIO interrupt woke it, so its jitter is the interrupt-to-task latency of core 0's executor.
 #[embassy_executor::task]
 pub async fn pps_task(pin: Peri<'static, PIN_5>) -> ! {
     let mut pps = Input::new(pin, Pull::Down);
@@ -310,9 +280,6 @@ impl GnssAdapter {
         TOTALS.lock(|cell| cell.set(t));
     }
 
-    /// The driver's whole `configure` with the stored `GPS_RATE_MS`, once. A failure is a WARNING (STATUSTEXT
-    /// and defmt) for a first try, and returned; the retry schedule is armed. A NAV-PVT held from before is dropped.
-    /// `retry`: a try the retry schedule raised (its failure is not reported again).
     async fn configure(&mut self, retry: bool) -> Result<(), ConfigureError> {
         self.calls = self.calls.wrapping_add(1);
         self.retry_raised = false;
@@ -387,19 +354,12 @@ impl GnssAdapter {
                 t.last_pvt_us = Some(Instant::now().as_micros());
                 self.ready = Some(pvt);
             }
-            // The UART read never errs (`GnssUart::read`); a closed line or an unconfigured driver is a bus error.
             Err(_) => self.failed = Some(ErrorKind::Bus),
         }
         self.publish();
     }
 }
 
-/// MAVLink's `GPS_RAW_INT` of a sample (`Reading::Gnss`) taken at board time `t_us`. With no fix: `fix_type` 1
-/// (NO_FIX), `lat`, `lon` and `alt` 0 (the dialect defines no other convention), `vel` and `cog`
-/// UINT16_MAX unless known; `eph`/`epv` are HDOP/VDOP x 100, which the SAM-M10Q's NAV-PVT does not carry: always
-/// UINT16_MAX (unknown); `satellites_visible` carries the satellites USED (numSV), 255 when unknown. `time_usec`
-/// is the board time. `h_acc` is sqrt(lat^2 + lon^2) of the deviations, which are both the receiver's hAcc, so it
-/// is sqrt(2) x hAcc, and `v_acc` the altitude deviation (vAcc), mm, 0 when not available.
 pub fn raw_int(reading: &Reading, t_us: u64) -> Option<GPS_RAW_INT_DATA> {
     let Reading::Gnss(GnssReading {
         fix_type,
@@ -495,8 +455,6 @@ pub fn stat(now: Instant, window_us: u64, latest: Option<crate::device::Sample>)
 }
 
 impl DeviceAdapter for GnssAdapter {
-    /// The read of the next NAV-PVT: droppable (see the module comment); it returns on the frame's checksum byte.
-    /// Other frames on the way are consumed and counted by the driver; while the receiver is not configured (a failed apply) it waits for the retry schedule, which raises the APPLY request when a retry is due.
     async fn data_ready(&mut self) {
         loop {
             if !self.retry_raised && self.retry.due(Instant::now().as_millis()) {
@@ -512,7 +470,6 @@ impl DeviceAdapter for GnssAdapter {
         }
     }
 
-    /// Configures the receiver (see the module comment). A failure is the start's failure: the row retries it.
     async fn start(&mut self) -> Result<(), StartFailure> {
         let result = self.configure(self.start_failed).await;
         self.start_failed = result.is_err();
@@ -545,8 +502,6 @@ impl DeviceAdapter for GnssAdapter {
         Ok(())
     }
 
-    /// Configures again with the stored `GPS_RATE_MS`; a failure is one bus error, except for a retry the adapter
-    /// raised itself (a failed retry is only scheduled again).
     async fn apply(&mut self) -> Result<(), ErrorKind> {
         let retry = core::mem::take(&mut self.retry_raised);
         let result = self.configure(retry).await;
@@ -556,7 +511,6 @@ impl DeviceAdapter for GnssAdapter {
         result.map_err(|_| ErrorKind::Bus)
     }
 
-    /// The driver's whole `configure` again, baud scan included (a UART has no bus clear).
     async fn recover(&mut self) -> Result<(), ErrorKind> {
         self.configure(false).await.map_err(|_| ErrorKind::Bus)
     }
@@ -589,8 +543,6 @@ impl DeviceAdapter for GnssAdapter {
     }
 }
 
-/// Feature `inject-gnss-silent`: 10 s after the row's first good sample the adapter stops seeing
-/// NAV-PVT frames (the wrapper swallows them) until a RESTART request has been raised.
 #[cfg(feature = "inject-gnss-silent")]
 pub struct Silent<A> {
     inner: A,

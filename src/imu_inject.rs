@@ -1,7 +1,3 @@
-//! Fault injection around a flight-core IMU adapter (features `inject-imu1-persistent`, `inject-imu1-missed-edge`, `inject-imu2-persistent`, `inject-imu2-verify`),
-//! 5 s (60 s with `inject-late`) after the first good sample. One wrapper for both IMUs: `imu1::adapter` and `imu2::adapter` wrap their adapter in [`Inject`] with their own cells and [`Mode`].
-//! Runs on the flight core: no log, its state goes out through `injection()` and core 0 logs it.
-
 use embedded_hal_async::delay::DelayNs;
 use fw_core::health::ErrorKind;
 use fw_core::selftest::Verdict;
@@ -9,25 +5,18 @@ use fw_flight::imu::{
     ImuAdapter, ImuCells, ImuReading, Latency, Pending, StartFailure, VerifyError, VerifyStep,
 };
 
-/// Injection state words published through the cells (`ImuStatus::inject`).
 pub mod inject_state {
-    /// Armed, waiting for 5 s of good samples.
     pub const ARMED: u32 = 1;
-    /// Active: failing (persistent) or swallowing edges (missed-edge).
     pub const ACTIVE: u32 = 2;
     pub const DONE: u32 = 3;
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
-    /// Every acquire, recover and restart fails until a RESTART request has been raised after the
-    /// failure began.
     #[cfg(any(feature = "inject-imu1-persistent", feature = "inject-imu2-persistent"))]
     Persistent,
-    /// The data-ready signal is not seen for 200 ms while the chip keeps producing.
     #[cfg(feature = "inject-imu1-missed-edge")]
     MissedEdge,
-    /// One verify step answers "mismatch" (once).
     #[cfg(feature = "inject-imu2-verify")]
     VerifyMismatch,
 }
@@ -104,7 +93,6 @@ impl<A: ImuAdapter> ImuAdapter for Inject<A> {
             }
             if self.state == inject_state::ACTIVE {
                 if now.saturating_sub(self.since_us) < Self::SWALLOW_US {
-                    // The signal is not seen: the wait never ends (core 0's CHECK kick drops it).
                     return core::future::pending::<()>().await;
                 }
                 self.set(inject_state::DONE, now);

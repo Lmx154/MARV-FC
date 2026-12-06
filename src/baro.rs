@@ -1,7 +1,3 @@
-//! The barometer: BMP581 on I2C1 (SDA GPIO22, SCL GPIO23, 400 kHz, the board's 4.7k pull-ups),
-//! data-ready on GPIO21; a core-0 device, async I2C without DMA. The `bmp581` driver is used as it
-//! is; the bus clear before a restart is the firmware's (`busclear`; the driver and embassy-rp 0.10 have none).
-
 use bmp581::{Bmp581, Config, DEFAULT_ADDRESS, Error};
 use embassy_rp::gpio::{Input, Pull};
 use embassy_rp::i2c::{self, I2c};
@@ -25,13 +21,9 @@ bind_interrupts!(struct Irqs {
     I2C1_IRQ => i2c::InterruptHandler<I2C1>;
 });
 
-/// Nominal sample period P at boot: 1 / 50.056 Hz (the default of `BARO_ODR_HZ`); afterwards
-/// [`settings::period_us`] of the configured rate.
 pub const PERIOD_US: u32 = 19_978;
 const I2C_HZ: u32 = 400_000;
 
-/// The configuration before the first start: the driver's default (pressure 16x, temperature 2x, normal mode at 50.056 Hz, no IIR filter, no FIFO, data-ready interrupt pulsed, active high, push-pull).
-/// It equals the parameters' defaults; every start and apply takes the stored parameters instead (`refresh_config`).
 fn config() -> Config {
     Config::new()
 }
@@ -42,7 +34,6 @@ type Raw = I2c<'static, I2C1, i2c::Async>;
 type Raw = crate::i2cbus::hang::Hang<I2c<'static, I2C1, i2c::Async>>;
 type Bus = Timed<Raw>;
 
-/// I2C1's gate: dirty from a timed-out transaction until the bus is cleared and rebuilt.
 static GATE: Gate = Gate::new();
 
 pub struct Bmp581Adapter {
@@ -53,7 +44,6 @@ pub struct Bmp581Adapter {
     chip: Option<Bmp581<Bus>>,
     config: Config,
     calls: u32,
-    /// The writer of `crate::flight::FLIGHT_BARO` (`None` if it was taken already: nothing is written).
     flight: Option<TripleWriter<'static, BaroSample>>,
 }
 
@@ -106,9 +96,6 @@ impl Bmp581Adapter {
         )
     }
 
-    /// Takes the configuration from the stored parameters and sets the device's nominal period P
-    /// from its rate (before the chip is configured, so the deadline T is never shorter than the
-    /// new sample interval).
     fn refresh_config(&mut self) {
         match crate::store::baro_config() {
             Ok(config) => self.config = config,
@@ -135,7 +122,6 @@ impl Bmp581Adapter {
         self.chip.as_mut().ok_or(ErrorKind::Bus)
     }
 
-    /// The bus clear, then a new I2C1 controller and driver (the gate admits again).
     fn rebuild(&mut self) {
         self.chip = None;
         let (sda_low, scl_low, pulses) = crate::busclear::bus_clear(&mut self.scl, &mut self.sda);
@@ -192,13 +178,10 @@ impl DeviceAdapter for Bmp581Adapter {
         #[cfg(any(feature = "hang-core0", feature = "spin-1s", feature = "hang-irqoff"))]
         crate::watchdog::hang_point_core0();
         let chip = self.chip()?;
-        // INT_STATUS is clear-on-read: reading it with every sample keeps the flag that `status` sees
-        // after a data-ready timeout fresh (otherwise the first timeout of an outage finds a stale one).
         let int = chip.interrupt_status().await.map_err(|e| kind(&e))?;
         if int.power_on_reset {
             return Err(ErrorKind::Por);
         }
-        // `NoSample` (data registers at their reset value) counts as a decode error.
         let sample = chip.read().await.map_err(|e| kind(&e))?;
         Ok(Reading::Baro(BaroReading {
             pressure_pa: sample.pascals(),
@@ -278,7 +261,6 @@ type Adapter = Bmp581Adapter;
 #[cfg(feature = "inject")]
 type Adapter = crate::inject::Inject<Bmp581Adapter>;
 
-/// The adapter for this build (with the fault-injection wrapper when an injection feature is on).
 pub fn adapter(
     i2c: Peri<'static, I2C1>,
     scl: Peri<'static, PIN_23>,

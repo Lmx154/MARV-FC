@@ -1,10 +1,3 @@
-//! The firmware's commands: the one `fw_core::admission::ActionBook`, the action each admitted command starts, and how each action ends.
-//! Link id 0 is USB, 1 the radio (`crate::LINK_*`); the final ACK goes only to the origin link. `armed` is the flight core's handshake (`settings::HANDSHAKE`),
-//! flight throttles sent (`esc::ESC`) or a motor-test spin; `hil` is false.
-//! Actions: restart of every registry row, the self-test of MAG, IMU1 and IMU2 (the driver's test, then the restart under the same request number; one STATUSTEXT with the result before the final ACK),
-//! parameters to defaults (all, calibration), save to and reload from the flash settings region (`settings`) and the motor learner's save and clear (`learn`), these four in the [`flash_saver`] task on core 0 in thread mode, never on an interrupt; reboot (the watchdog monitor resets the board 100 ms after the final ACK was handed to the link; nothing is saved),
-//! and the gyro, the one-position accelerometer and the compass calibrations (`calibration`). Every other action the book admits ends FAILED at once with one STATUSTEXT "<what>: not built yet".
-
 use core::cell::{Cell, RefCell};
 
 use core::sync::atomic::{AtomicU8, Ordering};
@@ -29,8 +22,6 @@ use crate::store;
 static BOOK: Mutex<CriticalSectionRawMutex, RefCell<ActionBook>> =
     Mutex::new(RefCell::new(ActionBook::new()));
 
-/// Core 0's motor test: the admission record and the writer of the flight core's command cell
-/// (`esc::TEST`). `None` until [`init_motor_test`].
 struct Motor {
     state: MotorTest,
     cell: TripleWriter<'static, TestCmd>,
@@ -49,7 +40,6 @@ pub fn init_motor_test() {
     });
 }
 
-/// A motor-test spin is active (the status LED's purple).
 pub fn motor_spin() -> bool {
     MOTOR.lock(|m| {
         m.borrow()
@@ -58,12 +48,8 @@ pub fn motor_spin() -> bool {
     })
 }
 
-/// Wakes [`flash_saver`]: a save, a reload, a learn save or a learn clear was admitted.
 static SAVE_WAKE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
-/// The motor learner's save or clear (`learn`), admitted into the book: `refusal(busy)`, asked inside the book's lock,
-/// is the station's own check; a refused request is not admitted, unless it is a retransmission of the running one
-/// (IN_PROGRESS). `Ok`: the answer to send (the action started, or the retransmission's IN_PROGRESS).
 pub fn admit_learn<R>(
     action: Action,
     req: &CommandRequest,
@@ -87,12 +73,8 @@ pub fn admit_learn<R>(
     }
 }
 
-/// The pre-arm reasons the supervisor tick last found (`fw_core::arming::Reasons` bits), for the
-/// refusal text of the radio's arm-switch edge (core 0 only).
 static PREARM: AtomicU8 = AtomicU8::new(fw_core::arming::Reasons::BOOTING.bits());
 
-/// Every supervisor tick, after [`tick`] with the same `now_ms`: the pre-arm reasons and the permit.
-/// The three action states are read and the permit stored inside one critical section (`BOOK`'s lock; `MOTOR`'s nests in it as in `command`), so a command admitted on the radio's `SWI_IRQ_0` executor cannot run between the read and the store (`fw_core::handshake`).
 pub fn permit(now_ms: u64, imu1: fw_core::health::State, esc: fw_core::health::State) {
     BOOK.lock(|b| {
         let book_busy = b.borrow_mut().busy(now_ms);
@@ -109,15 +91,10 @@ pub fn permit(now_ms: u64, imu1: fw_core::health::State, esc: fw_core::health::S
     });
 }
 
-/// The WARNING STATUSTEXT for a refused arm-switch edge: the first reason the tick last found, or
-/// "busy" when it found none (a command being admitted had cleared the permit).
 pub fn refusal() -> &'static str {
     fw_core::arming::Reasons::from_bits(PREARM.load(Ordering::Relaxed)).refusal()
 }
 
-/// The number of the restart (or self-test) request the running `DeviceRestart` (`DeviceSelfTest`)
-/// action raised: the action ends only on that request's outcome (`Device::restart_outcome`, and
-/// `Device::self_test_outcome`), never on an older one.
 static RESTART_NUMBER: Mutex<CriticalSectionRawMutex, Cell<u32>> = Mutex::new(Cell::new(0));
 
 fn result_name(result: MavResult) -> &'static str {
@@ -135,12 +112,9 @@ fn result_name(result: MavResult) -> &'static str {
 
 const HOLD_MAX_MS: u64 = 300;
 
-/// Per link: when `next_ack` first saw that link's texts pending and held back (core 0 only);
-/// `None` when no hold is running.
 static HOLD_SINCE: Mutex<CriticalSectionRawMutex, [Cell<Option<u64>>; 2]> =
     Mutex::new([const { Cell::new(None) }; 2]);
 
-/// What the action is called in the log and in the "not built yet" text.
 fn action_name(action: Action) -> &'static str {
     match action {
         Action::GyroCalibration => "gyro calibration",
@@ -165,8 +139,6 @@ fn action_name(action: Action) -> &'static str {
     }
 }
 
-/// `Telemetry::command_deferrable`: the five flight commands go to `station` (their ACK follows through [`next_ack`]);
-/// every other command is [`command`]'s, answered at once.
 pub fn command_deferrable(req: &CommandRequest, link: u8, now_ms: u64) -> Option<CommandOutcome> {
     match crate::station::command(req, link) {
         Some(outcome) => outcome,
@@ -174,8 +146,6 @@ pub fn command_deferrable(req: &CommandRequest, link: u8, now_ms: u64) -> Option
     }
 }
 
-/// `Telemetry::command`: admits the command and starts its action. The answer is the book's
-/// (IN_PROGRESS 0 % for an admitted action; its final ACK follows through [`next_ack`]).
 pub fn command(req: &CommandRequest, link: u8, now_ms: u64) -> CommandOutcome {
     if req.command == MavCmd::MAV_CMD_DO_MOTOR_TEST {
         return motor_test(req, link, now_ms);
@@ -183,8 +153,6 @@ pub fn command(req: &CommandRequest, link: u8, now_ms: u64) -> CommandOutcome {
     if req.command == MavCmd::MAV_CMD_USER_1 {
         return crate::learn::command(req, link, now_ms);
     }
-    // While armed, while flight throttles are sent or while a motor-test spin runs, every other action is refused.
-    // The permit is cleared before ARMED is loaded (the Dekker pair with the gate, `fw_core::handshake`); no await from here to the action's state.
     crate::settings::HANDSHAKE.set_permit(false);
     let flying = crate::esc::flight_spin() || crate::settings::HANDSHAKE.armed();
     let decision = BOOK.lock(|b| {
@@ -219,12 +187,7 @@ pub fn command(req: &CommandRequest, link: u8, now_ms: u64) -> CommandOutcome {
     decision.outcome
 }
 
-/// Command 209, `MAV_CMD_DO_MOTOR_TEST`: admitted by `fw_core::admission::MotorTest` (ACCEPTED at
-/// once, no IN_PROGRESS, nothing in the book), the whole `TestCmd` of an accepted command written to
-/// the flight core's cell. The same on every link.
 fn motor_test(req: &CommandRequest, link: u8, now_ms: u64) -> CommandOutcome {
-    // A spin is refused while armed or while flight throttles are sent; a running spin is replaced.
-    // The permit is cleared before ARMED is loaded, as in `command`.
     crate::settings::HANDSHAKE.set_permit(false);
     let flying = crate::esc::flight_spin() || crate::settings::HANDSHAKE.armed();
     let decision = BOOK.lock(|b| {
@@ -282,9 +245,6 @@ pub fn next_ack(link: u8, now_ms: u64) -> Option<LateAck> {
     if let Some(ack) = crate::station::next_ack(link) {
         return Some(ack);
     }
-    // The node sends ACKs before it takes texts from `Telemetry::texts`: hold the ACK until the queued text (a calibration's result or failure) has gone out, so the text precedes it.
-    // The hold lasts at most `HOLD_MAX_MS` (a flood of texts must not hold ACKs for good); after that a text can arrive after its ACK.
-    // The action's own time limit is applied in `tick`, not here.
     let mut by_bound = false;
     let link_ix = usize::from(link);
     if crate::texts_pending(link_ix) {
@@ -336,7 +296,6 @@ fn clear_hold(link: usize) {
     });
 }
 
-/// Link `link` went down (USB closed, or the port left MAVLink): no ACK can be delivered on it.
 pub fn link_lost(link: u8) {
     crate::station::link_lost(link);
     BOOK.lock(|b| b.borrow_mut().link_lost(link));
@@ -374,7 +333,6 @@ fn run(action: Action, now_ms: u64) {
         Action::StorageDefaultsAll => defaults(false, now_ms),
         Action::StorageDefaultsCalibration => defaults(true, now_ms),
         Action::StorageSave | Action::StorageReload | Action::LearnSave | Action::LearnClear => {
-            // NEGATIVE CONTROL of S4 (feature `save-irq-negative`): the save runs in place, so a radio save reaches the flash from SWI_IRQ_0.
             #[cfg(feature = "save-irq-negative")]
             if action == Action::StorageSave {
                 let generation = BOOK.lock(|b| b.borrow_mut().saver_job(now_ms)).map_or(0, |(_, g)| g);
@@ -411,7 +369,6 @@ fn run(action: Action, now_ms: u64) {
     }
 }
 
-/// Parameters to their defaults; the devices whose values changed get their APPLY request. Ends ACCEPTED as soon as the store is reset and the requests are raised.
 fn defaults(calibration_only: bool, now_ms: u64) {
     let action = if calibration_only {
         Action::StorageDefaultsCalibration
@@ -441,8 +398,6 @@ fn defaults(calibration_only: bool, now_ms: u64) {
     end(now_ms, action, MavResult::MAV_RESULT_ACCEPTED);
 }
 
-/// Writes the store's values that differ from their defaults to flash (blocking; the flash stall
-/// stops both cores). FAILED with one text when it is refused or does not verify.
 fn save(generation: u32) {
     let result = match crate::settings::save() {
         Ok(_) => MavResult::MAV_RESULT_ACCEPTED,
@@ -457,7 +412,6 @@ fn save(generation: u32) {
     end_outcome(now(), Action::StorageSave, Some(generation), CommandOutcome::new(result));
 }
 
-/// The boot rule again; ACCEPTED also when no valid record exists (defaults, with the boot's text).
 fn reload(generation: u32) {
     let result = match crate::settings::reload() {
         Ok(()) => MavResult::MAV_RESULT_ACCEPTED,
@@ -476,9 +430,6 @@ fn now() -> u64 {
     embassy_time::Instant::now().as_millis()
 }
 
-/// Core 0's flash saver, a thread-mode task: at each wake it runs the book's running action if that is a save, a reload,
-/// a learn save or a learn clear, and nothing on a stale or expired wake (`ActionBook::saver_job`, S3). The action ends
-/// through [`end_outcome`]; its final ACK goes out through [`next_ack`] on the origin link.
 #[embassy_executor::task]
 pub async fn flash_saver() -> ! {
     fw_flight::tagged(&crate::watchdog::RUNNING0, task::ACTION, async {
@@ -490,7 +441,6 @@ pub async fn flash_saver() -> ! {
             };
             #[cfg(feature = "arm-after-admit")]
             arm_after_admit(true);
-            // P7: the saves close the PSRAM leases first; a reload does no flash operation.
             let window = match action {
                 Action::StorageSave | Action::LearnSave | Action::LearnClear => {
                     Some(crate::psram::flash_window().await)
@@ -514,8 +464,6 @@ pub async fn flash_saver() -> ! {
     .await
 }
 
-/// Feature `arm-after-admit`: the handshake's armed flag is set after the admission and before the action runs
-/// (standing in for the flight core's gate), so the save must end FAILED "armed"; cleared again after it.
 #[cfg(feature = "arm-after-admit")]
 fn arm_after_admit(arm: bool) {
     let hs = &crate::settings::HANDSHAKE;
@@ -535,7 +483,6 @@ fn end(now_ms: u64, action: Action, result: MavResult) {
 }
 
 fn end_outcome(now_ms: u64, action: Action, job: Option<u32>, outcome: CommandOutcome) {
-    // The flash saver's job: ignored when the books no longer hold that admission (`ActionBook::finish_job`).
     let finished = BOOK.lock(|b| match job {
         Some(generation) => b.borrow_mut().finish_job(now_ms, generation, outcome),
         None => b.borrow_mut().finish_outcome(now_ms, outcome),
@@ -557,8 +504,6 @@ fn end_outcome(now_ms: u64, action: Action, job: Option<u32>, outcome: CommandOu
     }
 }
 
-/// The status LED's flashes: a save or one of the three calibrations ended ACCEPTED (good) or FAILED
-/// (bad); a cancelled calibration and every other action show nothing.
 fn led_event(action: Action, result: MavResult) {
     if matches!(
         action,
@@ -575,8 +520,6 @@ fn led_event(action: Action, result: MavResult) {
     }
 }
 
-/// Every supervisor tick: the books' time limit, the running calibration, and the end of the
-/// running restart action.
 pub fn tick(now_ms: u64) {
     let (timed_out, running) = BOOK.lock(|b| {
         let mut book = b.borrow_mut();

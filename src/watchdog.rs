@@ -1,14 +1,3 @@
-//! The hardware watchdog. [`boot`] reads the reset reason and the scratch record once, clears the record's magic and queues the boot report;
-//! `main` then starts the watchdog (1600 ms, paused while a core is halted by the debugger) and [`start_monitor`] puts the monitor alone on an
-//! `InterruptExecutor` on `SWI_IRQ_1`, above core 0's thread-mode executor. Every 100 ms the monitor applies `fw_core::watchdog::Monitor` to `BEAT0`, `PONG` and `SAVE_EPOCH`:
-//! it feeds only while both heartbeats are younger than 200 ms; at 200 ms of stall it writes the scratch record once (the core and the task in `RUNNING0` / `RUNNING1`)
-//! and stops feeding, so the board resets about 1.7 s after the stall began; a stall that ends first clears the record and is logged by the supervisor ([`report`]),
-//! with one text when it reached 500 ms; while a reboot is pending the monitor neither writes nor clears the record. The monitor uses atomics and the watchdog registers only.
-//! A requested reboot ([`request_reboot`]) is carried out by the monitor (`trigger_reset`) 100 ms after the final ACK was handed to the link.
-//! A reboot request that races a stall's start within a few microseconds can leave a scratch record that decodes as none; the boot report then says "reset: forced, no record".
-//! Features `hang-core0`, `spin-1s`, `hang-irqoff` ([`hang_point_core0`], in the barometer's `acquire`) and `hang-flight` ([`hang_point_flight`], in IMU1's `acquire`)
-//! act once, 20 s after a start that the watchdog did not cause.
-
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
 use embassy_executor::InterruptExecutor;
@@ -24,23 +13,16 @@ use mavlink_device::dialect::MavSeverity;
 
 use crate::device::TextLine;
 
-/// The id of core 0's thread-mode task that ran last (`fw_core::watchdog::task`).
 pub static RUNNING0: AtomicU8 = AtomicU8::new(task::NONE);
-/// The id of the flight core's task that ran last, written by `fw_flight::tagged` on core 1.
 pub static RUNNING1: AtomicU8 = AtomicU8::new(task::NONE);
-/// A reboot was requested; the monitor resets at `REBOOT_AT_MS` (its clock, ms).
 static REBOOT_REQ: AtomicBool = AtomicBool::new(false);
 static REBOOT_AT_MS: AtomicU32 = AtomicU32::new(0);
 pub static FEEDS: AtomicU32 = AtomicU32::new(0);
-/// The check features may act: the last reset was not the watchdog's. Cleared when one acts.
 pub static HANG_ARMED: AtomicBool = AtomicBool::new(false);
-/// Stalls the monitor saw begin and end, and the last one of each: core | task << 8 | flag << 16
-/// | age in 10 ms << 24 (flag: recorded for a begin, text for an end).
 static BEGUN: AtomicU32 = AtomicU32::new(0);
 static BEGUN_INFO: AtomicU32 = AtomicU32::new(0);
 static ENDED: AtomicU32 = AtomicU32::new(0);
 static ENDED_INFO: AtomicU32 = AtomicU32::new(0);
-/// Checks that saw `SAVE_EPOCH` changed (a flash save since the check before).
 static SAVE_CHECKS: AtomicU32 = AtomicU32::new(0);
 
 static EXECUTOR_WDG: InterruptExecutor = InterruptExecutor::new();
@@ -104,7 +86,6 @@ fn severity(s: Severity) -> MavSeverity {
     }
 }
 
-/// The reset cause for the boot text line ("power-on" also for a debugger or RUN-pin reset).
 static CAUSE: AtomicU8 = AtomicU8::new(0);
 
 pub fn cause() -> &'static str {
@@ -115,9 +96,6 @@ pub fn cause() -> &'static str {
     }
 }
 
-/// At boot, before the watchdog starts: the reset reason and the scratch record, read once; the
-/// record's magic is cleared; the boot report as a text (held until a station's node runs) and
-/// one log line. Arms the check features when the watchdog did not cause the reset.
 pub fn boot(wd: &mut Watchdog) {
     let reason = wd.reset_reason();
     let words = read_scratch(wd);
@@ -216,16 +194,12 @@ async fn monitor(mut wd: Watchdog) -> ! {
     }
 }
 
-/// Starts the monitor on `SWI_IRQ_1` (priority 1, above core 0's thread mode). Call on core 0
-/// after the watchdog was started.
 pub fn start_monitor(wd: Watchdog) {
     interrupt::SWI_IRQ_1.set_priority(Priority::P1);
     let spawner = EXECUTOR_WDG.start(interrupt::SWI_IRQ_1);
     spawner.spawn(defmt::unwrap!(monitor(wd)));
 }
 
-/// The supervisor, every tick: logs each stall the monitor saw begin or end (after the fact: a
-/// core-0 stall is logged only if core 0 resumed), and one text for a stall that reached 500 ms.
 pub fn report(begun_seen: &mut u32, ended_seen: &mut u32) {
     let begun = BEGUN.load(Ordering::Acquire);
     if begun != *begun_seen {
@@ -291,14 +265,10 @@ pub fn stat() {
     );
 }
 
-/// The word both stacks are painted with at start-up: a word that still holds it was, in all likelihood, never written.
-/// The `[STAT] watchdog:` line counts the painted words from each stack's low end: free = those bytes, used = the rest of the stack.
 const STACK_PAINT: u32 = 0x5354_4B21;
-/// Core 1's stack, `[lo, hi)`, recorded by [`paint_core1`]; 0 until then.
 static CORE1_STACK_LO: AtomicU32 = AtomicU32::new(0);
 static CORE1_STACK_HI: AtomicU32 = AtomicU32::new(0);
 
-/// Core 0's stack, `[_stack_end, _stack_start)` (memory.x).
 fn core0_stack() -> (u32, u32) {
     unsafe extern "C" {
         static _stack_end: u32;
@@ -310,8 +280,6 @@ fn core0_stack() -> (u32, u32) {
     )
 }
 
-/// Paints core 0's stack from `_stack_end` up to 256 B below the stack pointer. Call first thing
-/// in `main`, before any interrupt is enabled: nothing below the stack pointer is live then.
 #[inline(never)]
 pub fn paint_core0() {
     let (lo, _) = core0_stack();
@@ -324,14 +292,9 @@ pub fn paint_core0() {
     }
 }
 
-/// Core 0's peak since boot (bytes used), scanned just before the re-paint; 0 until then.
 static CORE0_BOOT_USED: AtomicU32 = AtomicU32::new(0);
-/// Set by the one call of [`repaint_core0`] (the first status report): it never runs twice.
 static CORE0_REPAINTED: AtomicBool = AtomicBool::new(false);
 
-/// Re-paints the unused part of core 0's stack once, so the mark shows the depth after start-up (the boot peak, one 16.7 KB frame of `flight::steer_core()` or `flight::vert()`, hides it otherwise).
-/// Called only from [`stat`] on core 0's thread-mode executor, with interrupts enabled; that is safe because the loop writes only below `MSP - 256`
-/// and an interrupt's frames are dead once its handler returns, before the loop's next write. The only effect is an under-count of the since-start-up peak.
 #[inline(never)]
 fn repaint_core0() {
     let (lo, _) = core0_stack();
@@ -344,7 +307,6 @@ fn repaint_core0() {
     }
 }
 
-/// Paints core 1's stack (all of it) and records where it is. Call on core 0 before `spawn_core1`.
 pub fn paint_core1(mem: &mut [u8]) {
     for word in mem.as_chunks_mut::<4>().0 {
         word.copy_from_slice(&STACK_PAINT.to_ne_bytes());
@@ -354,7 +316,6 @@ pub fn paint_core1(mem: &mut [u8]) {
     CORE1_STACK_HI.store(lo + (mem.len() as u32 & !3), Ordering::Relaxed);
 }
 
-/// (used, free) bytes of the stack `[lo, hi)`: free = the painted words from `lo` up.
 fn stack_use((lo, hi): (u32, u32)) -> (u32, u32) {
     let mut p = lo;
     // SAFETY: MARV-S-021
@@ -364,9 +325,6 @@ fn stack_use((lo, hi): (u32, u32)) -> (u32, u32) {
     (hi - p, p - lo)
 }
 
-/// The REBOOT action: writes the REQUESTED record and asks the monitor to reset; the reset comes
-/// `REBOOT_AFTER_ACK_MS` after the final ACK was handed to the link ([`reboot_ack_handed`]), or
-/// `REBOOT_NO_ACK_MS` after this call when no ACK was handed (link gone). Nothing is saved.
 pub fn request_reboot(now_ms: u32) {
     REBOOT_AT_MS.store(
         now_ms.wrapping_add(wdg::REBOOT_NO_ACK_MS),
@@ -390,8 +348,6 @@ pub fn reboot_ack_handed(now_ms: u32) {
     }
 }
 
-/// Features `hang-core0`, `spin-1s`, `hang-irqoff`: called in the barometer's `acquire`; once, 20 s after a start the watchdog did not cause, spins forever (the executor stalls), 1.0 s, or
-/// forever with interrupts off (the monitor cannot run).
 #[cfg(any(feature = "hang-core0", feature = "spin-1s", feature = "hang-irqoff"))]
 pub fn hang_point_core0() {
     if Instant::now() < Instant::from_secs(20) || !HANG_ARMED.swap(false, Ordering::Relaxed) {
@@ -436,8 +392,6 @@ pub fn hang_point_core0() {
     }
 }
 
-/// Feature `hang-flight`: set by core 0 ([`hang_flight_arm`]); IMU1's `acquire` on the flight core
-/// then spins forever (a plain atomic load there; no timer, no log).
 #[cfg(feature = "hang-flight")]
 static HANG_FLIGHT_GO: AtomicBool = AtomicBool::new(false);
 

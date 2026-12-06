@@ -1,8 +1,3 @@
-//! The parameters in the in-package flash: two 4096-byte sectors A and B at the end of the 2 MiB flash (`memory.x` `SETTINGS`), one `fw_core::record` record each.
-//! Read at boot before the devices start, and again on "reload"; written only by an explicit save (MAV_CMD_PREFLIGHT_STORAGE param1 = 1), never automatically. Core 0 only (the HAL refuses a flash write from core 1).
-//! Every erase and program goes through [`guarded`], which refuses any range outside the settings region with a `[FAIL]` line. An erase or program stops both cores (interrupts off on core 0, core 1 paused through its FIFO interrupt):
-//! the stall is measured and published as [`SAVE_EPOCH`] and the last window ([`overlaps_save`]), so the supervisor can discard what it caused.
-
 use core::cell::Cell;
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -22,30 +17,21 @@ use static_cell::ConstStaticCell;
 
 use crate::store;
 
-/// The flash size the HAL's `Flash` type checks against (RP2350B with 2 MiB in the package).
 const FLASH_SIZE: usize = 2 * 1024 * 1024;
-/// The settings region as offsets from the start of flash (0x101FE000 to 0x10200000 in the
-/// address map): the ONLY range this firmware erases or programs.
 pub const REGION_START: u32 = 0x001F_E000;
 pub const REGION_END: u32 = 0x0020_0000;
 const SECTOR: u32 = SECTOR_LEN as u32;
 const _: () = assert!(REGION_END - REGION_START == 2 * SECTOR);
 const _: () = assert!(REGION_END as usize == FLASH_SIZE);
 
-/// A save needs the flight core's `PONG` seen fresh this recently (the HAL pauses core 1 through
-/// its FIFO interrupt, and waits for it without a time limit).
 const PONG_FRESH_MAX_MS: u32 = 100;
-/// Skipped entries named in a text each; the rest are counted in one more text.
 const SKIP_TEXTS: usize = 4;
-/// Entries the feature `save-foreign` adds to one save.
 const FOREIGN: usize = if cfg!(feature = "save-foreign") { 2 } else { 0 };
 
-/// The arm/save handshake; `ARMED` is set and cleared by the flight core's gate (`fw_flight::gate`).
 pub static HANDSHAKE: Handshake = Handshake::new();
 pub static SAVE_EPOCH: AtomicU32 = AtomicU32::new(0);
 pub static GUARD_REFUSALS: AtomicU32 = AtomicU32::new(0);
 
-/// The last flash stall on core 0's clock; `end_us` is `u64::MAX` while it runs.
 #[derive(Clone, Copy)]
 struct Window {
     start_us: u64,
@@ -62,8 +48,6 @@ pub fn overlaps_save(from: Instant, to: Instant) -> bool {
 
 type Chip = Flash<'static, FLASH, Blocking, FLASH_SIZE>;
 
-/// The flash and the three sector buffers (A, B, the record being written), owned by whoever
-/// took them out of [`STORAGE`]; no lock is held across a flash operation.
 struct Storage {
     flash: Chip,
     bufs: &'static mut [[u8; SECTOR_LEN]; 3],
@@ -111,8 +95,6 @@ enum Op<'a> {
     Program { offset: u32, bytes: &'a [u8] },
 }
 
-/// THE one path to a flash erase or program: refuses (a `[FAIL]` line and an error, no flash
-/// access) any range that is empty or not inside `REGION_START..REGION_END`.
 #[expect(clippy::disallowed_methods, reason = "the one door to a flash erase or program: every range is checked against the settings region first")]
 fn guarded(flash: &mut Chip, op: Op<'_>) -> Result<(), &'static str> {
     let (what, from, to) = match op {
@@ -139,7 +121,6 @@ fn guarded(flash: &mut Chip, op: Op<'_>) -> Result<(), &'static str> {
         Op::Erase { from, to } => flash.blocking_erase(from, to),
         Op::Program { offset, bytes } => flash.blocking_write(offset, bytes),
     };
-    // The boot ROM's flash routines reset the QMI window of the PSRAM: re-map it and check its canary here, success or failure (see `psram::after_flash_op`).
     crate::psram::after_flash_op();
     result.map_err(|e| {
         defmt::error!("[INFO] settings: {=str} failed: {}", what, e);
@@ -179,10 +160,6 @@ fn reason(error: LoadError) -> &'static str {
     }
 }
 
-/// After a load: each device's stored values through its validator (`settings_to_config` and the
-/// IMUs' `imuN_setup`, what the device's `validate` runs). A refused set goes back to the device's
-/// `Configure`- and `Reboot`-class defaults in RAM (its calibration offsets stay; the flash is not
-/// touched) and the device's name and the reason are returned, so the device starts on valid values.
 fn check_devices() -> [Option<(&'static str, &'static str)>; 4] {
     [
         reset_if_refused(
@@ -230,10 +207,6 @@ fn values() -> [Option<ParamValue>; store::COUNT] {
         .unwrap_or([None; store::COUNT])
 }
 
-/// The boot rule (also "reload"): reads both sectors, `record::choose`; the store goes to its
-/// defaults, then the current record's entries are loaded (each failing entry skipped with a
-/// text, at most [`SKIP_TEXTS`] named). No valid record: defaults, one text; nothing is erased.
-/// Returns the APPLY mask of the devices whose values changed.
 fn load_from_flash(st: &mut Storage, what: &str) -> Result<u32, &'static str> {
     let [a, b, _] = &mut *st.bufs;
     read(&mut st.flash, Sector::A, a)?;
@@ -342,8 +315,6 @@ pub fn boot() {
     }
 }
 
-/// MAV_CMD_PREFLIGHT_STORAGE param1 = 0: the boot rule again; the devices whose values changed
-/// get their APPLY request.
 pub fn reload() -> Result<(), &'static str> {
     let configure = with_storage(|st| load_from_flash(st, "reload")).ok_or("storage busy")??;
     crate::device::raise_apply(configure);
@@ -351,10 +322,6 @@ pub fn reload() -> Result<(), &'static str> {
     Ok(())
 }
 
-/// MAV_CMD_PREFLIGHT_STORAGE param1 = 1, the ONLY writer of the flash: refused unless the flight
-/// core's `PONG` is fresh and the arm/save handshake grants it; writes the sector not holding the
-/// current record, reads it back, and clears the store's dirty flag only when it verified.
-/// Returns the measured stall in us.
 pub fn save() -> Result<u64, &'static str> {
     let now_ms = Instant::now().as_millis() as u32;
     let age_ms = now_ms.wrapping_sub(crate::PONG_FRESH_MS.load(Ordering::Acquire));
@@ -365,7 +332,6 @@ pub fn save() -> Result<u64, &'static str> {
         );
         return Err("flight core not answering");
     }
-    // P7: no flash operation while a task holds a PSRAM slice across an await (the caller's `psram::flash_window`).
     if !crate::psram::quiesced() {
         defmt::warn!("[INFO] settings save refused: a PSRAM lease is still held, nothing written");
         return Err("storage busy");
@@ -476,8 +442,6 @@ fn write_record(st: &mut Storage) -> Result<u64, &'static str> {
     Ok(stall_us)
 }
 
-/// Feature `corrupt-newest`: at boot, before the settings are read, ONE byte inside the newest
-/// valid record (the first entry's value byte, else the CRC's first byte, else the magic's, whichever is not already 0x00) is programmed to 0x00 through [`guarded`].
 #[cfg(feature = "corrupt-newest")]
 pub fn corrupt_newest() {
     let _ = with_storage(|st| {
@@ -527,9 +491,6 @@ pub fn corrupt_newest() {
     });
 }
 
-/// Feature `save-foreign`: the first save after boot also stores `ZZZ_UNKNOWN` = 1 (no such
-/// parameter) and `BARO_ODR_HZ` = 33 (in the table's range, refused by the validator), as a record
-/// from another firmware version might.
 #[cfg(feature = "save-foreign")]
 fn add_foreign(entries: &mut [Option<Entry>], mut count: usize) -> usize {
     use core::sync::atomic::AtomicBool;
@@ -557,8 +518,6 @@ fn add_foreign(entries: &mut [Option<Entry>], mut count: usize) -> usize {
     count
 }
 
-/// Feature `guard-negative`: three ranges the guard must refuse before any flash call (the
-/// sector just below the region, a byte just above its end, an empty range inside it).
 #[cfg(feature = "guard-negative")]
 pub fn guard_negative() {
     let _ = with_storage(|st| {
@@ -606,8 +565,6 @@ pub fn guard_negative() {
     });
 }
 
-/// Feature `fake-armed`: the handshake's armed flag is set at boot (on core 0, standing in for
-/// the flight core's arming code), so every save must end FAILED "armed".
 #[cfg(feature = "fake-armed")]
 pub fn fake_arm() {
     HANDSHAKE.set_permit(true);
@@ -615,8 +572,6 @@ pub fn fake_arm() {
     defmt::info!("[INFO] fake-armed: armed flag set at boot: {=bool}", armed);
 }
 
-/// Feature `lease-hold`, the negative control of P7: a lease held across a 1 s await while a save is requested 20 ms in
-/// (FAILED "storage busy", no remap: nothing written), then across 100 ms (the save waits and runs after the drop).
 #[cfg(feature = "lease-hold")]
 #[embassy_executor::task]
 pub async fn lease_hold() {
@@ -680,8 +635,6 @@ pub async fn lease_hold() {
     }
 }
 
-/// Feature `save-loop`: 60 s after start, 100 saves one second apart, `BARO_IIR_T` alternating
-/// between 1 and 3 (both valid, both not the default), then one summary line.
 #[cfg(feature = "save-loop")]
 #[embassy_executor::task]
 pub async fn save_loop() {
@@ -692,7 +645,6 @@ pub async fn save_loop() {
 
     const SAVES: u32 = 100;
     Timer::after(Duration::from_secs(60)).await;
-    // Once per power-up or flash: never again after a reset the watchdog caused (no reset loop).
     if !crate::watchdog::HANG_ARMED.load(Ordering::Relaxed) {
         defmt::warn!("[INFO] save-loop: not run after a watchdog reset");
         return;

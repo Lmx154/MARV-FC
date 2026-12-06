@@ -1,7 +1,3 @@
-//! The firmware's one parameter store (`fw_core::params::Params` over the devices' tables), in RAM; `settings` loads it from flash at boot
-//! and writes it there only on an explicit save (a write takes effect here and is lost at reset unless saved).
-//! It sits in a critical-section mutex so the link task (through [`Store`]), the action code and the device tasks can all reach it; every access is short and none is held across an await.
-
 use core::cell::RefCell;
 
 use embassy_sync::blocking_mutex::Mutex;
@@ -18,7 +14,6 @@ pub const COUNT: usize = fw_settings::COUNT;
 static PARAMS: Mutex<CriticalSectionRawMutex, RefCell<Option<Params<COUNT>>>> =
     Mutex::new(RefCell::new(None));
 
-/// Builds the store from the table and installs the validators. Called once, before any task.
 pub fn init() {
     let Ok(mut params) = Params::<COUNT>::new(&fw_settings::TABLE) else {
         defmt::panic!("[FAIL] parameter table rejected");
@@ -42,7 +37,6 @@ pub fn init() {
     );
 }
 
-/// Runs `f` on the store (a short critical section; `f` must not call `with` again).
 pub fn with<R>(f: impl FnOnce(&mut Params<COUNT>) -> R) -> Option<R> {
     PARAMS.lock(|cell| cell.borrow_mut().as_mut().map(f))
 }
@@ -72,8 +66,6 @@ pub fn mag_config() -> Result<bmm350::Config, &'static str> {
     .unwrap_or(Err("store not ready"))
 }
 
-/// The GNSS receiver's fix interval in ms and constellation set from the stored `GPS_RATE_MS` and `GPS_GNSS`, if the
-/// pair is one the validator accepts (an unknown `GPS_GNSS` is the default set).
 pub fn gnss_rate_and_set() -> Result<(u16, sam_m10q::Constellations), &'static str> {
     with(|params| {
         let get = |name: &str| match params.get_named(name) {
@@ -87,7 +79,6 @@ pub fn gnss_rate_and_set() -> Result<(u16, sam_m10q::Constellations), &'static s
     })
 }
 
-/// The three stored values of IMU `imu` (0 = IMU1, 1 = IMU2): the accelerometer full scale in g, the gyroscope full scale in dps, the rate in Hz.
 pub fn imu_values(imu: usize) -> Option<(i32, i32, i32)> {
     let names = (
         fw_settings::imu::ACC_FS_G.get(imu)?,
@@ -104,20 +95,16 @@ pub fn imu_values(imu: usize) -> Option<(i32, i32, i32)> {
     .flatten()
 }
 
-/// IMU1's whole setup from the stored values (read once, at boot, before core 1 starts).
 pub fn imu1_setup() -> Result<fw_settings::imu::Imu1Setup, &'static str> {
     let (acc, gyr, odr) = imu_values(0).ok_or("store not ready")?;
     fw_settings::imu::imu1_setup(acc, gyr, odr)
 }
 
-/// IMU2's whole setup from the stored values (read once, at boot, before core 1 starts).
 pub fn imu2_setup() -> Result<fw_settings::imu::Imu2Setup, &'static str> {
     let (acc, gyr, odr) = imu_values(1).ok_or("store not ready")?;
     fw_settings::imu::imu2_setup(acc, gyr, odr)
 }
 
-/// `AHRS_ORIENTATION`: the board's orientation (0 when it cannot be read). Read once at boot, in
-/// `imu_setups`, and handed by value to core 1 and to `calibration::init`.
 pub fn board() -> fw_core::rotation::Rotation {
     fw_settings::imu::board_rotation(
         with(
@@ -130,9 +117,6 @@ pub fn board() -> fw_core::rotation::Rotation {
     )
 }
 
-/// The compass's orientation `MAG_ORIENT`, its calibration (offsets and matrix) and the health test's expected
-/// field, read together in one critical section for every sample: the rotation comes first, the calibration (body
-/// frame) after it, the expected field last (`None` unless `MAG_CAL_TYPE` is 2 and `MAG_FLD_UT` > 0).
 pub fn mag_frame() -> (
     fw_core::rotation::Rotation,
     fw_settings::mag::Calibration,
@@ -154,8 +138,6 @@ pub fn mag_frame() -> (
             Some(ParamValue::F32(v)) => v,
             _ => 0.0,
         });
-        // The six matrix terms by index (the table's last block, `CAL_OFFSET`, pinned by a test):
-        // no name search inside the store's critical section.
         let term = |k: usize, default: f32| {
             match u16::try_from(fw_settings::mag::CAL_OFFSET + k)
                 .ok()
@@ -182,8 +164,6 @@ pub fn mag_frame() -> (
     ))
 }
 
-/// The battery monitor's configuration for the next sample from the stored values (a value that
-/// cannot be read keeps its default).
 pub fn batt_config() -> adc_battery::BatteryConfig {
     let read = |params: &Params<COUNT>| {
         fw_settings::batt::settings_to_config(|name| match params.get_named(name) {
@@ -207,8 +187,6 @@ pub fn batt_config() -> adc_battery::BatteryConfig {
         })
 }
 
-/// The low-battery monitor's settings from the stored values, by index (`fw_settings::batt::FS_AT`): no name search inside
-/// the store's critical section. A value that cannot be read is the table's default.
 pub fn batt_monitor_config() -> fw_core::battery::Config {
     use fw_settings::batt::{FS_AT, FS_TABLE, monitor_config};
     with(|params| {

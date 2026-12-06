@@ -1,14 +1,3 @@
-//! The log collector: `log_collect`, a core-0 thread-mode task on a 10 ms `Ticker`, the one producer of the log ring [`RING`];
-//! the SD task (`sd`) is its one consumer and writes the ring to `LOGS/NNNNNNNN.BIN`.
-//! Records go in only while a log is open ([`OPEN`] holds its number, stored by the SD task after the header); while it is 0 nothing is pushed or counted as dropped.
-//! When a log opens the collector first commits [`PAD`] filler bytes, which the SD task consumes without writing (they keep the ring's read index and the file offset in step modulo 4096),
-//! then a PARM for every parameter and a DEV for every row. Then: IMU2 at 25 Hz (every 4th tick, only a new `seq`), BARO, MAG, BAT and GPS (each with a GPA, and a GPV when it has a velocity) at every new sample,
-//! RCIN at 10 Hz while stick reports are fresh, DEV for every row at 1 Hz and at every state change, MSG for every text (the text ring's third cursor),
-//! PARM after every change of a parameter's value (every tick the store is compared with the values last logged), and DSF once per second from [`DSF_FIGURES`].
-//! A record that does not fit is dropped and counted by the ring. The collector never awaits the card and takes no lock that the SD task holds across a card call.
-//! It is also the one consumer of `flight::LOG`, filled by IMU1's `Stepper` on core 1: every tick, open log or not, `fw_core::relay::relay` moves its records into [`RING`]
-//! (into nothing while no log is open), so a full [`RING`] never backs up into core 1; with DSF, FDS (the flight ring's drops since the log opened and its smallest free space).
-
 use core::cell::Cell;
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -31,20 +20,12 @@ use mavlink_device::{ParamStore, ParamValue};
 use crate::device::{BARO, BATT, DEVICE_COUNT, DEVICES, Device, GNSS, MAG, Reading, Sample};
 use crate::{LINK_LOG, ROWS};
 
-/// The ring's size: 1 MiB in the PSRAM, about 13 s of SD-card stall at 75 KB/s.
 pub const RING_BYTES: usize = 1024 * 1024;
-/// The writer's piece: the SD task writes whole pieces of this size in place.
 pub const PIECE: usize = 4096;
-/// The log ring: the collector's records, the SD task's bytes. Its storage is `psram::LOG_BUF`, bound by `psram::init`;
-/// without a working PSRAM it stays unbound, `take_producer` and `take_consumer` give `None`, and nothing is logged.
 pub static RING: ExtLogRing<RING_BYTES> = ExtLogRing::new();
-/// Collector -> SD task: at least one piece waits in the ring.
 pub static DATA: Signal<CriticalSectionRawMutex, ()> = Signal::new();
-/// SD task -> collector: the open log's number, 0 while no log is open.
 pub static OPEN: AtomicU32 = AtomicU32::new(0);
-/// SD task -> collector: filler bytes to commit before the first record of the log in `OPEN` (stored before `OPEN`).
 pub static PAD: AtomicU32 = AtomicU32::new(0);
-/// SD task -> collector: the DSF figures of the last second (`dropped` is filled in here).
 pub static DSF_FIGURES: Mutex<CriticalSectionRawMutex, Cell<Option<Dsf>>> =
     Mutex::new(Cell::new(None));
 
@@ -62,7 +43,6 @@ pub async fn task() -> ! {
 }
 
 async fn collect() -> ! {
-    // `None` when the ring is unbound; the tasks start after `psram::init`, so it is bound by now or never.
     let mut producer = RING.take_producer();
     if producer.is_none() && !RING.is_bound() {
         defmt::info!(
@@ -90,7 +70,6 @@ async fn collect() -> ! {
     loop {
         ticker.next().await;
         match producer.as_mut() {
-            // `psram::ready()` once per tick: after a run-time FAULT the ring's bytes are not touched any more.
             Some(p) if crate::psram::ready() => c.tick(p, Instant::now().as_micros()),
             _ => c.drain_flight(),
         }
@@ -99,29 +78,20 @@ async fn collect() -> ! {
 
 struct Collector {
     tick: u32,
-    /// The log being collected for (0: none).
     open: u32,
-    /// The ring's drop count when that log opened.
     dropped_at_open: u32,
     flight: FlightConsumer,
-    /// The flight ring's drop count when that log opened.
     flight_dropped_at_open: u32,
     imu_due: bool,
     imu_seq: Option<u32>,
-    /// The last `seq` logged of BARO, MAG, GNSS, BATT.
     seq: [Option<u32>; 4],
-    /// The number of the last low-battery event logged (BFS).
     bfs_seen: u32,
-    /// The `t_us` of the last GNSS sample logged in this log (GPA's `Delta`).
     gnss_t_us: Option<u64>,
-    /// Per row the state (and stuck flag) of its last DEV record.
     rows: [Option<(State, bool)>; ROWS],
-    /// Per parameter the value of its last PARM record.
     params: [Option<ParamValue>; fw_settings::COUNT],
 }
 
 impl Collector {
-    /// No ring to fill (no PSRAM, or a FAULT since): the flight ring is still drained, into nothing.
     fn drain_flight(&mut self) {
         relay_with(&mut self.flight, None::<fn(&[u8]) -> bool>);
     }
@@ -139,7 +109,6 @@ impl Collector {
                 self.start(p);
             }
         }
-        // Every tick: the flight ring is drained whether a log is open or not.
         relay_with(
             &mut self.flight,
             (self.open != 0).then_some(|record: &[u8]| p.push(record)),
@@ -208,7 +177,6 @@ impl Collector {
         }
     }
 
-    /// A log opened: the filler; a PARM for every parameter, every row's DEV and IMU2 follow in this tick.
     fn start(&mut self, p: &mut Producer) {
         let pad = PAD.load(Ordering::Relaxed) as usize;
         if pad > 0 {
@@ -219,7 +187,6 @@ impl Collector {
         }
         self.dropped_at_open = p.dropped();
         self.flight_dropped_at_open = self.flight.dropped();
-        // FDS's first FMn covers this log only.
         self.flight.take_stats();
         self.rows = [None; ROWS];
         self.gnss_t_us = None;
@@ -228,8 +195,6 @@ impl Collector {
         DSF_FIGURES.lock(|c| c.set(None));
     }
 
-    /// A PARM for every parameter whose value differs from its last record (all of them right
-    /// after a log opened).
     fn parms(&mut self, p: &mut Producer, now: u64) {
         let current: [Option<ParamValue>; fw_settings::COUNT] =
             crate::store::with(|s| core::array::from_fn(|i| s.get(i as u16)))
@@ -245,7 +210,6 @@ impl Collector {
         }
     }
 
-    /// IMU2 (instance 1); instance 0 is IMU1's, from the flight core.
     fn imus(&mut self, p: &mut Producer) {
         if !self.imu_due {
             return;
@@ -329,7 +293,6 @@ impl Collector {
                 ..
             }) = sample.reading
             {
-                // With the SAM-M10Q lat_std_mm and lon_std_mm are both its hAcc, so GPA.HAcc (sqrt(lat^2 + lon^2)) logs sqrt(2) x hAcc.
                 let delta_ms =
                     dflog::gpa_delta_ms(self.gnss_t_us.replace(sample.t_us), sample.t_us);
                 p.push_with(dflog::GPA.length.into(), |b| {
@@ -351,7 +314,6 @@ impl Collector {
                 ..
             }) = sample.reading
             {
-                // GMS is the NAV-PVT's iTOW; Spd and Hdg are its gSpeed and headMot as the reading holds them.
                 let tow_ms = crate::gnss::pvt_tow_ms(vel);
                 p.push_with(dflog::GPV.length.into(), |b| {
                     dflog::encode_gpv(
@@ -372,7 +334,6 @@ impl Collector {
         }
     }
 
-    /// DEV of every row (`all`) or of each row whose state changed since its last record.
     fn devs(&mut self, p: &mut Producer, now: u64, all: bool) {
         for (i, last) in self.rows.iter_mut().enumerate() {
             let message = match DEVICES.get(i) {
@@ -411,7 +372,6 @@ impl Collector {
     }
 }
 
-/// A registry row as its MARV_DEVICE_STATUS would carry it (not `Device::message`, which counts the rows sent during a self-test).
 fn row_message(
     dev: &Device,
     status: crate::device::DeviceStatus,
@@ -430,7 +390,6 @@ fn row_message(
     })
 }
 
-/// The device's latest sample if its `seq` is not the one last logged.
 fn fresh(dev: &Device, last: &mut Option<u32>) -> Option<Sample> {
     let sample = dev.latest.try_get()?;
     if *last == Some(sample.seq) {
@@ -440,8 +399,6 @@ fn fresh(dev: &Device, last: &mut Option<u32>) -> Option<Sample> {
     Some(sample)
 }
 
-/// The GPS record of a receiver sample: Status 0 none, 1 no fix, 2 2D, 3 3D (DGPS counts as 3D);
-/// week and milliseconds from the UTC date and time, 0/0 while either is unknown.
 fn gps(reading: &Reading) -> Option<Gps> {
     let Reading::Gnss(GnssReading {
         fix_type,
@@ -480,7 +437,6 @@ fn gps(reading: &Reading) -> Option<Gps> {
     })
 }
 
-/// The same value (a float compared bit for bit).
 fn same(a: Option<ParamValue>, b: Option<ParamValue>) -> bool {
     match (a, b) {
         (Some(ParamValue::I32(a)), Some(ParamValue::I32(b))) => a == b,
@@ -490,7 +446,6 @@ fn same(a: Option<ParamValue>, b: Option<ParamValue>) -> bool {
     }
 }
 
-/// PARM of parameter `i`: its name, value and default (an I32 as `f32`).
 fn parm(p: &mut Producer, now: u64, i: u16) {
     let Some((Some(name), Some(value))) = crate::store::with(|s| (s.name(i), s.get(i))) else {
         return;

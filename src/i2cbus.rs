@@ -1,8 +1,3 @@
-//! The deadline around every I2C transaction of the core-0 devices (BARO on I2C1, MAG on I2C0), as ArduPilot's `I2CDevice::_transfer`:
-//! [`Timed`] wraps the embassy-rp bus the driver uses and runs each transaction under [`fw_core::i2c::timeout_ms`]. A transaction that misses it is abandoned (its embassy-rp future dropped)
-//! and answered [`BusError::TimedOut`]; from then on the bus's [`Gate`] refuses every transaction with the same error until the adapter has cleared the bus and built a new one (its `restart`, or its `start` when the gate is dirty).
-//! No retry here: the device's ladder retries.
-
 use core::future::Future;
 use core::pin::pin;
 
@@ -11,7 +6,6 @@ use embassy_time::{Duration, Instant, Timer};
 use embedded_hal_async::i2c::{Error, ErrorKind, ErrorType, I2c, Operation};
 use fw_core::i2c::{Gate, timeout_ms};
 
-/// The bus's error, or the deadline missed (also the answer of a bus refused after one).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, defmt::Format)]
 pub enum BusError<E> {
     I2c(E),
@@ -103,9 +97,6 @@ impl<B: I2c> I2c for Timed<B> {
     }
 }
 
-/// Runs `transfer` under the deadline (refused at once when the gate is dirty). A deadline that
-/// a flash save overlapped is discarded and the wait starts again (the device layer's rule for
-/// its data-ready deadline: a save stalls core 0).
 async fn guarded<E>(
     gate: &Gate,
     name: &str,
@@ -142,10 +133,6 @@ async fn guarded<E>(
     }
 }
 
-/// The test hook below the deadline, on I2C1 (cargo features `inject-baro-hang-*`): the inner
-/// transaction never completes and never touches the bus. `once`: the first transaction from
-/// 15 s of uptime on; `boot`: the first transaction at boot; `forever`: every transaction from
-/// 15 s on, also on every rebuilt bus. Logs an `[INFO] inject:` line for each hang.
 #[cfg(feature = "inject-baro-hang")]
 pub mod hang {
     use core::sync::atomic::{AtomicBool, Ordering};
@@ -156,7 +143,6 @@ pub mod hang {
     const FROM_S: u64 = 15;
     const FOREVER: bool = cfg!(feature = "inject-baro-hang-forever");
     const BOOT: bool = cfg!(feature = "inject-baro-hang-boot");
-    /// The one hang of `once` or `boot` has been given (kept across rebuilt buses).
     static GIVEN: AtomicBool = AtomicBool::new(false);
 
     pub struct Hang<B>(B);

@@ -1,10 +1,5 @@
-//! MARV V2 firmware: core 0 is the I/O core (USB MAVLink node, supervisor, devices, radio receiver), core 1 the flight core.
-//! The cores share only atomics and `fw_core::xcore` cells in internal SRAM; the hardware watchdog (`watchdog`) is fed only while `BEAT0` and `PONG` advance.
-//! Optional features (`no-fbeat`, `inject-*`, `stall-core0`, `f4-negative`, `stack-negative`, `save-loop`, `fake-armed`,
-//! `corrupt-newest`, `guard-negative`, `save-foreign`, `hang-*`, `spin-1s`) are fault injections and negative controls for the on-board checks.
 #![no_std]
 #![no_main]
-// The SD task's file-system futures nest deeper than the default limit allows for their layout.
 #![recursion_limit = "256"]
 #![deny(
     clippy::undocumented_unsafe_blocks,
@@ -96,7 +91,6 @@ bind_interrupts!(struct Irqs {
     USBCTRL_IRQ => InterruptHandler<USB>;
 });
 
-// The program's one `DMA_IRQ_0` binding, owned by the flight core's channels; `f4-negative` also binds core 0's channel 6.
 #[cfg(not(feature = "f4-negative"))]
 bind_interrupts!(pub struct DmaIrqs {
     DMA_IRQ_0 => dma::InterruptHandler<DMA_CH0>, dma::InterruptHandler<DMA_CH1>,
@@ -112,29 +106,18 @@ bind_interrupts!(pub struct DmaIrqs {
 
 type UsbDriver = Driver<'static, USB>;
 
-// Shared between the cores: plain atomics and `xcore` cells only.
-
 static PING: AtomicU32 = AtomicU32::new(0);
-/// Flight core -> core 0: the last `PING` the flight core copied (the watchdog monitor reads it).
 pub static PONG: AtomicU32 = AtomicU32::new(0);
-/// Core 0: the supervisor's clock (ms, wrapping) when it last saw `PONG` equal to `PING`.
 static PONG_FRESH_MS: AtomicU32 = AtomicU32::new(0);
-/// The HEARTBEAT `system_status` last sent, for the log line at each change (255: none yet).
 static HEARTBEAT_STATE: AtomicU8 = AtomicU8::new(u8::MAX);
 static KICK: Kick = Kick::new();
-/// Core 1's ACTLR as it read it at the top of its entry; valid once `CORE1_ACTLR_READ` is true.
 static CORE1_ACTLR: AtomicU32 = AtomicU32::new(0);
 static CORE1_ACTLR_READ: AtomicBool = AtomicBool::new(false);
-/// Core 1's `DMA_IRQ_0` after it built IMU1's and IMU2's SPI: 0 not read yet, 1 disabled, 2 enabled.
 static CORE1_DMA_IRQ0: AtomicU8 = AtomicU8::new(0);
-/// Core 1's `DMA_IRQ_1` (the SD card's line, core 0 only), read at the same point: 0 not read yet, 1 disabled, 2 enabled.
 pub static CORE1_DMA_IRQ1: AtomicU8 = AtomicU8::new(0);
-/// Core 1's `PIO2_IRQ_0` after it built the ESC driver: 0 not read yet, 1 disabled, 2 enabled, 3 the driver refused its parts.
 static CORE1_PIO2_IRQ0: AtomicU8 = AtomicU8::new(0);
-/// Core 1's VTOR as it read it back after pointing it at `CORE1_VECTOR_TABLE`; 0 until then.
 static CORE1_VTOR: AtomicU32 = AtomicU32::new(0);
 
-/// Core 1's own vector table in SRAM, so its exceptions never read flash; core 0 fills it before core 1 starts.
 const CORE1_VECTORS: usize = 128;
 #[repr(C, align(512))]
 struct Core1Vectors(UnsafeCell<[u32; CORE1_VECTORS]>);
@@ -146,13 +129,10 @@ const CORE1_STACK_BYTES: usize = 20 * 1024;
 static CORE1_STACK: ConstStaticCell<Stack<CORE1_STACK_BYTES>> = ConstStaticCell::new(Stack::new());
 static EXECUTOR1: StaticCell<Executor> = StaticCell::new();
 
-// Core 0 only.
-
 pub static BEAT0: AtomicU32 = AtomicU32::new(0);
 static TX_BYTES: AtomicU32 = AtomicU32::new(0);
 static TX_FRAMES: AtomicU32 = AtomicU32::new(0);
 static RX_BYTES: AtomicU32 = AtomicU32::new(0);
-/// The USB link as `usb_link` sees it: `LINK_DOWN`, `LINK_GATE` (up, start gate closed), `LINK_RUN`.
 static LINK_STATE: AtomicU8 = AtomicU8::new(LINK_DOWN);
 const LINK_DOWN: u8 = 0;
 const LINK_GATE: u8 = 1;
@@ -160,7 +140,6 @@ const LINK_RUN: u8 = 2;
 pub const LINK_USB: usize = 0;
 pub const LINK_RADIO: usize = 1;
 pub const LINK_LOG: usize = 2;
-/// The STATUSTEXT ring: a cursor per link plus one for the log; boot texts sit in sticky slots until every cursor took them.
 type Ring = TextRing<(MavSeverity, TextLine), 3, TEXTS_DEPTH>;
 static TEXTS: Mutex<CriticalSectionRawMutex, RefCell<Ring>> = Mutex::new(RefCell::new(Ring::new()));
 const TEXTS_DEPTH: usize = 8;
@@ -172,28 +151,22 @@ const PONG_STALE: Duration = Duration::from_millis(200);
 const SYS_STATUS_ID: u32 = 1;
 const DEVICE_STATUS_ID: u32 = 42421;
 const DEVICE_STATUS_INTERVAL_US: i32 = 1_000_000 / ROWS.div_ceil(MAX_BATCH) as i32;
-/// The sensor values: HIGHRES_IMU (IMU1 as id 0), SCALED_IMU2 (IMU2) and SCALED_PRESSURE (BARO), 25 Hz each.
 const HIGHRES_IMU_ID: u32 = 105;
 const SCALED_IMU2_ID: u32 = 116;
-/// Standard gravity, m/s^2 per g (SCALED_IMU2 carries milli-g).
 const STANDARD_GRAVITY: f32 = 9.80665;
 const SCALED_PRESSURE_ID: u32 = 29;
 const VALUES_INTERVAL_US: i32 = 40_000;
 const GPS_RAW_INT_ID: u32 = 24;
 const GPS_INTERVAL_US: i32 = 1_000_000;
-/// HOME_POSITION while home is set and the state is not STOP.
 const HOME_POSITION_ID: u32 = 242;
 const RC_CHANNELS_ID: u32 = 65;
 const RC_CHANNELS_INTERVAL_US: i32 = 200_000;
-/// MANUAL_CONTROL (the mapped sticks) at 5 Hz while CRSF stick reports are fresh (USB only).
 const MANUAL_CONTROL_ID: u32 = 69;
 const MANUAL_CONTROL_INTERVAL_US: i32 = 200_000;
-/// ESC_STATUS at 10 Hz and ESC_INFO at 1 Hz while the flight core's ESC data is under 1 s old (USB only).
 const ESC_STATUS_ID: u32 = 291;
 const ESC_STATUS_INTERVAL_US: i32 = 100_000;
 const ESC_INFO_ID: u32 = 290;
 const ESC_INFO_INTERVAL_US: i32 = 1_000_000;
-/// The receiver's value is not sent once its latest sample is older than this (3 fix periods).
 const GPS_STALE_US: u64 = 3_000_000;
 const STALE_US: u64 = 1_000_000;
 const TEXT_UP: &str = concat!("MARV V2 fw ", env!("CARGO_PKG_VERSION"), ": flight core up");
@@ -206,8 +179,6 @@ const TEXT_UP: &str = concat!("MARV V2 fw ", env!("CARGO_PKG_VERSION"), ": fligh
 fn now_us() -> u64 {
     #[cfg(feature = "psram-negative")]
     let _ = psram::negative_touch();
-    // The feature `rodata-negative`: core 1 reads a constant of `rp_binary_info`, an archive no closure needs, so its
-    // constants are in flash (R3'): tools/check-ram-code.py must FAIL naming it.
     #[cfg(feature = "rodata-negative")]
     // SAFETY: MARV-S-013
     let _ = unsafe { core::ptr::addr_of!(embassy_rp::binary_info::MAPPING_TABLE).cast::<u32>().read_volatile() };
@@ -226,8 +197,6 @@ fn check(pass: bool, what: &str, value: u32) {
         defmt::error!("[FAIL] {=str} ({=u32:#010x})", what, value);
     }
 }
-
-// Core 1, the flight core.
 
 #[cfg(not(feature = "no-fbeat"))]
 #[embassy_executor::task]
@@ -262,7 +231,6 @@ fn core1_main(
     CORE1_ACTLR.store(read_actlr(), Ordering::Relaxed);
     CORE1_ACTLR_READ.store(true, Ordering::Release);
     let (imu1_period_us, imu2_period_us) = (imu1_parts.setup.period_us, imu2_parts.setup.period_us);
-    // Built here so that the DMA and GPIO interrupts are enabled on this core's NVIC.
     let imu1 = imu1::adapter(imu1_parts);
     let imu2 = imu2::adapter(imu2_parts);
     let esc_driver = esc::driver(esc_parts);
@@ -295,8 +263,6 @@ fn core1_main(
         }
     })
 }
-
-// Core 0, the I/O core.
 
 struct Counted<T>(T);
 
@@ -390,7 +356,6 @@ pub fn heartbeat_state(now_us: u64) -> MavState {
 }
 
 pub fn push_sys_status(now_us: u64, out: &mut Outgoing<'_>) -> bool {
-    // The latest BATT sample while under 1 s old, else MAVLink's "not sent" values (millivolts, centiamps).
     let (voltage_battery, current_battery) = match BATT.latest.try_get() {
         Some(Sample {
             reading:
@@ -431,7 +396,6 @@ pub fn push_highres_imu(now_us: u64, out: &mut Outgoing<'_>) -> bool {
     else {
         return false;
     };
-    // A field is shown as updated only while its latest sample is younger than 1 s.
     let fresh = |t_us: u64| now_us.saturating_sub(t_us) < STALE_US;
     let (imu_values, imu_flags) = if fresh(sample.t_us) {
         (
@@ -448,7 +412,6 @@ pub fn push_highres_imu(now_us: u64, out: &mut Outgoing<'_>) -> bool {
         ([f32::NAN; 7], HighresImuUpdatedFlags::empty())
     };
     let [xacc, yacc, zacc, xgyro, ygyro, zgyro, temperature_c] = imu_values;
-    // The magnetometer's latest sample, in gauss (1 G = 100 uT).
     let (mag, mag_flags) = match MAG.latest.try_get() {
         Some(Sample {
             reading:
@@ -503,18 +466,15 @@ pub fn push_scaled_imu2(now_us: u64, out: &mut Outgoing<'_>) -> bool {
     else {
         return false;
     };
-    // No fresh sample: no message (integer fields have no "unknown" value).
     if now_us.saturating_sub(sample.t_us) >= STALE_US {
         return false;
     }
     let mg = |a: f32| (a * (1000.0 / STANDARD_GRAVITY)) as i16;
     let mrads = |w: f32| (w * 1000.0) as i16;
-    // 0 means "no temperature" in SCALED_IMU2: 0.00 C is sent as 0.01 C.
     let temperature = match (temperature_c * 100.0) as i16 {
         0 => 1,
         t => t,
     };
-    // The LSM6DSK320X has no magnetometer: those fields are 0.
     out.push(&SCALED_IMU2_DATA {
         time_boot_ms: u32::try_from(sample.t_us / 1000).unwrap_or(u32::MAX),
         xacc: mg(xacc),
@@ -657,7 +617,6 @@ fn take_text(link: usize) -> Option<(MavSeverity, TextLine)> {
     TEXTS.lock(|r| r.borrow_mut().pop(link))
 }
 
-/// A boot text kept until every link took it; an ordinary text when both sticky slots are still owed.
 fn text_sticky(severity: MavSeverity, text: &str) {
     let line = TextLine::new(format_args!("{}", text));
     if !TEXTS.lock(|r| r.borrow_mut().push_sticky((severity, line))) {
@@ -680,8 +639,6 @@ fn text_fmt(severity: MavSeverity, args: fmt::Arguments<'_>) {
     }
 }
 
-/// The start gate of `docs/link-contract.md`: nothing is written until a ground-station HEARTBEAT has arrived
-/// or DTR has read true at every check for 100 ms. Returns false when a read ends (link down).
 async fn start_gate(
     rx: &mut impl Read,
     link: &usb_cdc::Link<'_>,
@@ -801,7 +758,6 @@ async fn link_loop(
             default_interval_us: logdl::INTERVAL_US,
             min_interval_us: logdl::INTERVAL_US as u32,
         }),
-        // The mission service's reply slot (`mission::sample`).
         StreamSlot::new(Stream {
             message_id: mission::SLOT_ID,
             default_interval_us: mission::USB_INTERVAL_US,
@@ -843,7 +799,6 @@ async fn link_loop(
     }
 }
 
-/// The USB node's accept list: the log-download requests, then the six mission messages.
 const USB_ACCEPT: [(u32, u8); logdl::ACCEPT.len() + mission::ACCEPT.len()] = {
     let mut list = [(0, 0); logdl::ACCEPT.len() + mission::ACCEPT.len()];
     let mut i = 0;
@@ -859,7 +814,6 @@ const USB_ACCEPT: [(u32, u8); logdl::ACCEPT.len() + mission::ACCEPT.len()] = {
     list
 };
 
-/// The USB node: system 1, component 1; the station counts as present for 3 s after its HEARTBEAT.
 const USB_NODE: NodeConfig = match NodeConfig::new(1, 1)
     .with_gcs_timeout_us(logdl::GCS_TIMEOUT_US)
     .with_accept_list(&USB_ACCEPT)
@@ -870,9 +824,6 @@ const USB_NODE: NodeConfig = match NodeConfig::new(1, 1)
 const READ_BUF: usize = 64;
 const MAX_WAIT_US: u64 = 100_000;
 
-/// The USB node's driver, mirroring mavlink-device's `Node::run` with two differences: received bytes go to
-/// `receive_with` (log-download requests to `board.logs`), and a log transfer stops when the station's HEARTBEAT is
-/// older than `logdl::GCS_TIMEOUT_US`.
 async fn drive<R: Read, W: Write>(
     node: &mut Node<'_>,
     rx: &mut R,
@@ -913,7 +864,6 @@ async fn drive<R: Read, W: Write>(
     }
 }
 
-/// Every 10 ms: PONG age, a 10 Hz `PING` and flight-core kick, the start-up checks, liveness and device texts; every 10 s a `[STAT]` line.
 #[embassy_executor::task]
 async fn supervisor() -> ! {
     tagged(&watchdog::RUNNING0, task::SUPERVISOR, supervise()).await
@@ -1026,7 +976,6 @@ async fn supervise() -> ! {
             calibration::stat();
             watchdog::stat();
         }
-        // The mission's change counter moved (a commit or a clear): the list goes to the flight core again.
         if mission::changed() {
             flight::push_gdn("mission changed");
         }
@@ -1046,7 +995,6 @@ async fn beat0() -> ! {
     .await
 }
 
-/// Feature `stall-core0` (invariant F1): once, 20 s after start, spins 1.2 s without yielding; skipped after a watchdog reset.
 #[cfg(feature = "stall-core0")]
 #[embassy_executor::task]
 async fn stall() {
@@ -1081,8 +1029,6 @@ async fn stall() {
     }
 }
 
-/// Feature `stack-negative`: once, 10 s after a start the watchdog did not cause, recurses until the stack pointer is 2 KiB
-/// below `_stack_end`. With the guard the first push below it faults; without it the task logs `[FAIL]`.
 #[cfg(feature = "stack-negative")]
 #[inline(never)]
 fn stack_dive(limit: u32, depth: u32) -> u32 {
@@ -1134,8 +1080,6 @@ async fn stack_negative() {
     );
 }
 
-/// The two IMUs' setups from the stored settings, read once at boot and handed to core 1 by value; a change takes
-/// effect after the next reboot. The board orientation is read here once, for both setups and `calibration::init`.
 fn imu_setups() -> (
     fw_settings::imu::Imu1Setup,
     fw_settings::imu::Imu2Setup,
@@ -1167,8 +1111,6 @@ fn imu_setups() -> (
 
 #[embassy_executor::main]
 async fn main(spawner: Spawner) {
-    // MSPLIM := `_stack_end` (memory.x): core 0's stack overflow faults instead of overwriting statics.
-    // Core 1's guard is set by `spawn_core1` (embassy-rp `core1_setup`).
     defmt::unwrap!(embassy_rp::install_core0_stack_guard());
     watchdog::paint_core0();
     let p = embassy_rp::init(Default::default());
@@ -1209,7 +1151,6 @@ async fn main(spawner: Spawner) {
         actlr0,
     );
 
-    // F4: all DMA channels share DMA_IRQ_0, which belongs to the flight core.
     interrupt::DMA_IRQ_0.disable();
     #[cfg(feature = "f4-negative")]
     let _channel = embassy_rp::dma::Channel::new(p.DMA_CH6, DmaIrqs);
@@ -1238,8 +1179,6 @@ async fn main(spawner: Spawner) {
     let [imu1_offsets, imu2_offsets] = calibration::readers();
     #[cfg(feature = "fake-armed")]
     settings::fake_arm();
-    // The PSRAM comes after every boot-time flash write and before `spawn_core1`: the driver talks to the chip while
-    // nothing else may run from flash. A missing or failing chip is a logged FAULT, not a stop.
     psram::init(p.QMI_CS1, p.PIN_0);
     let imu1_parts = imu1::Parts {
         spi: p.SPI0,
@@ -1277,7 +1216,6 @@ async fn main(spawner: Spawner) {
     let esc_test = esc::test_reader();
     actions::init_motor_test();
     let flight_rc = rc::FLIGHT_RC.take_reader();
-    // The steering estimator's parts are built here, on core 0's large stack, into their statics, one call each.
     let steer_core = flight::steer_core();
     let vert = flight::vert();
     let steer = flight::steer(steer_core, vert);
@@ -1384,7 +1322,6 @@ async fn main(spawner: Spawner) {
     })));
 }
 
-/// The start-up checks that wait for core 1, and the watchdog's first feeds.
 async fn startup_checks() {
     let started = Instant::now();
     while !CORE1_ACTLR_READ.load(Ordering::Acquire) && started.elapsed() < PONG_STALE {

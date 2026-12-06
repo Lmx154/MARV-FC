@@ -1,8 +1,3 @@
-//! The magnetometer: BMM350 on I2C0 (SDA GPIO12, SCL GPIO13, 400 kHz, the board's 4.7k pull-ups), data-ready on GPIO4; a core-0 device, async I2C without DMA.
-//! The `bmm350` driver is used as it is; the bus clear before a restart is the firmware's (`busclear`). The sample is the driver's compensated field in microtesla rotated by `MAG_ORIENT` (chip axes to body FRD), r,
-//! then the calibration m = S (r - o) with the `MAG_OFF*` offsets and the `MAG_DIAG*`/`MAG_ODIAG*` matrix (body frame), applied in software; the sample carries both m and r.
-//! `AHRS_ORIENTATION` is never read here: the compass frame does not depend on the board's orientation.
-
 use bmm350::{Bmm350, Config, DEFAULT_ADDRESS, Error};
 use embassy_rp::gpio::{Input, Pull};
 use embassy_rp::i2c::{self, I2c};
@@ -27,20 +22,15 @@ bind_interrupts!(struct Irqs {
     I2C0_IRQ => i2c::InterruptHandler<I2C0>;
 });
 
-/// Nominal sample period P at boot: 1 / 100 Hz (the default of `MAG_ODR_HZ`); afterwards
-/// [`settings::period_us`] of the configured rate.
 pub const PERIOD_US: u32 = 10_000;
 const I2C_HZ: u32 = 400_000;
 
-/// The configuration before the first start: the driver's default (100 Hz, averaging 2, all axes, normal mode, data-ready interrupt pulsed, active high, push-pull).
-/// It equals the parameters' defaults; every start and apply takes the stored parameters instead (`refresh_config`).
 fn config() -> Config {
     Config::new()
 }
 
 type Bus = Timed<I2c<'static, I2C0, i2c::Async>>;
 
-/// I2C0's gate: dirty from a timed-out transaction until the bus is cleared and rebuilt.
 static GATE: Gate = Gate::new();
 
 pub struct Bmm350Adapter {
@@ -51,9 +41,7 @@ pub struct Bmm350Adapter {
     chip: Option<Bmm350<Bus>>,
     config: Config,
     calls: u32,
-    /// The writer of `crate::flight::FLIGHT_MAG` (`None` if it was taken already: nothing is written).
     flight: Option<TripleWriter<'static, MagSample>>,
-    /// The expected field read with the newest sample's calibration (`acquire`), published with it (`to_flight`).
     expected: Option<MagExpected>,
 }
 
@@ -107,9 +95,6 @@ impl Bmm350Adapter {
         )
     }
 
-    /// Takes the configuration from the stored parameters and sets the device's nominal period P
-    /// from its rate (before the chip is configured, so the deadline T is never shorter than the
-    /// new sample interval).
     fn refresh_config(&mut self) {
         match crate::store::mag_config() {
             Ok(config) => self.config = config,
@@ -134,7 +119,6 @@ impl Bmm350Adapter {
         self.chip.as_mut().ok_or(ErrorKind::Bus)
     }
 
-    /// The bus clear, then a new I2C0 controller and driver (the gate admits again).
     fn rebuild(&mut self) {
         self.chip = None;
         let (sda_low, scl_low, pulses) = crate::busclear::bus_clear(&mut self.scl, &mut self.sda);
@@ -191,8 +175,6 @@ impl DeviceAdapter for Bmm350Adapter {
         let (orientation, calibration, expected) = crate::store::mag_frame();
         self.expected = expected;
         let chip = self.chip()?;
-        // INT_STATUS is clear-on-read (and in pulsed mode clears itself after 1.25 ms): reading it
-        // with every sample keeps the flag that `status` sees after a data-ready timeout fresh.
         chip.interrupt_status().await.map_err(|e| kind(&e))?;
         let field = chip.read_field().await.map_err(|e| kind(&e))?;
         let raw_ut = orientation.rotate([field.x, field.y, field.z]);
@@ -211,7 +193,6 @@ impl DeviceAdapter for Bmm350Adapter {
             .interrupt_status()
             .await
             .map_err(|e| kind(&e))?;
-        // The BMM350 has no power-on-reset flag in INT_STATUS: a reset shows as a `verify` mismatch.
         Ok(if status.data_ready {
             Pending::Data
         } else {
@@ -254,8 +235,6 @@ impl DeviceAdapter for Bmm350Adapter {
         self.chip()?.recover(&mut Delay).await.map_err(|e| kind(&e))
     }
 
-    /// The driver's self-test (X and Y, both polarities); it restores the configuration only on
-    /// success, and the loop restarts the device afterwards in any case.
     async fn self_test(&mut self) -> Verdict {
         let chip = match self.chip() {
             Ok(chip) => chip,
@@ -308,7 +287,6 @@ type Adapter = Bmm350Adapter;
 #[cfg(feature = "inject-mag")]
 type Adapter = crate::inject::Inject<Bmm350Adapter>;
 
-/// The adapter for this build (with the fault-injection wrapper when `inject-mag` is on).
 pub fn adapter(
     i2c: Peri<'static, I2C0>,
     scl: Peri<'static, PIN_13>,

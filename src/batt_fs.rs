@@ -1,7 +1,3 @@
-//! The low-battery monitor on the board: core 0, from the supervisor's tick at 10 Hz. `fw_core::battery` decides; this module reads the BATT row's latest sample, the armed flag and the stored
-//! `BATT_*` settings, raises the texts, publishes the event for the log and hands one byte to the flight core ([`CELL`]).
-//! Only one relaxed load of [`CELL`] and one store of [`DESCENT`] per step run on core 1.
-
 use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
 use fw_core::battery::{CELL_KNOWN_OK, Config, Level, Monitor, Notices, Sample as Volts};
@@ -9,19 +5,14 @@ use mavlink_device::dialect::MavSeverity;
 
 use crate::device::{BATT, Reading, Sample};
 
-/// Core 0 -> flight core: bits 0 and 1 the level reached (`Level`), bit 2 (`CELL_DESCEND`) the descent request, both 0
-/// until armed and while disarmed; bit 3 (`CELL_KNOWN_OK`) the battery known not to be critical.
 pub static CELL: AtomicU8 = AtomicU8::new(0);
 
-/// Flight core -> core 0: what the descent did at the latest step (`fw_flight::step::BattDescent` as a byte).
 pub static DESCENT: AtomicU8 = AtomicU8::new(0);
 
 pub fn level() -> u8 {
     CELL.load(Ordering::Relaxed) & 3
 }
 
-/// A level reached, for the log: the number of events so far and the latest one's fields. Written by [`Supervision`], read by
-/// the log collector (both core 0); the fields are stored before the count.
 static EVENT_SEQ: AtomicU32 = AtomicU32::new(0);
 static EVENT_WORD: AtomicU32 = AtomicU32::new(0);
 static EVENT_VOLTS: AtomicU32 = AtomicU32::new(0);
@@ -34,7 +25,6 @@ pub struct Event {
     pub cells: u8,
 }
 
-/// The newest event if its number is not `seen` (which then becomes it).
 pub fn event(seen: &mut u32) -> Option<Event> {
     let seq = EVENT_SEQ.load(Ordering::Acquire);
     if seq == *seen {
@@ -53,7 +43,6 @@ pub fn event(seen: &mut u32) -> Option<Event> {
 pub struct Watch {
     monitor: Monitor,
     descent_seen: u8,
-    /// The writer of `flight::FLIGHT_PACK_V`, taken at the first tick.
     pack: Option<fw_core::xcore::TripleWriter<'static, Option<(f32, u64)>>>,
 }
 
@@ -81,7 +70,6 @@ impl Watch {
             }),
             _ => None,
         };
-        // The pack voltage and its reading's time for the flight core's shadow motor learner (it checks the age).
         if self.pack.is_none() {
             self.pack = crate::flight::FLIGHT_PACK_V.take_writer();
         }

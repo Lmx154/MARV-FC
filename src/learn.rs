@@ -1,14 +1,3 @@
-//! The station's motor-learner commands (design perf-learn-20261127 M5, `docs/motor-learn.md`): `MAV_CMD_USER_1`
-//! (31010) on core 0.
-//! param1 = 1 read: param2 the index ([`read`]); the value in `COMMAND_ACK.result_param2`, answered at once (no action book entry).
-//! param1 = 2 save: the live map's covered knots into the `LRN_*` parameters, then the one flash save (read back).
-//! param1 = 3 clear: the `LRN_*` parameters to their defaults (nothing saved), then the flash save.
-//! Every one is refused at once while armed, while flight throttles are sent or while a motor-test spin runs; save and clear also
-//! while an action runs. An accepted save or clear is an action of the book (`actions`, IN_PROGRESS, then one final ACK);
-//! the flash saver task runs it ([`execute`]), which checks again (armed, the live map) before it writes.
-//! The saved map is the learner's starting point at the next boot only: nothing flies on it.
-//! The live map comes from core 1 ([`crate::flight::LEARN_MAP`], written at disarmed steps).
-
 use fw_core::admission::Action;
 use fw_flight::learn_store::{self, Refusal};
 use fw_flight::motor_learn::LiveMap;
@@ -18,15 +7,12 @@ use mavlink_device::{CommandOutcome, CommandRequest};
 
 use crate::store;
 
-/// `result_param2` of a failed save: the flash save failed (the parameters are put back). Refusals are 1-4
-/// (`learn_store::Refusal`).
 pub const CODE_FLASH: i32 = 5;
 
 const OP_READ: f32 = 1.0;
 const OP_SAVE: f32 = 2.0;
 const OP_CLEAR: f32 = 3.0;
 
-/// The latest live map core 1 handed over; `None` before the first (or when 8 copies all overlapped a write).
 fn live() -> Option<LiveMap> {
     crate::flight::LEARN_MAP.try_read(8).flatten()
 }
@@ -45,13 +31,10 @@ fn refused(r: Refusal) -> CommandOutcome {
     answer(result, code)
 }
 
-/// `MAV_CMD_USER_1`: see the module text. The decisions are `learn_store::plan_write` and `learn_store::read`.
 pub fn command(req: &CommandRequest, link: u8, now_ms: u64) -> CommandOutcome {
     let op = req.params[0];
     let writes = op == OP_SAVE || op == OP_CLEAR;
     if writes {
-        // As every other storage action: the permit is cleared before ARMED is loaded (`fw_core::handshake`); the
-        // supervisor tick sets it again.
         crate::settings::HANDSHAKE.set_permit(false);
     }
     let armed = crate::esc::flight_spin() || crate::settings::HANDSHAKE.armed() || crate::actions::motor_spin();
@@ -93,8 +76,6 @@ fn why(r: Refusal) -> &'static str {
     }
 }
 
-/// The flash saver's part of an admitted save (`save`) or clear: `learn_store::plan_write` again with what holds now
-/// (DENIED 1 armed, 2 no live map), then the parameters and the flash save; ACCEPTED with the knots replaced, or FAILED 5.
 pub fn execute(save: bool) -> CommandOutcome {
     let what = if save { "save" } else { "clear" };
     let armed = crate::esc::flight_spin() || crate::settings::HANDSHAKE.armed() || crate::actions::motor_spin();
@@ -124,7 +105,6 @@ pub fn execute(save: bool) -> CommandOutcome {
             answer(MavResult::MAV_RESULT_ACCEPTED, i32::try_from(replaced).unwrap_or(i32::MAX))
         }
         Err(why) => {
-            // The RAM store goes back to the map it held, so a later `param save` does not write this one.
             let _ = store::with(|p| fw_settings::learn::put(p, &stored));
             defmt::warn!("[INFO] learn {=str} failed: {=str}; parameters put back", what, why);
             crate::text_fmt(MavSeverity::MAV_SEVERITY_WARNING, format_args!("LRN {} failed: {}", what, why));

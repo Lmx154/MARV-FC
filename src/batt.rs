@@ -1,9 +1,3 @@
-//! The battery monitor: the RP2350 ADC on core 0 without DMA (interrupt-driven single conversions, each awaited to completion), 10 Hz.
-//! Battery voltage on GPIO42 (ADC2, 100k / 10k divider), the ESC's current output on GPIO41 (ADC1, no pad pull).
-//! The `adc-battery` crate turns the sums into millivolts and milliamps with the `BATT_*` parameters, read for every sample.
-//! There is no chip identity and no bus: "Ok" means the ADC converts, whatever the pins carry. The device's "data ready" is the 100 ms period timer;
-//! a conversion that does not finish within 3 periods is an error event (`ErrorKind::Timeout`).
-
 use adc_battery::{BatteryConfig, Reading as Counts};
 use embassy_rp::Peri;
 use embassy_rp::adc::{self, Adc, Async, Channel};
@@ -23,9 +17,7 @@ bind_interrupts!(struct Irqs {
 });
 
 pub const PERIOD_US: u32 = 100_000;
-/// Conversions averaged per channel and sample (after one discarded after the channel switch).
 const CONVERSIONS: u32 = 16;
-/// The pad's 100 nF takes a few milliseconds to charge once the pull-down is off.
 const SETTLE: Duration = Duration::from_millis(150);
 
 pub struct BattAdapter {
@@ -37,7 +29,6 @@ pub struct BattAdapter {
     calls: u32,
 }
 
-/// One averaged reading of a channel: one conversion discarded, then [`CONVERSIONS`] added up.
 async fn average(
     adc: &mut Adc<'static, Async>,
     ch: &mut Channel<'static>,
@@ -72,8 +63,6 @@ impl BattAdapter {
         adapter
     }
 
-    /// Converts both channels once and returns the pair of averaged readings, giving up after
-    /// three periods.
     async fn convert(&mut self) -> Result<(Counts, Counts), ErrorKind> {
         self.calls = self.calls.wrapping_add(1);
         let limit = Duration::from_micros(u64::from(PERIOD_US) * 3);

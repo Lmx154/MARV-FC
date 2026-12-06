@@ -1,14 +1,3 @@
-//! The gyro and one-position accelerometer calibrations (both IMUs, on core 0) and the IMU offsets' path to the flight core.
-//! Offsets: per IMU one `TripleBuffer<ImuOffsets>`, written here on core 0 and read wait-free by that IMU's adapter on core 1, which subtracts them from every sample.
-//! They are pushed at boot before core 1 starts ([`init`]) and within one supervisor tick of a change of the stored values ([`raise_push`]);
-//! pushes wait while a calibration runs, so the offsets stay constant during the measurement.
-//! Calibration: the samples are the flight rows' latest ones as the supervisor mirrors them every 10 ms (about 100 per second per IMU), each counted once by its `seq`;
-//! the current offsets are added back, so the measurement is of the raw values, un-rotated with the boot's `AHRS_ORIENTATION` into the frame the offsets are stored in (the board frame).
-//! The decision is `fw_core::calib`. A result is written into the parameters and pushed; nothing is saved.
-//! The compass calibration is the same on the MAG row's latest sample: it measures the raw field r the adapter hands beside the calibrated one (body frame),
-//! and the result is written as one coherent set (`MAG_OFF*`, S the identity, `MAG_CAL_TYPE` 1, `MAG_FLD_UT` 0), which the adapter reads from the store for every sample.
-//! Its result or failure text is queued before the action ends, and the final ACK waits until the text queue is empty (`actions::next_ack`), so the text precedes the ACK on the link.
-
 use core::cell::RefCell;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -29,7 +18,6 @@ use mavlink_device::{ParamName, ParamStore, ParamValue};
 use crate::device::{Device, IMU1, IMU2, MAG, Reading, Sample};
 use crate::store;
 
-/// Per IMU (IMU1, IMU2) the offsets the adapter subtracts.
 static OFFSETS: [TripleBuffer<ImuOffsets>; IMUS] = [
     TripleBuffer::new(ImuOffsets::ZERO),
     TripleBuffer::new(ImuOffsets::ZERO),
@@ -37,12 +25,9 @@ static OFFSETS: [TripleBuffer<ImuOffsets>; IMUS] = [
 
 const ALL: u32 = (1 << DEVICES[0]) | (1 << DEVICES[1]);
 
-/// Core 0's side: the writers, the offsets last pushed, the running calibration, the means for the
-/// `[STAT]` line.
 struct Core0 {
     writers: [TripleWriter<'static, ImuOffsets>; IMUS],
     in_force: [ImuOffsets; IMUS],
-    /// The `AHRS_ORIENTATION` core 1 applies, from the boot.
     board: Rotation,
     run: Option<Run>,
     mag: Option<MagCal>,
@@ -70,7 +55,6 @@ fn name(kind: Kind) -> &'static str {
     }
 }
 
-/// The adapters' readers (IMU1, IMU2), for core 1's entry; call once on core 0 before core 1 starts.
 pub fn readers() -> [TripleReader<'static, ImuOffsets>; IMUS] {
     let [a, b] = &OFFSETS;
     match (a.take_reader(), b.take_reader()) {
@@ -79,8 +63,6 @@ pub fn readers() -> [TripleReader<'static, ImuOffsets>; IMUS] {
     }
 }
 
-/// Takes the writers and pushes the stored offsets; call after `settings::boot` and before core 1 starts.
-/// `board` is the `AHRS_ORIENTATION` the adapters apply (the boot value, never the store's pending one): core 0's samples are in the body frame and are un-rotated with it before the offsets are added back.
 pub fn init(board: Rotation) {
     let [a, b] = &OFFSETS;
     let (Some(a), Some(b)) = (a.take_writer(), b.take_writer()) else {
@@ -101,8 +83,6 @@ pub fn init(board: Rotation) {
     push(ALL, "boot");
 }
 
-/// The stored offsets of `mask`'s IMUs are pushed at the next supervisor tick; device 0's Live parameters (`PILOT_SPEED_XY`, `GDN_*`, the 14 `ATC_*` gains) and the ESC device's `MOT_POLES`
-/// go to the flight core at once, by `flight::push_speed`, `flight::push_gdn`, `flight::push_gains` and `flight::push_notch`. Bits of other devices are ignored.
 pub fn raise_push(mask: u32) {
     PENDING.fetch_or(mask & ALL, Ordering::Relaxed);
     if mask & 1 != 0 {
@@ -119,7 +99,6 @@ pub fn raise_push(mask: u32) {
     }
 }
 
-/// A calibration is running (HEARTBEAT `system_status` CALIBRATING).
 pub fn calibrating() -> bool {
     CALIBRATING.load(Ordering::Relaxed)
 }
@@ -171,8 +150,6 @@ fn latest() -> [(bool, Option<Sample>); IMUS] {
     rows.map(|d| (d.status().state == State::Ok, d.latest.try_get()))
 }
 
-/// Feeds the `[STAT]` means (the samples as published, offsets removed) and the running
-/// calibration (offsets added back). Returns the outcome when a calibration runs.
 fn observe() -> Option<(Kind, Outcome, u8)> {
     let samples = latest();
     CORE0.lock(|c| {
@@ -214,8 +191,6 @@ fn observe() -> Option<(Kind, Outcome, u8)> {
     })
 }
 
-/// Starts a calibration over the IMUs that are Ok (a skipped one gets a text). `false`: none is
-/// Ok, the text is sent and the action ends FAILED.
 pub fn start(kind: Kind) -> bool {
     let ok = latest().map(|(ok, _)| ok);
     let board = CORE0.lock(|c| c.borrow().as_ref().map(|core| core.board));
@@ -267,7 +242,6 @@ fn stop(why: &str) {
     }
 }
 
-/// The all-zero PREFLIGHT_CALIBRATION: the run is dropped; nothing is written.
 pub fn cancel() {
     stop("cancelled");
 }
@@ -321,7 +295,6 @@ pub fn step() -> Step {
     }
 }
 
-/// Every supervisor tick while no calibration runs: a run the book ended (time limit) is dropped, and the pending pushes are done.
 pub fn idle() {
     observe();
     if calibrating() {
@@ -333,9 +306,6 @@ pub fn idle() {
     }
 }
 
-/// Writes the offsets into the parameters (the store is dirty; nothing is saved). Returns the
-/// Live mask, or `None` with nothing written when a value is outside the parameters' range
-/// (checked before the first write) or the store refuses one.
 fn write(kind: Kind, offsets: [Option<[f32; 3]>; IMUS]) -> Option<u32> {
     let (table, limit) = match kind {
         Kind::Gyro => (&GYR_OFF_RADS, GYRO_FULL_SCALE_RADS),
@@ -400,8 +370,6 @@ fn result_text(kind: Kind, offsets: [Option<[f32; 3]>; IMUS]) {
     }
 }
 
-/// Starts the compass calibration. `false`: the MAG row is not Ok, the text is sent and the action
-/// ends FAILED.
 pub fn start_mag() -> bool {
     if MAG.status().state != State::Ok {
         defmt::warn!("[INFO] {=str}: MAG not ok", MAG_NAME);
@@ -421,8 +389,6 @@ pub fn start_mag() -> bool {
     true
 }
 
-/// The synthetic input of the test feature `inject-mag-rotation`: the six points of a sphere of
-/// radius 50 uT about (10, -20, 30) uT, each held for 100 samples, in a cycle.
 #[cfg(feature = "inject-mag-rotation")]
 fn injected(seq: u32) -> [f32; 3] {
     let mut p = [10.0, -20.0, 30.0];
@@ -433,8 +399,6 @@ fn injected(seq: u32) -> [f32; 3] {
     p
 }
 
-/// Feeds the compass calibration the MAG row's latest raw sample r (body frame, before the
-/// calibration in force).
 fn observe_mag() -> Option<(MagOutcome, u8)> {
     let sample = MAG.latest.try_get();
     CORE0.lock(|c| {
@@ -537,8 +501,6 @@ fn step_mag() -> Step {
     }
 }
 
-/// Writes the quick result as one coherent set in one store access (`fw_settings::mag::write_quick_result`; the store is dirty, nothing is saved).
-/// `false` when the store refuses a value (the pure check keeps the offsets inside the parameters' range, so it does not happen).
 fn write_mag(fit: &MagFit) -> bool {
     store::with(|p| {
         let all = fw_settings::mag::write_quick_result(p, fit.offset_ut);
@@ -548,8 +510,6 @@ fn write_mag(fit: &MagFit) -> bool {
     .unwrap_or(false)
 }
 
-/// Every 10 s: per IMU the mean and standard deviation of the samples as published (offsets
-/// removed) since the previous line.
 pub fn stat() {
     let means = CORE0.lock(|c| {
         c.borrow_mut().as_mut().map(|core| {

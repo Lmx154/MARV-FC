@@ -1,24 +1,3 @@
-//! The SD card as a device row and the log writer: one core-0 thread-mode task owns the bus (PIO0 SM0, DMA channel 4 completing on `DMA_IRQ_1` on core 0),
-//! the card, the mounted FAT32 volume and the open log, drives row 9 through the shared `Health` machine with its own loop,
-//! and is the one consumer of the log ring (`logger::RING`; `logger`'s collector is its one producer).
-//! A start, a recovery and a restart are the same: a new bus, `init`, block 0 through `fw_core::mbr` (partition 1 of type 0x0B/0x0C),
-//! the mount over `BufStream` + `StreamSlice`, `LOGS/` opened (created if missing) and listed once; then the new log (`fw_core::logfile`):
-//! the number after the one `LOGS/LASTLOG.TXT` holds (or the listing's largest), the clean-up (`plan_cleanup`, as ArduPilot's `Prep_MinSpace`:
-//! one text and one deletion per step until nothing is left to delete, or "SD: card full": Failed, no log), a stale file of that number deleted,
-//! `LASTLOG.TXT` written before the log is opened, `LOGS/NNNNNNNN.BIN` created and the header (the FMT records) written;
-//! then the ring is emptied, the collector is told the number and the filler length (`logger::OPEN`, `logger::PAD`) and the row is Ok with one NOTICE.
-//! A deletion is one awaited call of about 10 ms per 32 KiB cluster; it runs only here, never while a log is written, and a progress mark every second keeps the row out of the stuck check.
-//! The service: wait (no card call) for a piece in the ring, 1 s or the row's wake; write whole 4096-byte pieces in place from the ring and release them after the write returned;
-//! after 1 s without a write the bytes that wait; `flush` once per second, then the DSF figures for the collector.
-//! The file offset and the ring's read index are kept equal modulo 4096 (the filler before the log's first record), so a short piece is followed by one that ends at the next 4096-byte boundary of both.
-//! A failed write is retried once at once; a second failure is one error event and the piece is discarded. A time-out that overlapped a settings save is retried with no event.
-//! A good write is the row's sample (`samples` = 512-byte blocks written, `overflows` = records the ring dropped). Every card and file-system call is awaited to its end and a RESTART request is taken between them;
-//! a recovery or a restart closes the log, un-mounts and opens the next log number.
-//! Row states: `NoCard` on every start try: Absent, TIMEOUT, "SD: no card"; block 0 not an MBR with a FAT32 partition 1, or a volume that does not mount as FAT32: Failed, ID_MISMATCH, "SD: no FAT32 volume, reformat as FAT32";
-//! card full: Failed, "SD: card full"; `LOG_BACKEND_TYPE` 0 at boot: Absent, NONE, "SD: logging off", the card untouched. Errors in service go through the machine and its ladder (BUS or TIMEOUT).
-//! Test hooks: `inject-sd-write-fail` (60 s after the log opened the next six write calls fail without card traffic); `log-verify` (the previous log is read through `dflog::walk::Walker` and summarised);
-//! `inject-log-small-volume` and `inject-log-delete-big` (the first open's clean-up is told a pretended volume so that the oldest log, or every log up to the largest, is deleted).
-
 use core::pin::{Pin, pin};
 use core::sync::atomic::Ordering;
 use core::task::{Context, Poll};
@@ -57,13 +36,11 @@ use crate::logdl::{self, CHUNK, DATA_HEADER, ENTRY_LEN, HANDOVER, HANDOVER_BYTES
 use crate::logger::{DATA, DSF_FIGURES, OPEN, PAD, PIECE, RING, RING_BYTES};
 use crate::psram;
 
-/// The row's nominal period P: the service's 1 s (the flush, the longest wait).
 pub const PERIOD_US: u32 = 1_000_000;
 const SECOND: Duration = Duration::from_secs(1);
 const SLICE: Duration = Duration::from_millis(100);
 const CH: usize = 4;
 const BIT: u32 = 1 << CH;
-/// INTE0 as the flight core leaves it: IMU1's channels 0 and 1, IMU2's 2 and 3, the ESC capture's 5.
 const FLIGHT_CHANNELS: u32 = 0x2f;
 const LIST_MAX: usize = 1024;
 const LOG_SLOTS: usize = MAX_LOG_NUMBER as usize + 1;
@@ -83,7 +60,6 @@ type LogFile<'f, 'v, 'a> = File<'f, &'v mut Volume<'a>, DefaultTimeProvider, Los
 static SIZES: ConstStaticCell<[u32; LOG_SLOTS]> = ConstStaticCell::new([ABSENT; LOG_SLOTS]);
 static HEADER: ConstStaticCell<[u8; HEADER_SEQUENCE_LEN]> =
     ConstStaticCell::new([0; HEADER_SEQUENCE_LEN]);
-/// `log-verify`: the read buffer, 4-byte aligned so that whole blocks are read in place.
 #[cfg(feature = "log-verify")]
 #[repr(C, align(4))]
 struct VerifyBuf([u8; PIECE]);
@@ -91,13 +67,10 @@ struct VerifyBuf([u8; PIECE]);
 static VERIFY_BUF: ConstStaticCell<VerifyBuf> = ConstStaticCell::new(VerifyBuf([0; PIECE]));
 
 const READ_CHUNK: usize = 10 * CHUNK;
-/// A read handle with nothing to read is closed after this long (the station sends no
-/// LOG_REQUEST_END after a complete download).
 const READER_IDLE: Duration = Duration::from_secs(2);
 const READ_ROOM: usize = READ_CHUNK + 10 * DATA_HEADER;
 static READ_BUF: ConstStaticCell<[u8; READ_CHUNK]> = ConstStaticCell::new([0; READ_CHUNK]);
 
-/// The waker of the SD bus's DMA completion (the driver keeps no static state).
 static SD_WAKER: AtomicWaker = AtomicWaker::new();
 
 pub struct SdWaker;
@@ -113,7 +86,6 @@ embassy_rp::bind_interrupts!(pub struct Irqs {
     DMA_IRQ_1 => DmaIrqHandler<SdWaker>;
 });
 
-/// The SD card's peripherals (docs/pinout.md: CLK 32, CMD 33, DAT0..3 28..31).
 pub struct Parts {
     pub pio: Peri<'static, PIO0>,
     pub dma: Peri<'static, DMA_CH4>,
@@ -166,7 +138,6 @@ struct Row {
 }
 
 impl Row {
-    /// The state and counters shown: the machine's, except that a row parked Absent by its start retries shows why.
     fn shown(&self) -> (State, Counters) {
         let mut counters = *self.health.counters();
         counters.overflows = RING.dropped();
@@ -334,8 +305,6 @@ async fn run(mut parts: Parts) -> ! {
     if !fw_settings::sd::file_backend(backend) {
         off(dev, "LOG_BACKEND_TYPE 0", "SD: logging off").await
     }
-    // Without a working PSRAM the rings are unbound: no log, the card is not touched. This is final for the boot;
-    // the same check at the top of the loop below catches a FAULT at run time.
     if !psram::ready() {
         off(dev, "no PSRAM", NO_PSRAM_TEXT).await
     }
@@ -376,13 +345,11 @@ async fn run(mut parts: Parts) -> ! {
     };
     row.feed(Event::Tick);
     loop {
-        // A run-time FAULT of the PSRAM: `serve` has ended the log (nothing more is read from the ring), the card is un-mounted; log off from here.
         if !psram::ready() {
             off(dev, "no PSRAM", NO_PSRAM_TEXT).await
         }
         row.take_restart();
         if row.full {
-            // No card traffic; a RESTART request arrives through `wake`.
             let _ = select(Timer::after(SLICE), dev.wake.wait()).await;
             dev.mark();
             continue;
@@ -400,7 +367,6 @@ async fn run(mut parts: Parts) -> ! {
                 dev.mark();
                 row.feed(Event::Tick);
             }
-            // Not reached: nothing here asks for a reconfigure.
             Action::None | Action::Reconfigure => {
                 Timer::after(SLICE).await;
                 dev.mark();
@@ -412,8 +378,6 @@ async fn run(mut parts: Parts) -> ! {
 
 const NO_PSRAM_TEXT: &str = "SD: logging off, no PSRAM";
 
-/// `LOG_BACKEND_TYPE` = 0 at boot, or no (working) PSRAM, `why`: Absent, NONE, one text; the card is never touched.
-/// A RESTART request ends at once, not Ok (neither the parameter nor the PSRAM is retried before the next boot).
 async fn off(dev: &'static Device, why: &'static str, line: &'static str) -> ! {
     let mut status = dev.status();
     status.state = State::Absent;
@@ -439,7 +403,6 @@ async fn off(dev: &'static Device, why: &'static str, line: &'static str) -> ! {
     }
 }
 
-/// One bus: built, the start (recovery, restart) the machine asked for, the service while mounted, the un-mount. Returns when the machine wants another operation or a RESTART request waits.
 async fn session(parts: &mut Parts, row: &mut Row, w: &mut LogState) {
     let op = row.action;
     let began = Instant::now();
@@ -492,7 +455,6 @@ async fn session(parts: &mut Parts, row: &mut Row, w: &mut LogState) {
     );
 }
 
-/// The partition found by `init` and block 0, or the failure.
 async fn open(card: &mut Sd<'_>) -> Result<Partition, Fault> {
     let t = Instant::now();
     let info = card.init().await;
@@ -603,8 +565,6 @@ fn as_str(bytes: &[u8]) -> &str {
     core::str::from_utf8(bytes).unwrap_or("?")
 }
 
-/// The future `make` builds, awaited with its construction and its `poll` in a frame of their own, the future itself in `slot` (pass `pin!(None)`).
-/// Its temporaries (card init, mount, directory walks, un-mounts) are on the stack only while they run, not in the poll frame of `run`, `session` and `mounted`, which sits on core 0's stack at every poll while a log is open.
 async fn own_frame<F: Future>(
     mut slot: Pin<&mut Option<F>>,
     make: impl FnOnce() -> F,
@@ -732,7 +692,6 @@ async fn logging(
             return Err(kind);
         }
     };
-    // The ring is empty (nothing is pushed while `OPEN` is 0); the filler makes the read index equal the file offset (the header's length) modulo one piece.
     w.drain();
     let pad = (HEADER_SEQUENCE_LEN as u32).wrapping_sub(w.tail) as usize % PIECE;
     w.pad_left = pad;
@@ -776,7 +735,6 @@ async fn logging(
     let end = serve(fs, &mut file, &mut log, row, w).await;
     OPEN.store(0, Ordering::Release);
     if end == End::Restart && psram::ready() {
-        // What waits in the ring goes into this log first (the collector has stopped).
         for _ in 0..RING_BYTES / PIECE + 1 {
             if w.pad_left > 0 {
                 let n = w.pad_left.min(w.consumer.readable());
@@ -788,7 +746,6 @@ async fn logging(
                 break;
             }
             let len = (PIECE - w.tail as usize % PIECE).min(readable);
-            // The slice is held across the write: under a lease, so that no flash save unmaps it meanwhile (P7).
             let Some(lease) = psram::lease().await else {
                 break;
             };
@@ -888,7 +845,6 @@ async fn read_lastlog(fs: &Fs<'_, '_>) -> Result<Option<u32>, FsError> {
     Ok(parse_lastlog(buf.get(..n).unwrap_or(&[])))
 }
 
-/// Log `number`: a stale file of that number deleted, `LASTLOG.TXT` written, the log created and its header written.
 async fn open_log<'f, 'v, 'a>(
     fs: &'f Fs<'v, 'a>,
     number: u32,
@@ -933,9 +889,6 @@ async fn open_log<'f, 'v, 'a>(
     Ok(file)
 }
 
-/// Writes `piece` to the log: one immediate retry of a failed write call, and a time-out that
-/// overlapped a settings save retried with no event. `Ok(bytes)`, or the error and the bytes
-/// written before it.
 async fn write_piece(
     file: &mut LogFile<'_, '_, '_>,
     piece: &[u8],
@@ -954,7 +907,6 @@ async fn write_piece(
             Err(ErrorKind::Bus)
         } else {
             match file.write(rest).await {
-                // No byte written: the file is at its size limit or the card is full.
                 Ok(0) => Err(ErrorKind::Bus),
                 Ok(n) => Ok(n),
                 Err(e) => {
@@ -1033,7 +985,6 @@ async fn serve<'f, 'v, 'a>(
     let mut download = Download::new();
     let mut step_began: Option<Instant> = None;
     loop {
-        // Once per turn, before any read of the ring or write of the hand-over ring (the PSRAM batch): a FAULT ends the log here.
         if !psram::ready() {
             download.close().await;
             return End::Machine;
@@ -1079,7 +1030,6 @@ async fn serve<'f, 'v, 'a>(
             logdl::LATE_MAX_US.fetch_max(late, Ordering::Relaxed);
         }
         if !write_due && !flush_due {
-            // The log download only between pieces, one bounded step at a time, while Ok.
             if row.status.state == State::Ok {
                 let began = Instant::now();
                 if download.step(fs, w, log.number).await {
@@ -1102,7 +1052,6 @@ async fn serve<'f, 'v, 'a>(
             continue;
         }
         if write_due {
-            // The slice is held across the write: under a lease, so that no flash save unmaps it meanwhile (P7).
             let Some(lease) = psram::lease().await else {
                 continue;
             };
@@ -1170,7 +1119,6 @@ async fn serve<'f, 'v, 'a>(
     }
 }
 
-/// What the SD task does for the log download (`logdl`).
 #[derive(Clone, Copy)]
 enum Job {
     Idle,
@@ -1215,9 +1163,6 @@ impl<'f, 'v, 'a> Download<'f, 'v, 'a> {
         }
     }
 
-    /// One bounded step: a new request taken, the read handle closed, opened or moved, at most
-    /// `READ_CHUNK` bytes read and handed over, or LOG_ENTRY records handed over. `false`: nothing
-    /// to do now (no request, or no room in the hand-over ring).
     async fn step(&mut self, fs: &'f Fs<'v, 'a>, w: &mut LogState, open: u32) -> bool {
         let (generation, request) = logdl::request();
         if generation != self.generation {
@@ -1425,9 +1370,6 @@ fn job_of(request: Request, w: &LogState, open: u32) -> Job {
     }
 }
 
-/// The clean-up before log `number` is opened (as ArduPilot's `Prep_MinSpace`): `plan_cleanup` over the listing until it says `Nothing`;
-/// per `Delete`, one text, the deletion (one awaited call, about 10 ms per 32 KiB cluster) and the listing updated. `Ok(true)`: the card is full.
-/// While a deletion runs the row is marked every second and the deletion future is polled by reference, never dropped. An error ends the open like any other.
 async fn clean_up(
     fs: &Fs<'_, '_>,
     number: u32,
@@ -1482,9 +1424,6 @@ async fn clean_up(
     }
 }
 
-/// The test hooks' pretended volume for the first open's clean-up, once per boot.
-/// `inject-log-small-volume`: the reserve plus the listed bytes minus one, so the oldest log goes.
-/// `inject-log-delete-big`: the reserve plus the bytes of the logs after the largest log other than `number` in ring order, so the planner deletes oldest first until the largest is gone.
 #[cfg(any(feature = "inject-log-small-volume", feature = "inject-log-delete-big"))]
 fn pretend_volume(w: &LogState, number: u32) -> u64 {
     #[cfg(feature = "inject-log-delete-big")]
@@ -1606,7 +1545,6 @@ async fn verify(fs: &Fs<'_, '_>, number: Option<u32>, dev: &'static Device, buf:
     }
 }
 
-/// The INTE0 checks, once, after the first bus was built. `sd-irq-negative` sets INTE0 bit 4 first (and clears it again after): the check must fail.
 fn register_checks() {
     #[cfg(feature = "sd-irq-negative")]
     alias_write(pac::DMA.inte(0), BIT, 0x2000);

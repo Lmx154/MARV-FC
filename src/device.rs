@@ -1,7 +1,3 @@
-//! The device layer (core 0): one task per device runs [`run_device`] over its [`DeviceAdapter`]; one static registry row per device ([`Device`])
-//! is what the supervisor, the telemetry and SYS_STATUS read. A row is backed either by a core-0 task ([`BARO`]) or by a flight-core task's cells
-//! ([`IMU1`], [`IMU2`], `fw_flight::imu`): the supervisor copies those into the row every tick, kicks CHECK when the row's last sample is older than T, and logs the flight core's events.
-
 use core::cell::Cell;
 use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
@@ -21,14 +17,9 @@ use fw_flight::imu::{ImuCells, TRANSITIONS};
 use mavlink_device::dialect::MavSeverity;
 use mavlink_device::marv::{MARV_DEVICE_STATUS_DATA, MarvDevice};
 
-/// Floor of the data-ready deadline T = max(3 P, 10 ms).
 const DEADLINE_FLOOR: Duration = Duration::from_millis(10);
-/// Floor of the stuck threshold max(1 s, 20 P).
 const STUCK_FLOOR: Duration = Duration::from_secs(1);
-/// `verify()` between reads, about once per second.
 const VERIFY_EVERY: Duration = Duration::from_secs(1);
-/// Longest single wait of a device task: back-off and park waits are cut into slices so that
-/// `progress` keeps moving and only a task held inside an await is seen as stuck.
 const SLICE: Duration = Duration::from_millis(100);
 const TEXT_EVERY: Duration = Duration::from_secs(1);
 const READERS: usize = 2;
@@ -41,14 +32,11 @@ pub enum Source {
     Hil,
 }
 
-/// The physical values of one sample, one variant per kind of device; barometer, compass and GNSS carry `fw_core::sample` types.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Reading {
     Baro(BaroReading),
     Mag {
-        /// The field in microtesla with the calibration applied, m = S (r - o), and the die temperature: what the flight core gets.
         reading: MagReading,
-        /// The raw field r in microtesla, body frame (after `MAG_ORIENT`, before the calibration): what the compass calibration measures. Core 0 only.
         raw_ut: [f32; 3],
     },
     Batt {
@@ -60,11 +48,9 @@ pub enum Reading {
         accel_ms2: [f32; 3],
         temperature_c: f32,
     },
-    /// One fix of the receiver, in the driver's integer units; position, speed and course are `None` without a fix.
     Gnss(GnssReading),
 }
 
-/// The `[STAT]` text of a reading, field for field as the derived format prints it (fw-core has no defmt).
 impl defmt::Format for Reading {
     fn format(&self, f: defmt::Formatter<'_>) {
         match *self {
@@ -133,7 +119,6 @@ impl defmt::Format for Reading {
     }
 }
 
-/// An epoch's UTC time in the `[STAT]` text, in the derived-Debug layout.
 pub(crate) struct Utc(pub Option<UtcTime>);
 
 impl defmt::Format for Utc {
@@ -152,7 +137,6 @@ impl defmt::Format for Utc {
     }
 }
 
-/// An epoch's UTC date in the `[STAT]` text, in the derived-Debug layout.
 struct UtcDay(Option<UtcDate>);
 
 impl defmt::Format for UtcDay {
@@ -170,7 +154,6 @@ impl defmt::Format for UtcDay {
     }
 }
 
-/// One published sample: values, board time of the read in us, `seq` (+1 per publish), source.
 #[derive(Clone, Copy, PartialEq, defmt::Format)]
 pub struct Sample {
     pub reading: Reading,
@@ -184,11 +167,8 @@ pub struct AdapterCounters {
     pub calls: u32,
 }
 
-/// What the one status read after a data-ready timeout found.
 pub enum Pending {
-    /// A sample is waiting: the edge was missed.
     Data,
-    /// No sample: a deadline miss.
     Nothing,
     PowerOnReset,
 }
@@ -202,35 +182,19 @@ pub enum VerifyError {
     Failed(ErrorKind),
 }
 
-/// The firmware side of one device, driven by [`run_device`]. Every method except
-/// [`data_ready`](Self::data_ready) may use the bus and is always awaited to completion.
 pub trait DeviceAdapter {
-    /// Waits for the device's data-ready signal. No bus traffic: it may be dropped at any await.
     async fn data_ready(&mut self);
-    /// Init and configure, for a boot and the start retries (the first attempt after an operator RESTART request uses [`restart`](Self::restart)).
-    /// The loop then waits for one fresh sample (see [`recover`](Self::recover)); if none comes the start has failed, with `identified: true`.
     async fn start(&mut self) -> Result<(), StartFailure>;
-    /// Reads one sample. `Err(ErrorKind::Por)` means the device reported a power-on reset: the loop
-    /// feeds it to `Health` as a power-on-reset event, not as an error event.
     async fn acquire(&mut self) -> Result<Reading, ErrorKind>;
     async fn status(&mut self) -> Result<Pending, ErrorKind>;
     async fn verify(&mut self) -> Result<(), VerifyError>;
     async fn apply(&mut self) -> Result<(), ErrorKind>;
-    /// Brings the bus and the device back in step without a reset.
-    /// `Ok` (also of [`restart`](Self::restart)) only says the bus and the device answer; the loop then waits for one fresh sample
-    /// (`with_timeout(T, data_ready())` and one `acquire`) before reporting success to `Health`.
-    /// A timeout or a failed `acquire` counts as an adapter error: a failed `recover` goes on to `restart`, a failed `restart` ends the attempt.
     async fn recover(&mut self) -> Result<(), ErrorKind>;
-    /// Bus clear where the bus has one, then init and configure; used by the automatic recovery and the first start attempt after an operator RESTART request.
-    /// A failed attempt after a RESTART request goes on to the normal start retries.
     async fn restart(&mut self) -> Result<(), ErrorKind>;
-    /// The device's built-in self-test with the driver's default settings. The loop then restarts
-    /// the device as for an operator RESTART request, whatever this returned.
     async fn self_test(&mut self) -> Verdict {
         Verdict::Unsupported
     }
     fn counters(&self) -> AdapterCounters;
-    /// Called once for every sample published to the row's `Watch`, right after it: barometer, compass and GNSS hand the sample to the flight core here (`crate::flight`). Never waits.
     fn to_flight(&mut self, sample: &Sample);
 }
 
@@ -266,37 +230,27 @@ impl DeviceStatus {
     };
 }
 
-/// One registry row. `status` and `latest` are written only by the device's own task (by the
-/// supervisor from the cells for a flight-core row), `stuck` only by the supervisor; `progress` is
-/// bumped by the task after every await.
 pub struct Device {
     pub id: MarvDevice,
     pub name: &'static str,
-    /// Nominal sample period P in microseconds; it follows the configured output data rate, except
-    /// GNSS: fixed 1 s.
     period_us: AtomicU32,
     pub latest: Watch<CriticalSectionRawMutex, Sample, READERS>,
     status: Mutex<CriticalSectionRawMutex, Cell<DeviceStatus>>,
     pub wake: Signal<CriticalSectionRawMutex, ()>,
     pub progress: AtomicU32,
     pub stuck: AtomicBool,
-    /// The requests raised for the task (`REQ_APPLY`, `REQ_RESTART`, `REQ_SELF_TEST`); the task clears each as it takes it.
     request: AtomicU8,
     restarts: AtomicU32,
-    /// The outcome of the latest restart the task has finished: request number << 1, bit 0 set when
-    /// the device reached Ok, clear when it reached Failed or Absent (0 = none yet; numbers start at 1).
     restart_outcome: AtomicU32,
     self_test: Mutex<CriticalSectionRawMutex, Cell<Option<SelfTestOutcome>>>,
     self_testing: AtomicBool,
     self_test_rows: AtomicU32,
     flight: Option<&'static ImuCells>,
-    /// The data-ready deadline T in microseconds when it is not 3 P (0: 3 P).
     deadline_us: u32,
 }
 
 const REQ_APPLY: u8 = 1;
 pub(crate) const REQ_RESTART: u8 = 2;
-/// Request bit: self-test the device, then restart it as for `REQ_RESTART`, from any state.
 const REQ_SELF_TEST: u8 = 4;
 
 impl Device {
@@ -353,8 +307,6 @@ impl Device {
         self.wake.signal(());
     }
 
-    /// Raises the device's RESTART request and wakes its task. Returns the request's number
-    /// (1, 2, ...): [`restart_outcome`](Self::restart_outcome) reports the outcome of that request.
     pub fn request_restart(&self) -> u32 {
         let number = self.restarts.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         if let Some(cells) = self.flight {
@@ -370,16 +322,11 @@ impl Device {
         self.restarts.load(Ordering::Acquire)
     }
 
-    /// The outcome of restart request `number`, once its restart has finished: `Some(true)` the
-    /// device reached Ok, `Some(false)` Failed or Absent; `None` while it is not decided. The outcome
-    /// of any other request is never reported as this one's.
     pub fn restart_outcome(&self, number: u32) -> Option<bool> {
         let outcome = self.restart_outcome.load(Ordering::Acquire);
         (outcome >> 1 == number).then_some(outcome & 1 == 1)
     }
 
-    /// Raises the device's SELF-TEST request, wakes its task and sets the row's self-test flag.
-    /// Numbered with the restart requests: the restart that follows reports under the same number ([`restart_outcome`](Self::restart_outcome)), the test through [`self_test_outcome`](Self::self_test_outcome).
     pub fn request_self_test(&self) -> u32 {
         self.self_testing.store(true, Ordering::Relaxed);
         let number = self.restarts.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
@@ -392,16 +339,12 @@ impl Device {
         number
     }
 
-    /// The outcome of self-test request `number` once its test has finished (`None` before, and
-    /// for any other request).
     pub fn self_test_outcome(&self, number: u32) -> Option<SelfTestOutcome> {
         self.self_test
             .lock(Cell::get)
             .filter(|o| o.number == number)
     }
 
-    /// The self-test action has ended: clears the row's flag. Returns the MARV_DEVICE_STATUS rows
-    /// built with the flag since boot.
     pub fn self_test_ended(&self) -> u32 {
         self.self_testing.store(false, Ordering::Relaxed);
         self.self_test_rows.load(Ordering::Relaxed)
@@ -480,16 +423,13 @@ impl Device {
 }
 
 pub const DEVICE_COUNT: usize = 7;
-/// The IMU rows' period before `main` sets it from the boot setup: 800 Hz, the default of `IMUn_ODR_HZ`.
 const IMU_BOOT_PERIOD_US: u32 = 1250;
-/// IMU1's row, backed by the flight core; its P is set at boot from `IMU1_ODR_HZ`.
 pub static IMU1: Device = Device::flight(
     MarvDevice::MARV_DEVICE_IMU1,
     "IMU1",
     IMU_BOOT_PERIOD_US,
     &crate::imu1::CELLS,
 );
-/// IMU2's row, backed by the flight core; its P is set at boot from `IMU2_ODR_HZ`.
 pub static IMU2: Device = Device::flight(
     MarvDevice::MARV_DEVICE_IMU2,
     "IMU2",
@@ -498,11 +438,9 @@ pub static IMU2: Device = Device::flight(
 );
 pub static BARO: Device = Device::new(MarvDevice::MARV_DEVICE_BARO, "BARO", crate::baro::PERIOD_US);
 pub static MAG: Device = Device::new(MarvDevice::MARV_DEVICE_MAG, "MAG", crate::mag::PERIOD_US);
-/// The GNSS receiver's row: P = 1 s, T = 2.5 s.
 pub static GNSS: Device = Device::new(MarvDevice::MARV_DEVICE_GNSS, "GNSS", crate::gnss::PERIOD_US)
     .with_deadline_us(crate::gnss::DEADLINE_US);
 pub static BATT: Device = Device::new(MarvDevice::MARV_DEVICE_BATT, "BATT", crate::batt::PERIOD_US);
-/// The SD card's row (`sd`): P = 1 s, so stuck after 20 s.
 pub static SD: Device = Device::new(MarvDevice::MARV_DEVICE_SD, "SD", crate::sd::PERIOD_US);
 pub static DEVICES: [&Device; DEVICE_COUNT] = [
     &IMU1,
@@ -518,7 +456,6 @@ pub fn find(id: MarvDevice) -> Option<&'static Device> {
     DEVICES.iter().copied().find(|d| d.id == id)
 }
 
-/// Raises the APPLY request of every device whose bit (bit = `MARV_DEVICE` id) is set in `mask`.
 pub fn raise_apply(mask: u32) {
     for dev in DEVICES {
         if mask & (1 << (dev.id as u8)) != 0 {
@@ -527,9 +464,7 @@ pub fn raise_apply(mask: u32) {
     }
 }
 
-/// Device state changes since boot (core-0 rows and flight rows), for the `save-loop` summary.
 pub static STATE_CHANGES: AtomicU32 = AtomicU32::new(0);
-/// Deadline misses and stuck windows discarded because a flash save overlapped them.
 pub static SAVE_DISCARDS: AtomicU32 = AtomicU32::new(0);
 
 #[derive(Clone, Copy)]
@@ -544,7 +479,6 @@ fn now_ms() -> u64 {
     Instant::now().as_millis()
 }
 
-/// Hands a health transition to the supervisor for its text (a task with its own loop, `sd`).
 pub(crate) fn notify(dev: &'static Device, report: Report) {
     if NOTICES.try_send((dev, Notice::Report(report))).is_err() {
         defmt::warn!("[INFO] {=str}: notice queue full", dev.name);
@@ -574,8 +508,6 @@ pub fn error_name(error: ErrorKind) -> &'static str {
     }
 }
 
-/// The device task's loop: steps the device's `Health` and carries out the action it returns.
-/// Sampling is `select(with_timeout(T, data ready), wake)`; every bus call is awaited to completion outside any `select` or timeout.
 pub async fn run_device<A: DeviceAdapter>(
     dev: &'static Device,
     adapter: &mut A,
@@ -586,14 +518,11 @@ pub async fn run_device<A: DeviceAdapter>(
     let mut seq: u32 = 0;
     let mut last_verify = Instant::now();
     let mut last_failure_ms: u64 = 0;
-    // The number of the restart request being carried out, until its outcome is published.
     let mut restart_run: Option<u32> = None;
-    // Set by an operator RESTART request: its first start attempt goes through `restart()`.
     let mut strong_first = false;
     let sender = dev.latest.sender();
     let mut step = health.step(Event::Tick, now_ms());
     loop {
-        // A self-test request: the test, then the operator restart under the test's number.
         let mut restart = None;
         if dev.take_request(REQ_SELF_TEST) {
             let number = dev.restarts();
@@ -620,7 +549,6 @@ pub async fn run_device<A: DeviceAdapter>(
             status.health = *health.counters();
             dev.set_status(status);
         }
-        // A start or restart reads the stored settings itself: it carries out an APPLY request.
         if matches!(step.action, Action::Start | Action::Restart) {
             dev.take_request(REQ_APPLY);
         }
@@ -667,7 +595,6 @@ pub async fn run_device<A: DeviceAdapter>(
                 Event::Tick
             }
             Action::Park => {
-                // No bus traffic; a request arrives through `wake`.
                 let _ = select(Timer::after(SLICE), dev.wake.wait()).await;
                 Event::Tick
             }
@@ -689,7 +616,6 @@ pub async fn run_device<A: DeviceAdapter>(
                 }
             }
             Action::None => {
-                // Not reached: every operation's result is fed back at once.
                 Timer::after(SLICE).await;
                 Event::Tick
             }
@@ -801,13 +727,10 @@ async fn sample<A: DeviceAdapter>(
                 Err(kind) => Event::Error(kind),
             }
         }
-        // A request (APPLY, RESTART) is taken at the top of the loop.
         Either::Second(()) => Event::Tick,
     }
 }
 
-/// After a start, `recover` or `restart` that returned `Ok`: waits for one fresh sample (a timeout
-/// around the data-ready wait, which is no bus call, then one `acquire` awaited to completion).
 async fn fresh_sample<A: DeviceAdapter>(
     dev: &'static Device,
     adapter: &mut A,
@@ -829,7 +752,6 @@ async fn fresh_sample<A: DeviceAdapter>(
     ready && matches!(read(adapter, status, seq, sender).await, Event::Good)
 }
 
-/// A timeout or stuck window that a flash save overlapped: not a health event.
 pub(crate) fn discard_for_save(dev: &Device, what: &str) {
     SAVE_DISCARDS.fetch_add(1, Ordering::Relaxed);
     defmt::info!(
@@ -906,8 +828,6 @@ struct FlightSeen {
     delays_after_start: u32,
 }
 
-/// The device part of the supervisor: stuck detection, the transition texts (at most one per
-/// device per second, none for Ok/Degraded) and the `[STAT]` lines.
 pub struct Supervision {
     watchers: [Watcher; DEVICE_COUNT],
     stat_at: Instant,
@@ -940,9 +860,6 @@ impl Supervision {
         }
         for (dev, w) in DEVICES.iter().zip(self.watchers.iter_mut()) {
             mirror(dev, w, now);
-            // A parked flight-core row (Failed, Absent) makes no progress by design: it is not
-            // kicked and waits only for RESTART, so it is not stuck. Nor is a row while its
-            // self-test flag is set (the test is one long adapter call).
             let parked = (dev.flight.is_some()
                 && matches!(dev.status().state, State::Failed | State::Absent))
                 || dev.self_testing.load(Ordering::Relaxed);
@@ -1081,7 +998,6 @@ impl Supervision {
     }
 }
 
-/// The length of a vector (Newton's method: `core` has no `f32::sqrt`).
 fn norm(v: [f32; 3]) -> f32 {
     let s = v.iter().map(|x| x * x).sum::<f32>();
     if s <= 0.0 {
@@ -1094,8 +1010,6 @@ fn norm(v: [f32; 3]) -> f32 {
     x
 }
 
-/// A flight-core row: copies the cells into the row, logs the flight core's events, queues the transition texts and kicks CHECK when the last sample is older
-/// than T, except in Failed and Absent (parked: only RESTART wakes it). The delay count is logged when it changed and no start or recovery is under way.
 fn mirror(dev: &'static Device, w: &mut Watcher, now: Instant) {
     let Some(cells) = dev.flight else {
         return;
@@ -1174,7 +1088,6 @@ fn mirror(dev: &'static Device, w: &mut Watcher, now: Instant) {
     }
     if s.attempt_ms != w.flight.attempt_ms {
         w.flight.attempt_ms = s.attempt_ms;
-        // The attempt may have failed within the same tick: then its back-off counted from the failure seen before.
         let previous = if s.failure_ms >= s.attempt_ms {
             w.flight.failure_ms
         } else {
@@ -1287,7 +1200,6 @@ fn severity_name(severity: MavSeverity) -> &'static str {
     }
 }
 
-/// A STATUSTEXT body of at most 50 bytes; longer text is cut.
 #[derive(Clone, Copy)]
 pub struct TextLine {
     len: usize,

@@ -1,16 +1,3 @@
-//! Fault injection around a device adapter, for the board checks (cargo features, off by default).
-//! The inner adapter is always called, so the bus traffic is real; the wrapper then replaces the result with a bus error.
-//! - `inject-baro-transient`: after 5 s of good samples, `acquire` fails 4 times in a row, once.
-//! - `inject-baro-persistent`: after 5 s of good samples, every `acquire`, `recover` and `restart` fails (it wins when both features are on).
-//! - `inject-baro-missed-edge`: after 5 s of good samples, the data-ready edges are swallowed for 200 ms while the chip keeps producing data, once.
-//! - `inject-baro-silent`: the same for 1 s, and `status` answers "nothing pending" meanwhile.
-//! - `inject-baro-fail-until-restart`: as `persistent`, until a RESTART request has been raised (`Device::restarts`).
-//! - `inject-baro-por`: after 5 s of good samples, one `acquire` answers a power-on reset, once.
-//! - `inject-baro-verify`: after 5 s of good samples, one `verify` answers "mismatch", once.
-//! - `inject-baro-stuck`: after 5 s of good samples, `acquire` never returns.
-//!
-//! Each logs an `[INFO] inject:` line when it starts and when it ends acting.
-
 use embassy_time::{Duration, Instant};
 use fw_core::health::ErrorKind;
 use fw_core::selftest::Verdict;
@@ -31,7 +18,6 @@ const SILENT: bool = cfg!(feature = "inject-baro-silent");
 const VERIFY: bool = cfg!(feature = "inject-baro-verify");
 const POR: bool = cfg!(feature = "inject-baro-por");
 const STUCK: bool = cfg!(feature = "inject-baro-stuck");
-/// How long the edges are swallowed (`silent` wins over `missed-edge`).
 const WINDOW: Option<Duration> = if SILENT {
     Some(Duration::from_secs(1))
 } else if MISSED_EDGE {
@@ -50,7 +36,6 @@ enum Phase {
 pub struct Inject<A> {
     inner: A,
     dev: &'static Device,
-    /// Fails until a restart request, as `inject-baro-fail-until-restart`.
     until_restart: bool,
     first_good: Option<Instant>,
     injected: u8,
@@ -110,7 +95,6 @@ impl<A: DeviceAdapter> Inject<A> {
         self.first_good.is_some_and(|t| t.elapsed() >= AFTER)
     }
 
-    /// True while the edges are swallowed; starts and ends the window.
     fn swallowing(&mut self) -> bool {
         let Some(len) = WINDOW else {
             return false;

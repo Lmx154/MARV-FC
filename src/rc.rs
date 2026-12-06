@@ -1,10 +1,3 @@
-//! The radio: the ExpressLRS receiver on UART0 through `rc-port`, which follows the receiver between CRSF (420000 baud) and MAVLink (460800 baud).
-//! This module only reports: the RC row, RC_CHANNELS and MANUAL_CONTROL for USB, the `[STAT] RC:` line, the BATT value as CRSF telemetry,
-//! and the radio's MAVLink node (link 1, active only while the port is locked on MAVLink). The row's rule is `fw_core::rc`.
-//! Every CRSF stick report and receiver report goes, mapped, to the flight core through [`FLIGHT_RC`]; arming and link loss are decided there (`fw_flight::gate`).
-//! UART0 is a `BufferedUart` (interrupt driven, no DMA, 256-byte rings, TX GPIO14, RX GPIO17 with the pull-up turned on after the UART is built).
-//! The task runs alone on core 0's `SWI_IRQ_0` interrupt executor (P3 = 0xC0: below the hardware interrupts and the watchdog monitor, above thread mode),
-//! so that no thread-mode task delays its reads. Everything it shares with thread mode is a critical-section mutex or an atomic, none held across an await.
 use core::cell::RefCell;
 use core::future::{Future, poll_fn};
 use core::pin::pin;
@@ -56,7 +49,6 @@ static TX_BUF: StaticCell<[u8; RING_LEN]> = StaticCell::new();
 static RX_BUF: StaticCell<[u8; RING_LEN]> = StaticCell::new();
 static SLOTS: StaticCell<[StreamSlot; 8]> = StaticCell::new();
 
-/// The radio node's streams (its own HEARTBEAT is 1 Hz); a station cannot ask for more than the default interval.
 const SYS_STATUS_ID: u32 = 1;
 const DEVICE_STATUS_ID: u32 = 42421;
 const GPS_RAW_INT_ID: u32 = 24;
@@ -72,20 +64,13 @@ const RADIO_STREAMS: [(u32, i32); 8] = [
     (SCALED_IMU2_ID, 1_000_000),
     (SCALED_PRESSURE_ID, 1_000_000),
     (HOME_POSITION_ID, 2_000_000),
-    // The mission service's reply slot (`mission::sample`): idle, it is one load.
     (crate::mission::SLOT_ID, crate::mission::RADIO_INTERVAL_US),
 ];
-/// Stick reports and link figures older than this are not shown.
 const FRESH_US: u64 = 1_000_000;
-/// Pause before `run` is called again after it returned.
 const RESTART_MS: u64 = 100;
-/// The shortest time between two CRSF GPS frames: keeps the frame mix (GPS and battery) of the 1 Hz
-/// receiver on the radio link whatever `GPS_RATE_MS`.
 const GPS_FRAME_MIN_US: u64 = 1_000_000;
-/// The hook re-reads the stick map from the store at every this many CRSF stick reports (about 4/s).
 const MAP_EVERY: u32 = 64;
 
-/// Core 0 -> flight core: the latest CRSF or receiver stick report, mapped, with its switches and time (writer: the port's hooks; reader: IMU1's [`crate::flight::Stepper`]).
 pub static FLIGHT_RC: TripleBuffer<RcSample> = TripleBuffer::new(RcSample {
     sticks: fw_core::rc::Sticks {
         roll: 0.0,
@@ -100,21 +85,18 @@ pub static FLIGHT_RC: TripleBuffer<RcSample> = TripleBuffer::new(RcSample {
     t_us: 0,
 });
 
-/// Bytes the UART took at the CRSF baud and at 460800, baud changes, and returns of `run`.
 static TX_CRSF: AtomicU32 = AtomicU32::new(0);
 static TX_MAV: AtomicU32 = AtomicU32::new(0);
 static RX_BYTES: AtomicU32 = AtomicU32::new(0);
 static BAUD_CHANGES: AtomicU32 = AtomicU32::new(0);
 static RESTARTS: AtomicU32 = AtomicU32::new(0);
 
-/// What the port's hooks last reported, for the row, RC_CHANNELS and the stat line.
 #[derive(Clone, Copy)]
 struct Shared {
     stats: Option<Stats>,
     ever_locked: bool,
     lock_losses: u32,
     sticks: Option<([u16; 16], u64)>,
-    /// The latest stick report came from CRSF (not from a MAVLink RC_CHANNELS_OVERRIDE).
     sticks_crsf: bool,
     crsf_link: Option<(LinkStatistics, u64)>,
     radio: Option<(RadioStatus, u64)>,
@@ -143,7 +125,6 @@ impl Shared {
         self.stats.map(|s| s.mode)
     }
 
-    /// The row's state, link up (the health bit) and last error: `fw_core::rc::verdict`.
     fn verdict(&self, now_us: u64) -> RcVerdict {
         verdict(&RcInput {
             mode: match self.mode() {
@@ -170,7 +151,6 @@ impl Shared {
     }
 }
 
-/// The RC row for SYS_STATUS (health = the radio link is up) and the HEARTBEAT state.
 pub fn row() -> DeviceRow {
     let s = shared();
     let v = s.verdict(crate::now_us());
@@ -183,7 +163,6 @@ pub fn row() -> DeviceRow {
     }
 }
 
-/// The RCL record's figures while the radio link is up, `None` otherwise.
 pub fn link_counters(now_us: u64) -> Option<fw_core::dflog::Rcl> {
     let s = shared();
     if !s.verdict(now_us).link_up {
@@ -209,8 +188,6 @@ pub fn link_counters(now_us: u64) -> Option<fw_core::dflog::Rcl> {
     })
 }
 
-/// The RC row's `MARV_DEVICE_STATUS`: samples = stick reports + RADIO_STATUS reports, errors =
-/// CRC + UART errors, timeouts = lock losses.
 pub fn message(now_us: u64) -> MARV_DEVICE_STATUS_DATA {
     let s = shared();
     let v = s.verdict(now_us);
@@ -243,7 +220,6 @@ pub fn message(now_us: u64) -> MARV_DEVICE_STATUS_DATA {
     })
 }
 
-/// RC_CHANNELS for USB while the latest stick report is younger than 1 s. `rssi`: CRSF uplink link quality scaled to 0..254, in MAVLink mode RADIO_STATUS `rssi`; 255 without a fresh figure.
 pub fn rc_channels(now_us: u64) -> Option<RC_CHANNELS_DATA> {
     let s = shared();
     let fresh = |t: u64| now_us.saturating_sub(t) < FRESH_US;
@@ -280,8 +256,6 @@ pub fn rc_channels(now_us: u64) -> Option<RC_CHANNELS_DATA> {
     })
 }
 
-/// MANUAL_CONTROL for USB, reported only: the four mapped sticks while the latest stick report is from CRSF and younger than 1 s (`fw_core::rc::crsf_sticks`).
-/// The mapping is computed outside the `SHARED` lock and the store access; the table's defaults if the store is not ready.
 pub fn manual_control(now_us: u64) -> Option<MANUAL_CONTROL_DATA> {
     let (latest, from_crsf) = SHARED.lock(|s| {
         let s = s.borrow();
@@ -308,19 +282,14 @@ pub fn manual_control(now_us: u64) -> Option<MANUAL_CONTROL_DATA> {
     })
 }
 
-/// The port's hooks: copy into `SHARED`, never block, never format.
 struct RcHooks {
     last_gps_us: Option<u64>,
     last_gps_sent_us: Option<u64>,
-    /// The writer of [`FLIGHT_RC`] (`None` if it was taken already: nothing is written).
     flight: Option<TripleWriter<'static, RcSample>>,
-    /// The stick map last read from the store; `None` until the store gave one (no sample then).
     map: Option<RcMap>,
     crsf_reports: u32,
     arm_on: bool,
-    /// Channel 9 edge tracking of the receiver reports (the waypoint mark).
     marks: MarkTracker,
-    /// The ground-station HEARTBEAT senders already logged ("GCS HB"), at most `SENDERS_SEEN_MAX`.
     gcs_seen: SendersSeen,
 }
 
@@ -354,7 +323,6 @@ impl Hooks for RcHooks {
             return;
         };
         if self.crsf_reports.is_multiple_of(MAP_EVERY) {
-            // One store access (not nested in `SHARED`) copies the 44 RC values; the map is built outside it.
             let fresh = crate::store::with(|p| {
                 core::array::from_fn(|i| {
                     u16::try_from(fw_settings::rc::RC_OFFSET + i)
@@ -365,7 +333,6 @@ impl Hooks for RcHooks {
             .map(|values: [Option<ParamValue>; fw_settings::rc::COUNT]| {
                 RcMap::from_values(&values)
             });
-            // If the store did not answer, keep the map we have: dropping it would stop the stick stream to the flight core.
             if fresh.is_some() {
                 self.map = fresh;
             }
@@ -381,7 +348,6 @@ impl Hooks for RcHooks {
                 t_us,
             });
         }
-        // A waypoint mark: channel 9 off-to-on on a MAVLink receiver report sends one MARK text with the position.
         if let Some(n) = self.marks.update(matches!(source, RcSource::Receiver), ch[8], t_us) {
             let pos = match GNSS.latest.try_get() {
                 Some(Sample {
@@ -405,8 +371,6 @@ impl Hooks for RcHooks {
                 format_args!("{}", MarkText { n, pos }),
             );
         }
-        // A refused arm: on the switch's off-to-on edge, while not armed and without core 0's permit, one WARNING text with the reason and the LED's three red flashes.
-        // The gate reads the permit on core 1 slightly apart from this read, so a report without a refusal or a refusal without a report is possible and harmless.
         let arm = arm_switch(ch[4]);
         let edge = arm && !self.arm_on;
         self.arm_on = arm;
@@ -419,9 +383,6 @@ impl Hooks for RcHooks {
         }
     }
 
-    /// The GPS frame from the GNSS row's latest sample when it is newer than the one last sent as
-    /// GPS (fix or no fix: `fw_core::rc::crsf_gps`, zeros without a fix); otherwise the BATT row's
-    /// latest sample while younger than 1 s (remaining percent and capacity are not estimated: 0).
     fn crsf_frame(&mut self, now_us: u64, out: &mut [u8; MAX_FRAME_LEN]) -> Option<usize> {
         if let Some(Sample {
             reading:
@@ -483,7 +444,6 @@ impl Hooks for RcHooks {
 
     fn stats(&mut self, stats: &Stats) {
         crate::station::station_heartbeat(stats.last_gcs_heartbeat_us, stats.last_gcs_heartbeat_sender);
-        // The first time each ground-station HEARTBEAT sender is seen since boot: one text "GCS HB <sys>,<comp>", at most `SENDERS_SEEN_MAX` times; log only.
         if let Some((sys, comp)) = stats.last_gcs_heartbeat_sender
             && self.gcs_seen.first((sys, comp))
         {
@@ -514,7 +474,6 @@ impl Hooks for RcHooks {
     }
 }
 
-/// `BufferedUart` with the bytes each write took counted by baud rate, and the baud changes.
 struct CountingUart {
     uart: BufferedUart,
     baud: u32,
@@ -567,8 +526,6 @@ impl TxBusy for CountingUart {
     }
 }
 
-/// The radio node's hooks (link 1): HEARTBEAT state, SYS_STATUS, MARV_DEVICE_STATUS rows, GPS_RAW_INT, the sensor messages, the texts of link 1 and commands through the one book.
-/// A row whose state changed goes out of turn, at most every other message.
 struct RadioBoard {
     cursor: usize,
     last_out_of_turn: bool,
@@ -635,7 +592,6 @@ impl Telemetry for RadioBoard {
     }
 }
 
-/// The radio node: system 1, component 1, the six mission messages handed over (the port adds the two it reports).
 const RADIO_NODE: NodeConfig = match NodeConfig::new(1, 1).with_accept_list(&crate::mission::ACCEPT) {
     Ok(config) => config,
     Err(_) => panic!("accept list too long"),
@@ -649,8 +605,6 @@ unsafe fn SWI_IRQ_0() {
     unsafe { EXECUTOR_RC.on_interrupt() }
 }
 
-/// Starts the port's task alone on `SWI_IRQ_0` at priority P3 (0xC0; below the watchdog monitor's
-/// P1, above thread mode). Call on core 0.
 pub fn start(uart0: Peri<'static, UART0>, tx: Peri<'static, PIN_14>, rx: Peri<'static, PIN_17>) {
     interrupt::SWI_IRQ_0.set_priority(Priority::P3);
     let spawner = EXECUTOR_RC.start(interrupt::SWI_IRQ_0);
@@ -666,7 +620,6 @@ async fn task(
     preempting(&crate::watchdog::RUNNING0, task::RC, rc_link(uart0, tx, rx)).await
 }
 
-/// `fw_flight::tagged` for a task that preempts thread mode: the preempted task's id is put back after each poll, so `running` names RC exactly while it runs.
 async fn preempting<F: Future>(running: &AtomicU8, id: u8, fut: F) -> F::Output {
     let mut fut = pin!(fut);
     poll_fn(|cx| {
@@ -683,7 +636,6 @@ async fn rc_link(
     tx: Peri<'static, PIN_14>,
     rx: Peri<'static, PIN_17>,
 ) -> ! {
-    // Built at 460800: the port's first actions set 460800 whatever the UART was built with.
     let mut cfg = uart::Config::default();
     cfg.baudrate = MAVLINK_BAUD;
     let uart = BufferedUart::new(
@@ -695,7 +647,6 @@ async fn rc_link(
         RX_BUF.init([0; RING_LEN]),
         cfg,
     );
-    // The HAL leaves GPIO17's pad without a pull; an idle UART line is high.
     pac::PADS_BANK0.gpio(RX_GPIO).modify(|w| w.set_pue(true));
     let pad = pac::PADS_BANK0.gpio(RX_GPIO).read();
     let level = (pac::SIO.gpio_in(0).read() >> RX_GPIO) & 1;
@@ -761,7 +712,6 @@ async fn rc_link(
     }
 }
 
-/// The `[STAT] RC:` line (every 10 s, from the supervisor): rates over the interval since the last.
 pub fn stat(now: Instant) {
     static LAST: Mutex<CriticalSectionRawMutex, RefCell<(u32, u32, u64)>> =
         Mutex::new(RefCell::new((0, 0, 0)));

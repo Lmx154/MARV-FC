@@ -1,10 +1,3 @@
-//! The flight step on the board, core 1 only: IMU1's task owns a [`Stepper`] and runs `fw_flight::step::Flight::step` once per
-//! good IMU1 sample, with the newest stick report (`crate::rc::FLIGHT_RC`) and the newest barometer, compass and GNSS samples
-//! ([`FLIGHT_BARO`], [`FLIGHT_MAG`], [`FLIGHT_GNSS`]) since the previous step.
-//! The result goes out through [`OUT`] to the ESC task; the step's log records go into [`LOG`], consumed by `logger` on core 0.
-//! The steering estimator `SteerMix` is the ESKF3 core behind its output predictor `EskfSteer` (attitude, rates, horizontal state)
-//! plus the zero-delay ESKF2 (vertical state). The `[STAT] NAV:` line of [`stat`] prints their state from [`NAV_STAT`].
-
 use core::cell::RefCell;
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -34,19 +27,15 @@ use fw_flight::step::{
 use fw_flight::tuning::{GAIN_COUNT, GAIN_NAMES, Gains, Tuning};
 use static_cell::StaticCell;
 
-/// The steering estimator: a [`SteerMix`] whose parts live in [`STEER_CORE`], [`VERT`] and [`STEER`].
 pub type BoardMix = SteerMix<'static, RING>;
 
-/// The flight code this image runs.
 pub type BoardFlight = Flight<&'static mut BoardMix, CascadedPid, CardAllocator>;
 
-// `Flight` must hold the estimator by reference: an `Eskf` by value (about 16 KB) would be built on core 1's 20 KiB stack.
 const _: () = assert!(
     core::mem::size_of::<BoardFlight>() < core::mem::size_of::<Eskf>(),
     "BoardFlight holds an estimator by value: it must hold the &'static mut into STEER"
 );
 
-// The compiled tuning cannot make `Eskf::with_aiding` or `EskfSteer::new` refuse.
 const _: () = assert!(
     Tuning::DEFAULT.nav_gps_delay_us <= Tuning::DEFAULT.nav_buffer_us,
     "Eskf::new(&Tuning::DEFAULT) would refuse the compiled tuning"
@@ -57,34 +46,22 @@ const _: () = assert!(
     "EskfSteer::new(&Tuning::DEFAULT) would refuse the compiled tuning"
 );
 
-/// The ESKF3 core's storage (17 592 B), in `.bss`.
 static STEER_CORE: StaticCell<Result<Eskf, EskfError>> = StaticCell::new();
 
-/// Builds the ESKF3 core into [`STEER_CORE`]; call once on core 0 before core 1 starts, so the value passes through core 0's stack.
-/// `None` if the constructor refused or on a second call; [`steer`] then returns `None` and the board does not fly.
-// Never inlined: the 17 592 B value must live in this call's own frame, not in the caller's `poll` frame on core 0.
 #[inline(never)]
 pub fn steer_core() -> Option<&'static mut Eskf> {
     STEER_CORE.try_init_with(|| Eskf::new(&Tuning::DEFAULT))?.as_mut().ok()
 }
 
-/// The zero-delay ESKF2's storage, in `.bss`.
 static VERT: StaticCell<Result<Eskf, EskfError>> = StaticCell::new();
 
-/// Builds ESKF2 (`Aiding::ImuBaro` with the GPS vertical velocity option) into [`VERT`], as [`steer_core`].
 #[inline(never)]
 pub fn vert() -> Option<&'static mut Eskf> {
     VERT.try_init_with(|| Eskf::with_gps_vd(&Tuning::DEFAULT))?.as_mut().ok()
 }
 
-/// The shadow motor learner's storage (about 3 KB), in `.bss`: the flight code holds a reference, so no copy of the
-/// flight code on core 1's stack or in IMU1's task carries it.
 static LEARNER: StaticCell<Learner> = StaticCell::new();
 
-/// Builds the shadow motor learner into [`LEARNER`] with the card's prior, then starts it from the saved map (`LRN_*`,
-/// M5) when that is usable; a saved map that is not (schema version, card hash, a malformed knot, K_F) is ignored with a
-/// WARNING text. Call once on core 0 after the settings boot and before core 1 starts. `None` on a second call; the
-/// board then flies without the learner (it is shadow only). The saved map reaches nothing but the learner.
 #[inline(never)]
 pub fn learner() -> Option<&'static mut Learner> {
     use fw_flight::learn_store::{self, Saved, Start};
@@ -104,11 +81,8 @@ pub fn learner() -> Option<&'static mut Learner> {
     Some(l)
 }
 
-/// The steering estimator's storage (the output predictor's ring and the two references), in `.bss`.
 static STEER: StaticCell<BoardMix> = StaticCell::new();
 
-/// Builds the steering estimator into [`STEER`] over [`steer_core`]'s and [`vert`]'s estimators; call once on core 0 before core 1 starts.
-/// `None` if either is `None`, a constructor refused, or on a second call; [`Stepper::new`] then returns `None`.
 #[inline(never)]
 pub fn steer(
     core: Option<&'static mut Eskf>,
@@ -118,7 +92,6 @@ pub fn steer(
     STEER.try_init(SteerMix::new(h, vert?))
 }
 
-/// The ESKF3 core's alignment as NKF1 valid bits (I = 2) and `EstStat::valid`: tilt aligned 1, yaw aligned 2.
 fn core_valid(core: &Eskf) -> u8 {
     u8::from(core.tilt_aligned()) | u8::from(core.yaw_aligned()) << 1
 }
@@ -126,7 +99,6 @@ fn core_valid(core: &Eskf) -> u8 {
 #[derive(Clone, Copy, Default)]
 pub struct EstStat {
     pub valid: u8,
-    /// Down position (m) and down velocity (m/s), and their sigmas (infinite when not known).
     pub d_m: f32,
     pub vd_ms: f32,
     pub sigma_d_m: f32,
@@ -134,7 +106,6 @@ pub struct EstStat {
 }
 
 impl EstStat {
-    /// The ESKF3 core at its horizon: bit 0 tilt aligned, bit 1 yaw aligned, the nominal D and v_D, their sigmas.
     fn of_core(core: &Eskf) -> Self {
         let (_, v, p) = core.nominal();
         let sig = core.sigmas();
@@ -170,11 +141,8 @@ impl EstStat {
 #[derive(Clone, Copy, Default)]
 pub struct NavStat {
     pub steps: u32,
-    /// The composed state that steers: its valid bits, D and v_D with their sigmas (ESKF2's), and ESKF2's barometer counts
-    /// (fused, gated, height resets).
     pub mb: EstStat,
     pub mb_baro: [u32; 3],
-    /// The ESKF3 core: present, tilt aligned, yaw aligned, its state at the horizon (`EstStat::of_core`) and its counters.
     pub shadow: bool,
     pub tilt_aligned: bool,
     pub yaw_aligned: bool,
@@ -182,7 +150,6 @@ pub struct NavStat {
     pub ek_stats: EskfStats,
 }
 
-/// Flight core -> core 0: the estimators' state, written every 64th step by IMU1's [`Stepper`], read by [`stat`].
 pub static NAV_STAT: Seqlock<NavStat> = Seqlock::new(NavStat {
     steps: 0,
     mb: EstStat {
@@ -238,9 +205,7 @@ pub static NAV_STAT: Seqlock<NavStat> = Seqlock::new(NavStat {
     },
 });
 
-/// The `[STAT] NAV:` line (core 0, every 10 s, from the supervisor). Heights and vertical speeds only.
 pub fn stat() {
-    // The gain sets the flight core refused since the last line (`GAINS_REFUSED`; core 1 has no defmt, so the line is here).
     let refused = GAINS_REFUSED.load(Ordering::Relaxed);
     if refused != GAINS_REFUSED_SEEN.swap(refused, Ordering::Relaxed) {
         defmt::warn!(
@@ -296,7 +261,6 @@ pub fn stat() {
     );
 }
 
-/// What the flight step publishes after every step.
 #[derive(Clone, Copy)]
 pub struct FlightOut {
     pub t_us: u64,
@@ -308,7 +272,6 @@ pub static OUT: Seqlock<FlightOut> = Seqlock::new(FlightOut {
     motors: MotorCommand::STOP,
 });
 
-/// Core 0 -> flight core: the barometer's newest sample with its core-0 time (writer: the barometer adapter; reader: IMU1's [`Stepper`]).
 pub static FLIGHT_BARO: TripleBuffer<BaroSample> = TripleBuffer::new(BaroSample {
     reading: BaroReading {
         pressure_pa: 0.0,
@@ -318,7 +281,6 @@ pub static FLIGHT_BARO: TripleBuffer<BaroSample> = TripleBuffer::new(BaroSample 
     seq: 0,
 });
 
-/// Core 0 -> flight core: the compass's newest calibrated sample (writer: the compass adapter; reader: IMU1's [`Stepper`]).
 pub static FLIGHT_MAG: TripleBuffer<MagSample> = TripleBuffer::new(MagSample {
     reading: MagReading {
         field_ut: [0.0; 3],
@@ -329,7 +291,6 @@ pub static FLIGHT_MAG: TripleBuffer<MagSample> = TripleBuffer::new(MagSample {
     expected: None,
 });
 
-/// Core 0 -> flight core: the receiver's newest epoch (writer: the GNSS adapter; reader: IMU1's [`Stepper`]).
 pub static FLIGHT_GNSS: TripleBuffer<GnssSample> = TripleBuffer::new(GnssSample {
     reading: GnssReading {
         fix_type: 1,
@@ -352,14 +313,11 @@ pub static FLIGHT_GNSS: TripleBuffer<GnssSample> = TripleBuffer::new(GnssSample 
     seq: 0,
 });
 
-/// Core 0 -> flight core: the stored `PILOT_SPEED_XY`, m/s (writer: core 0 via [`push_speed`]; reader: IMU1's [`Stepper`]).
-/// The flight code takes it at every disarmed step, so the value at the arming step stays until the next disarm.
 pub static FLIGHT_SPEED_XY: TripleBuffer<f32> = TripleBuffer::new(Tuning::DEFAULT.pilot_speed_xy_ms);
 
 static SPEED_WRITER: Mutex<CriticalSectionRawMutex, RefCell<Option<TripleWriter<'static, f32>>>> =
     Mutex::new(RefCell::new(None));
 
-/// Takes the writer of [`FLIGHT_SPEED_XY`] and pushes the stored value; call once on core 0 after `settings::boot`, before core 1 starts.
 pub fn init_speed() {
     let Some(writer) = FLIGHT_SPEED_XY.take_writer() else {
         defmt::panic!("[FAIL] PILOT_SPEED_XY writer taken twice");
@@ -368,8 +326,6 @@ pub fn init_speed() {
     push_speed("boot");
 }
 
-/// Pushes the stored `PILOT_SPEED_XY` to the flight core (core 0; call with no store access in progress). A value that
-/// cannot be read or is not an `F32` is the table's default.
 pub fn push_speed(why: &str) {
     let value = crate::store::with(|p| match p.get_named(fw_settings::flight::SPEED_XY) {
         Some(mavlink_device::ParamValue::F32(v)) => Some(v),
@@ -389,8 +345,6 @@ pub fn push_speed(why: &str) {
     );
 }
 
-/// Core 0 -> flight core: the stored `MOT_POLES` (poles, not pole pairs; writer: core 0 via [`push_notch`]; reader: IMU1's [`Stepper`]).
-/// The flight code takes it at every disarmed step (`Flight::set_notch`).
 pub static FLIGHT_NOTCH: TripleBuffer<i32> = TripleBuffer::new(NOTCH_POLES_DEFAULT);
 
 const NOTCH_POLES_DEFAULT: i32 = 14;
@@ -398,7 +352,6 @@ const NOTCH_POLES_DEFAULT: i32 = 14;
 static NOTCH_WRITER: Mutex<CriticalSectionRawMutex, RefCell<Option<TripleWriter<'static, i32>>>> =
     Mutex::new(RefCell::new(None));
 
-/// Takes the writer of [`FLIGHT_NOTCH`] and pushes the stored value; call once on core 0 after `settings::boot`, before core 1 starts.
 pub fn init_notch() {
     let Some(writer) = FLIGHT_NOTCH.take_writer() else {
         defmt::panic!("[FAIL] MOT_POLES writer taken twice");
@@ -407,8 +360,6 @@ pub fn init_notch() {
     push_notch("boot");
 }
 
-/// Pushes the stored `MOT_POLES` to the flight core (core 0; call with no store access in progress). A value that cannot
-/// be read or is not an `I32` is the table's default (14).
 pub fn push_notch(why: &str) {
     let poles = crate::store::with(|p| match p.get_named(fw_settings::esc::POLES) {
         Some(mavlink_device::ParamValue::I32(v)) => Some(v),
@@ -428,11 +379,8 @@ pub fn push_notch(why: &str) {
     );
 }
 
-/// Core 0 -> flight core: the 14 stored gains `ATC_*` as one set (writer: core 0 via [`push_gains`]; reader: IMU1's [`Stepper`]).
-/// The flight code takes the set at every disarmed step (`Flight::set_gains`).
 pub static FLIGHT_GAINS: TripleBuffer<Gains> = TripleBuffer::new(Gains::of(&Tuning::DEFAULT));
 
-/// Sets of [`FLIGHT_GAINS`] that `Flight::set_gains` refused (written by core 1, read by [`stat`] on core 0).
 static GAINS_REFUSED: AtomicU32 = AtomicU32::new(0);
 
 static GAINS_REFUSED_SEEN: AtomicU32 = AtomicU32::new(0);
@@ -440,7 +388,6 @@ static GAINS_REFUSED_SEEN: AtomicU32 = AtomicU32::new(0);
 static GAINS_WRITER: Mutex<CriticalSectionRawMutex, RefCell<Option<TripleWriter<'static, Gains>>>> =
     Mutex::new(RefCell::new(None));
 
-/// Takes the writer of [`FLIGHT_GAINS`] and pushes the stored values; call once on core 0 after `settings::boot`, before core 1 starts.
 pub fn init_gains() {
     let Some(writer) = FLIGHT_GAINS.take_writer() else {
         defmt::panic!("[FAIL] ATC_* gains writer taken twice");
@@ -449,8 +396,6 @@ pub fn init_gains() {
     push_gains("boot");
 }
 
-/// Pushes the stored `ATC_*` gains to the flight core as one set (core 0; call with no store access in progress). A value
-/// that cannot be read or is not an `F32` is its compiled default.
 pub fn push_gains(why: &str) {
     let defaults = Gains::of(&Tuning::DEFAULT);
     let value = crate::store::with(|p| {
@@ -490,13 +435,11 @@ const GDN_OFF: GdnSet = GdnTargets {
     alt_max_m: fw_core::mission::ALT_MAX_DEFAULT,
 };
 
-/// Core 0 -> flight core: the committed mission with `GDN_RADIUS` and the height limits (writer: core 0 via [`push_gdn`]; reader: IMU1's [`Stepper`]).
 pub static FLIGHT_GDN: TripleBuffer<GdnSet> = TripleBuffer::new(GDN_OFF);
 
 static GDN_WRITER: Mutex<CriticalSectionRawMutex, RefCell<Option<TripleWriter<'static, GdnSet>>>> =
     Mutex::new(RefCell::new(None));
 
-/// Takes the writer of [`FLIGHT_GDN`] and pushes the stored values; call once on core 0 after `settings::boot`, before core 1 starts.
 pub fn init_gdn() {
     let Some(writer) = FLIGHT_GDN.take_writer() else {
         defmt::panic!("[FAIL] GDN writer taken twice");
@@ -505,13 +448,9 @@ pub fn init_gdn() {
     push_gdn("boot");
 }
 
-/// Pushes the committed mission's waypoints with `GDN_RADIUS` and the height limits to the flight core (core 0; no store access in progress).
-/// Runs when a `GDN_*` parameter changes and when the mission's change counter moves ([`crate::mission::changed`]).
-/// A radius that cannot be read is the table's default.
 pub fn push_gdn(why: &str) {
     use fw_settings::flight::{GDN_ALT_MAX, GDN_ALT_MIN, GDN_RADIUS};
     let (radius, limits) = crate::store::with(|p| {
-        // The height limits as the upload reads them: a value that cannot be read is NaN (no heights pass).
         let float = |name| match p.get_named(name) {
             Some(mavlink_device::ParamValue::F32(v)) => v,
             _ => f32::NAN,
@@ -523,7 +462,6 @@ pub fn push_gdn(why: &str) {
         (radius, (float(GDN_ALT_MIN), float(GDN_ALT_MAX)))
     })
     .unwrap_or((GDN_OFF.radius_m, (f32::NAN, f32::NAN)));
-    // The mission is read after the store is released (never nested); the counter noted is the one of the copy used.
     let (items, items_len, changes, plan_id) = crate::mission::committed();
     let value = select_targets(radius, items.get(..items_len).unwrap_or(&[]), plan_id, limits);
     crate::mission::note_pushed(changes);
@@ -540,20 +478,12 @@ pub fn push_gdn(why: &str) {
     );
 }
 
-/// Core 0 -> flight core: the pack voltage, V, and the board time of its reading, us (writer: core 0's battery tick,
-/// `batt_fs`; reader: IMU1's [`Stepper`]). Read only by the shadow motor learner, which pauses on a stale or invalid value.
 pub static FLIGHT_PACK_V: TripleBuffer<Option<(f32, u64)>> = TripleBuffer::new(None);
 
-/// Flight core -> core 0: the shadow motor learner's map (M5), written at disarmed steps (about 10 Hz, and at the
-/// disarm); read by the station's `learn` commands (`crate::learn`). `None` before the first disarmed step. A seqlock
-/// (one copy, about 0.55 kB of SRAM) rather than a triple buffer (three).
 pub static LEARN_MAP: Seqlock<Option<LiveMap>> = Seqlock::new(None);
 
-/// Flight core -> core 0: the refusal texts due, `POS refused` (index 0) and `HOLD refused` (index 1): a count in bits
-/// 8 and up, the `Refusal` code in bits 0-7 (stored by the [`Stepper`], raised as STATUSTEXT by [`refusal_texts`]).
 pub static REFUSAL_TEXT: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
 
-/// Core 0, from the supervisor's 10 Hz tick: raises each refusal text the flight core made due since `seen`.
 pub fn refusal_texts(seen: &mut [u32; 2]) {
     use fw_flight::hands_off::Refusal;
     const ALL: [Refusal; 9] = [
@@ -586,8 +516,6 @@ pub fn refusal_texts(seen: &mut [u32; 2]) {
 pub const LOG_BYTES: usize = 16384;
 pub static LOG: LogRing<LOG_BYTES> = LogRing::new();
 
-/// One step block: IMU1's sample, then NAV, SETP, DMD, MOT, PIDT, NTCH (281 bytes); disarmed, only every 8th step has the
-/// six flight records, the other steps log the 40-byte IMU1 record alone.
 const BLOCK: usize = dflog::IMU.length as usize
     + dflog::NAV.length as usize
     + dflog::SETP.length as usize
@@ -595,10 +523,8 @@ const BLOCK: usize = dflog::IMU.length as usize
     + dflog::MOT.length as usize
     + dflog::PIDT.length as usize
     + dflog::NTCH.length as usize;
-// A block over the ring's push limit is refused whole and counted as a drop: every step would lose its records.
 const _: () = assert!(BLOCK <= fw_core::xcore::PUSH_WITH_MAX);
 
-/// IMU1's sample sink: the flight code and the writer of [`OUT`]. Built inside IMU1's task, on core 1.
 pub struct Stepper {
     flight: BoardFlight,
     out: SeqlockWriter<'static, FlightOut>,
@@ -616,31 +542,20 @@ pub struct Stepper {
     log: LogProducer<'static, LOG_BYTES>,
     step: u32,
     esc_since_us: u64,
-    /// Covariance propagations already seen, of the ESKF3 core (I = 0 and I = 2) and of ESKF2 (I = 1): the NKF records'
-    /// rate.
     predicts: [u32; 2],
-    /// Corrections of the output predictor already seen (the NKI Src 10 and 11 rate).
     corrected: u32,
     stat: SeqlockWriter<'static, NavStat>,
-    /// When MODE is due (the first step and every change of the selected or the effective mode).
     mode_log: ModeLog,
     ho_logged: Option<fw_flight::hands_off::State>,
     wp_logged: Option<u8>,
     k_logged: bool,
-    /// The card check's MSG was written in this arming (cleared on a disarmed step).
     card_logged: bool,
     plan_logged: Option<(Option<u32>, u8)>,
-    /// The refusal texts' edge and rate limit: `POS refused`, `HOLD refused`.
     refusal_text: [RefusalText; 2],
-    /// The gate was armed after the previous step (the learner's map and summary are written at the disarm).
     was_armed: bool,
 }
 
 impl Stepper {
-    /// `None` if one of the cells it takes (the writers of [`OUT`] and [`NAV_STAT`], the producer of [`LOG`], the readers of the flight inputs) was taken already.
-    /// `steer`: from [`steer`]; `None` here too (the board does not fly without its steering estimator).
-    /// `period_us`: IMU1's sample period from its setup (the value the IMU1 task runs on); the notch's sample rate is
-    /// 1e6 / `period_us`.
     pub fn new(
         rc: Option<TripleReader<'static, RcSample>>,
         steer: Option<&'static mut BoardMix>,
@@ -654,7 +569,6 @@ impl Stepper {
             &Tuning::DEFAULT,
             &crate::settings::HANDSHAKE,
         );
-        // The shadow motor learner: without it (never expected) the board flies the same, without LRN records.
         if let Some(l) = learner {
             flight.set_learner(l);
         }
@@ -689,10 +603,6 @@ impl Stepper {
         })
     }
 
-    /// The navigation records: NKF1 and NKF2 at each covariance propagation of each estimator, armed, and at every 8th disarmed; NKI at each scalar fusion and reset.
-    /// I = 0: the state that steered (TimeUS the step time) with the ESKF3 core's biases and events; I = 1: ESKF2's own state, biases and events; I = 2: the core's nominal state at its horizon.
-    /// NKI Src 10 (Inn the attitude tracking error rad, Var the velocity error m/s) and Src 11 (Inn the position error m, Var T_d s) at every 20th output-predictor correction.
-    /// Then, every 64th step, [`NAV_STAT`]. A record that does not fit is dropped and counted by the ring.
     fn log_nav(&mut self, out: &StepOut) {
         const NKF: usize = dflog::NKF1.length as usize + dflog::NKF2.length as usize;
         let armed = out.armed;
@@ -764,15 +674,12 @@ impl Stepper {
 }
 
 impl Stepper {
-    /// One MSG record of `text` (up to its first NUL), one push of its own; false when the ring dropped it. One
     fn push_msg(&mut self, t_us: u64, text: &[u8]) -> bool {
         self.log.push_with(dflog::MSG.length.into(), |b| dflog::encode_msg(b, t_us, text))
     }
 }
 
 impl SampleSink for Stepper {
-    /// One flight step for the IMU1 sample just published, with the stick report and the barometer, compass and
-    /// GNSS samples that are new since the previous step. IMU2 comes with later steps.
     fn sample(&mut self, sample: &ImuSample) {
         let (report, fresh) = self.rc.read();
         let (baro, baro_fresh) = self.baro.read();
@@ -786,23 +693,17 @@ impl SampleSink for Stepper {
         if notch_fresh {
             self.flight.set_notch(notch);
         }
-        // A refused set keeps the previous one; core 1 has no defmt, so it only counts (`stat` prints).
         let (gains, gains_fresh) = self.gains.read();
         if gains_fresh && !self.flight.set_gains(gains) {
             GAINS_REFUSED.fetch_add(1, Ordering::Relaxed);
         }
-        // The whole set, read wait-free: the flight's mission facts and AUTO's list (taken at Start) at once, armed or not.
         let (gdn, gdn_fresh) = self.gdn.read();
         if gdn_fresh {
             self.flight.set_mission(gdn);
         }
-        // The ESC status, once: the eRPM of the step's notch and the ESC record below both come from this copy. A read
-        // that fails (the writer paused in mid-write) is no status: every line is missing.
         let esc = crate::esc::ESC.try_read(1);
         let erpm = esc.map_or([None; LINES], |s| s.lines.map(|l| l.erpm));
         let command = crate::station::before_step(&mut self.station, &mut self.flight);
-        // The low-battery monitor's one byte (core 0): the descent request (CRITICAL with `BATT_FS_CRT_ACT` 1) and the
-        // hands-off state machine's battery_critical and battery_ok.
         self.flight.set_battery_cell(crate::batt_fs::CELL.load(Ordering::Relaxed));
         let (pack_v, _) = self.pack.read();
         let inputs = FlightInputs {
@@ -825,13 +726,9 @@ impl SampleSink for Stepper {
             motors: out.motors,
         });
         crate::batt_fs::DESCENT.store(self.flight.batt_descent() as u8, Ordering::Relaxed);
-        // The shadow motor learner, after the command is out.
         self.flight.learn(&inputs, &out);
-        // The log, after the command is out. A record that does not fit is dropped and counted by the ring.
         let due = log_due(self.step, out.armed);
-        // LRN every 80th step while armed (about 10 Hz).
         let lrn_due = out.armed && self.step.is_multiple_of(80);
-        // The learner's map to core 0 every 80th disarmed step (and at the disarm, in `log_learner`).
         let map_due = !out.armed && self.step.is_multiple_of(80);
         self.step = self.step.wrapping_add(1);
         if due.imu {
@@ -847,7 +744,6 @@ impl SampleSink for Stepper {
                 }
             });
         }
-        // MODE at the first step and on every change of the selected or the effective mode, armed or not; a dropped record is offered again.
         if self.mode_log.pending(&out)
             && self
                 .log
@@ -855,8 +751,6 @@ impl SampleSink for Stepper {
         {
             self.mode_log.done(&out);
         }
-        // The hands-off state: a MSG at every change, a push of its own; a dropped one is offered again.
-        // The text says why the state was entered ("HO 3 HOLD stn-lost"); at AUTO's exit on station loss a second MSG gives the station HEARTBEAT's age and the RC port's latest ground-station sender.
         let ho = self.flight.hands_off_state();
         let reason = self.flight.hands_off_reason();
         if self.ho_logged != Some(ho)
@@ -871,20 +765,15 @@ impl SampleSink for Stepper {
                 self.push_msg(out.t_us, &fw_flight::step::station_lost_msg(age_ms, crate::station::gcs_sender()));
             }
         }
-        // The station's flight command of this step and its answer: "CMD START ok", "CMD PAUSE den 5" (one push, dropped
-        // if full).
         if let Some((command, result)) = answered {
             self.push_msg(out.t_us, &fw_flight::step::command_msg(command, result));
         }
-        // The plan id the state machine is given and its waypoints, at the first step and at each change: "PLAN 0x1862F4A2
-        // n=4"; a dropped one is offered again.
         let plan = self.flight.plan_seen();
         if self.plan_logged != Some(plan)
             && self.push_msg(out.t_us, &fw_flight::step::plan_msg(plan.0, plan.1))
         {
             self.plan_logged = Some(plan);
         }
-        // AUTO's active waypoint: "HO WP <k>" at each change while the guidance runs; a dropped one is offered again.
         let wp = self.flight.leg_active();
         if let Some(k) = wp
             && wp != self.wp_logged
@@ -894,14 +783,12 @@ impl SampleSink for Stepper {
         } else if wp.is_none() {
             self.wp_logged = None;
         }
-        // Crash rule K's would-fire: "K 1 <lean error accel speed>" when it would fire, "K 0" when it clears; a dropped one is offered again.
         let crash = self.flight.crash_status();
         if let Some(text) = fw_flight::step::crash_msg(self.k_logged, &crash)
             && self.push_msg(out.t_us, &text)
         {
             self.k_logged = crash.would_fire();
         }
-        // The card check, one MSG per arming once H is valid and more than 12 % from the card's m g ("HOVER <H / m g> % of card"); a dropped one is offered again.
         if !out.armed {
             self.card_logged = false;
         } else if !self.card_logged
@@ -910,14 +797,12 @@ impl SampleSink for Stepper {
         {
             self.card_logged = true;
         }
-        // The in-air restart: the free-fall latch's changes ("FALL on", "FALL off impact"), then a refused switch-on edge ("ARM no thr") or a restart arming ("ARM fall t=630 f=95 thr=74"); one push each, dropped if full.
         if let Some(note) = self.flight.fall_note() {
             self.push_msg(out.t_us, &fw_flight::step::fall_msg(note));
         }
         if let Some(note) = self.flight.arm_note() {
             self.push_msg(out.t_us, &fw_flight::step::arm_msg(note));
         }
-        // SPN: the altitude or position target, with the step block's cadence (armed: every step; disarmed: every 8th), only while the setpoint is Altitude or Position.
         if due.block && matches!(out.setpoint, Setpoint::Altitude { .. } | Setpoint::Position { .. }) {
             self.log
                 .push_with(dflog::SPN.length.into(), |b| encode_spn(&out, b));
@@ -951,8 +836,6 @@ impl SampleSink for Stepper {
 }
 
 impl Stepper {
-    /// The shadow motor learner's records: LRN when `due`; at the disarm its whole map (LRNM, 12 records) and the
-    /// "LRN top ..." MSG. Records that do not fit are dropped and counted by the ring.
     fn log_learner(&mut self, out: &StepOut, due: bool, map_due: bool) {
         use fw_flight::motor_learn::KNOTS;
         let disarmed = self.was_armed && !out.armed;
@@ -1002,8 +885,6 @@ impl Stepper {
         self.push_msg(out.t_us, &text);
     }
 
-    /// The refusal texts: hands each one due (edge-triggered, at most one per 2 s per kind) to core 0 through
-    /// [`REFUSAL_TEXT`].
     fn refusals(&mut self, out: &StepOut) {
         let (pos, hold) = self.flight.refusals();
         for ((gate, r), cell) in self.refusal_text.iter_mut().zip([pos, hold]).zip(REFUSAL_TEXT.iter()) {

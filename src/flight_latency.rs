@@ -1,8 +1,3 @@
-//! The flight core's latency figure: [`measured`] takes the clock before and after every poll of a
-//! flight task and keeps, in a [`Stretch`], the longest poll (the longest stretch the task ran
-//! without yielding) since boot and over the last completed 10 s window, and the poll count. No
-//! timer, no lock, no log.
-
 use core::future::{Future, poll_fn};
 use core::pin::pin;
 use core::sync::atomic::{AtomicU32, Ordering};
