@@ -45,6 +45,13 @@ pub const SD: usize = 7;
 pub const ESC: usize = 8;
 pub const ROWS: usize = 9;
 
+const _: () = assert!(
+    IMU1 < IMU2 && IMU2 < BARO && BARO < MAG && MAG < GNSS && GNSS < BATT && BATT < RC && RC < SD && SD < ESC && ESC + 1 == ROWS
+);
+const _: () = assert!(
+    crate::battery::Level::None as u8 == 0 && crate::battery::Level::Low as u8 == 1 && crate::battery::Level::Critical as u8 == 2
+);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Inputs {
     pub rows: [State; ROWS],

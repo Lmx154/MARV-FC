@@ -8,6 +8,14 @@ pub const CELL_DESCEND: u8 = 4;
 
 pub const CELL_KNOWN_OK: u8 = 8;
 
+const _: () = assert!(
+    Level::Critical as u8 <= 3
+        && CELL_DESCEND.count_ones() == 1
+        && CELL_KNOWN_OK.count_ones() == 1
+        && (CELL_DESCEND | CELL_KNOWN_OK) & 3 == 0
+        && CELL_DESCEND != CELL_KNOWN_OK
+);
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Level {
     #[default]
@@ -475,6 +483,51 @@ mod tests {
         assert!(!cell_descends(0));
         assert!(cell_low(1) && cell_low(2 | CELL_DESCEND) && cell_low(1 | CELL_KNOWN_OK));
         assert!(!cell_low(0) && !cell_low(CELL_KNOWN_OK) && !cell_critical(1));
+    }
+
+    #[test]
+    fn a_sample_is_stale_only_after_the_stale_age_and_a_non_positive_or_infinite_voltage_is_no_data() {
+        let mut m = Monitor::new();
+        let sample = Some(Sample { volts: 14.0, t_ms: 1_000 });
+        m.step(&DEFAULT, 1_000 + STALE_MS, false, sample);
+        assert!(m.voltage_valid());
+        let u = m.step(&DEFAULT, 1_000 + STALE_MS + 1, false, sample);
+        assert!(!m.voltage_valid() && u.volts == 0.0);
+        for volts in [-1.0, 0.0, f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+            m.step(&DEFAULT, 1_000, false, Some(Sample { volts, t_ms: 1_000 }));
+            assert!(!m.voltage_valid(), "{volts}");
+        }
+    }
+
+    #[test]
+    fn known_not_critical_needs_the_monitor_on() {
+        for cfg in [
+            Config { cells: 0, ..DEFAULT },
+            Config { timer_s: 0, ..DEFAULT },
+            Config { crt_cell_v: DEFAULT.low_cell_v, ..DEFAULT },
+        ] {
+            let mut m = Monitor::new();
+            m.step(&cfg, 0, true, Some(Sample { volts: 16.0, t_ms: 0 }));
+            assert!(m.voltage_valid() && !m.known_not_critical());
+        }
+        let mut m = Monitor::new();
+        m.step(&DEFAULT, 0, true, Some(Sample { volts: 16.0, t_ms: 0 }));
+        assert!(m.known_not_critical());
+    }
+
+    #[test]
+    fn the_cell_byte_flags_do_not_disturb_the_level_bits() {
+        for level in [0u8, 1, 2] {
+            for descend in [0, CELL_DESCEND] {
+                for known_ok in [0, CELL_KNOWN_OK] {
+                    let cell = level | descend | known_ok;
+                    assert_eq!(cell_critical(cell), level == 2, "{cell}");
+                    assert_eq!(cell_low(cell), level >= 1, "{cell}");
+                    assert_eq!(cell_descends(cell), descend != 0, "{cell}");
+                    assert_eq!(cell_known_ok(cell), known_ok != 0, "{cell}");
+                }
+            }
+        }
     }
 
     #[test]

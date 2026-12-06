@@ -257,6 +257,66 @@ macro_rules! ring_contract_tests {
         }
 
         #[test]
+        fn copy_from_copies_what_source_and_grant_share_across_the_wrap_and_returns_it() {
+            $setup!(ring, 8);
+            let mut producer = ring.take_producer().unwrap();
+            let mut consumer = ring.take_consumer().unwrap();
+            assert!(producer.push(&[0; 6]));
+            assert_eq!(consumer.consume(6), 6);
+            let mut grant = producer.reserve(5).unwrap();
+            let (a, b) = grant.slices();
+            assert_eq!((a.len(), b.len()), (2, 3));
+            assert_eq!(grant.copy_from(&[1, 2, 3, 4, 5, 6, 7]), 5, "the grant is shorter");
+            grant.commit();
+            assert_eq!(read_all!(consumer), [1, 2, 3, 4, 5]);
+            assert_eq!(consumer.consume(5), 5);
+            let mut grant = producer.reserve(5).unwrap();
+            assert_eq!(grant.copy_from(&[9, 8]), 2, "the source is shorter");
+            grant.commit_up_to(2);
+            assert_eq!(read_all!(consumer), [9, 8]);
+        }
+
+        #[test]
+        fn commit_up_to_more_than_the_grant_commits_the_grant() {
+            $setup!(ring, 8);
+            let mut producer = ring.take_producer().unwrap();
+            let consumer = ring.take_consumer().unwrap();
+            let mut grant = producer.reserve(3).unwrap();
+            grant.copy_from(&[1, 2, 3]);
+            grant.commit_up_to(usize::MAX);
+            assert_eq!(read_all!(consumer), [1, 2, 3]);
+            let mut grant = producer.reserve(2).unwrap();
+            grant.copy_from(&[4, 5]);
+            grant.commit_up_to(3);
+            assert_eq!(read_all!(consumer), [1, 2, 3, 4, 5]);
+        }
+
+        #[test]
+        fn push_with_takes_exactly_up_to_push_with_max_bytes_also_across_the_wrap() {
+            $setup!(ring, 1024);
+            let mut producer = ring.take_producer().unwrap();
+            let mut consumer = ring.take_consumer().unwrap();
+            let mut encode_max = |buf: &mut [u8]| {
+                assert_eq!(buf.len(), PUSH_WITH_MAX);
+                buf.fill(7);
+                PUSH_WITH_MAX
+            };
+            assert!(producer.push_with(PUSH_WITH_MAX, &mut encode_max));
+            assert_eq!(read_all!(consumer), [7; PUSH_WITH_MAX]);
+            assert_eq!(consumer.consume(PUSH_WITH_MAX), PUSH_WITH_MAX);
+            assert!(producer.push(&[0; 480]));
+            assert_eq!(consumer.consume(480), 480);
+            assert!(producer.push_with(PUSH_WITH_MAX, &mut encode_max), "wraps: 224 bytes, then 96");
+            assert_eq!(read_all!(consumer), [7; PUSH_WITH_MAX]);
+            assert_eq!(consumer.consume(PUSH_WITH_MAX), PUSH_WITH_MAX);
+            assert_eq!(ring.dropped(), 0);
+            assert!(!producer.push_with(PUSH_WITH_MAX + 1, |_| unreachable!()));
+            assert_eq!(ring.dropped(), 1);
+            assert_eq!(ring.free(), 1024, "room was not the reason");
+            assert_eq!(consumer.take_stats().samples, 4, "the refused call is a sample too");
+        }
+
+        #[test]
         fn stats_windows() {
             $setup!(ring, 64);
             let mut producer = ring.take_producer().unwrap();

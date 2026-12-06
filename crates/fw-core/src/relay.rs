@@ -178,6 +178,33 @@ mod tests {
     }
 
     #[test]
+    fn only_the_bytes_readable_at_the_call_start_are_walked() {
+        let src_ring: LogRing<256> = LogRing::new();
+        let (mut sp, mut sc) = (
+            src_ring.take_producer().unwrap(),
+            src_ring.take_consumer().unwrap(),
+        );
+        for r in mix(2) {
+            assert!(sp.push(&r));
+        }
+        let late = record(dflog::ID_FDS, 77);
+        let mut pushed = 0u32;
+        let got = relay_with(
+            &mut sc,
+            Some(|_: &[u8]| {
+                if pushed == 0 {
+                    assert!(sp.push(&late));
+                }
+                pushed += 1;
+                true
+            }),
+        );
+        assert_eq!(got.copied, 2);
+        assert_eq!(pushed, 2);
+        assert_eq!(drain(&mut sc), late, "the record that arrived during the call is left");
+    }
+
+    #[test]
     fn bytes_that_are_not_a_record_are_skipped_and_never_stall_the_source() {
         let src_ring: LogRing<256> = LogRing::new();
         let dst_ring: LogRing<256> = LogRing::new();

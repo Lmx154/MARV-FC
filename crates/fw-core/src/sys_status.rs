@@ -431,6 +431,21 @@ mod tests {
     }
 
     #[test]
+    fn two_rows_of_one_device_are_ored_and_a_device_without_a_row_sets_no_bit() {
+        let bit = sensor_bits(MarvDevice::MARV_DEVICE_MAG);
+        let failed = row(MarvDevice::MARV_DEVICE_MAG, true, State::Failed, false, false);
+        let ok = row(MarvDevice::MARV_DEVICE_MAG, false, State::Ok, false, false);
+        for rows in [[failed, ok], [ok, failed]] {
+            let m = sensor_masks(&rows);
+            assert_eq!((m.present, m.enabled, m.health), (bit, bit, bit));
+        }
+        let m = sensor_masks(&[failed]);
+        assert_eq!((m.present, m.enabled, m.health), (bit, 0, 0));
+        let m = sensor_masks(&[ok]);
+        assert_eq!((m.present, m.enabled, m.health), (0, bit, bit));
+    }
+
+    #[test]
     fn system_status_rules() {
         let starting = [
             row(MarvDevice::MARV_DEVICE_IMU1, true, State::Ok, false, false),

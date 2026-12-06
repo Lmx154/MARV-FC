@@ -9,6 +9,8 @@ pub const TEXT_MS: u32 = 500;
 pub const REBOOT_AFTER_ACK_MS: u32 = 100;
 pub const REBOOT_NO_ACK_MS: u32 = 1000;
 
+const _: () = assert!(STALL_MS < TEXT_MS && TEXT_MS < PERIOD_MS);
+
 pub mod task {
     pub const NONE: u8 = 0;
     pub const MAIN: u8 = 1;

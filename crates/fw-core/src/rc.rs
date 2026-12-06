@@ -378,6 +378,13 @@ mod tests {
     }
 
     #[test]
+    fn crsf_gps_speed_of_exactly_half_a_unit_rounds_up() {
+        let sp = |mm_s| crsf_gps(None, None, None, Some(mm_s), None, None).groundspeed_dkmh;
+        assert_eq!(sp(125), 5, "4.5 dkmh");
+        assert_eq!(sp(124), 4, "4.464 dkmh");
+    }
+
+    #[test]
     fn crsf_gps_without_a_fix_carries_zeros() {
         let g = crsf_gps(None, None, None, None, None, Some(3));
         assert_eq!(

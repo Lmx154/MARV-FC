@@ -2664,6 +2664,348 @@ pub(crate) mod tests {
         assert!(s1.gps_pos_fused > s0.gps_pos_fused + 40);
     }
 
+    fn resting_armed() -> Eskf {
+        let (mut f, _) = flying(&Tuning::DEFAULT, 10.0, [0.0; 3]);
+        assert!(f.started && f.yaw_aligned && f.armed && f.fix_hist.len > 5);
+        f.gps_job = None;
+        f.events = [None; EVENTS];
+        f
+    }
+
+    fn next_epoch(f: &Eskf, dlat_e7: i32, edit: impl FnOnce(&mut GnssReading)) -> GnssSample {
+        let (t0, la, lo) = f.gps_prev.unwrap();
+        let mut s = fix(t0 + 200_000, Some(300), 3);
+        s.reading.lat_e7 = Some(la + dlat_e7);
+        s.reading.lon_e7 = Some(lo);
+        edit(&mut s.reading);
+        s
+    }
+
+    #[test]
+    fn a_speed_at_or_above_the_course_minimum_without_a_course_gives_no_velocity_and_the_speed_screen_does_not_fire() {
+        let t = Tuning::DEFAULT;
+        let min_mm = (t.nav_gps_course_min_ms * 1e3) as u32;
+        let arrive = |course: Option<u16>, speed_mm: u32| {
+            let mut f = resting_armed();
+            let s = next_epoch(&f, 30_000, |r| {
+                r.speed_mm_s = Some(speed_mm);
+                r.course_cdeg = course;
+            });
+            f.gnss_arrival(&s);
+            let screen_records = f.events().filter(|e| e.src == code::VN && e.ok == code::SCREENED).count();
+            (f.gps_job.unwrap().vel.is_some(), f.stats.gps_e3b, screen_records)
+        };
+        let before = resting_armed().stats.gps_e3b;
+        assert_eq!(arrive(Some(9_000), min_mm + 100), (false, before + 1, 1), "control: with the course the slow speed is screened");
+        for speed_mm in [min_mm, min_mm + 100] {
+            assert_eq!(arrive(None, speed_mm), (false, before, 0), "speed {speed_mm} mm/s without a course");
+        }
+        assert_eq!(arrive(None, min_mm - 100), (false, before + 1, 1), "below the minimum the zero velocity is used, and screened");
+    }
+
+    #[test]
+    fn the_arming_reset_takes_the_receiver_velocity_unscreened_with_variance_sigma_squared_also_on_the_low_speed_path() {
+        let t = Tuning::DEFAULT;
+        let sv = t.nav_gps_vel_sigma_ms;
+        let arrive = |started: bool, dlat: i32, speed_mm: Option<u32>, vel: Option<[i32; 3]>| {
+            let mut f = resting_armed();
+            f.started = started;
+            let s = next_epoch(&f, dlat, |r| {
+                r.speed_mm_s = speed_mm;
+                r.course_cdeg = Some(9_000);
+                r.vel_ned_mm_s = vel;
+            });
+            f.gnss_arrival(&s);
+            let job = f.gps_job.unwrap();
+            (f, job)
+        };
+        let (mut f, job) = arrive(false, 30_000, None, Some([100, 0, 0]));
+        assert!(matches!(job.plan, GpsPlan::Reset));
+        assert_eq!((job.vel, f.stats.gps_e3b), (Some(([0.1, 0.0], sv)), 0), "unscreened at the reset");
+        f.gps_job(job);
+        assert_eq!((f.nom.v[0], f.nom.v[1]), (0.1, 0.0));
+        assert_eq!((f.p[VEL][VEL], f.p[VEL + 1][VEL + 1]), (sv * sv, sv * sv));
+        let (f, job) = arrive(true, 30_000, None, Some([100, 0, 0]));
+        assert!(matches!(job.plan, GpsPlan::Fuse { .. }));
+        assert_eq!((job.vel, f.stats.gps_e3b), (None, 1), "control: the same epoch is screened on the scalar path");
+        let low = 100;
+        let s = low as f32 * 1e-3;
+        assert!(s < t.nav_gps_course_min_ms);
+        let (mut f, job) = arrive(false, 30_000, Some(low), None);
+        assert!(matches!(job.plan, GpsPlan::Reset));
+        assert_eq!(job.vel, Some(([0.0, 0.0], sqrtf(s * s + sv * sv))), "unscreened, its own sigma carried");
+        f.gps_job(job);
+        assert_eq!((f.nom.v[0], f.nom.v[1]), (0.0, 0.0));
+        assert_eq!((f.p[VEL][VEL], f.p[VEL + 1][VEL + 1]), (sv * sv, sv * sv), "the reset variance is sigma squared, not s^2 + sigma^2");
+        let (_, job) = arrive(true, 10, Some(low), None);
+        assert!(matches!(job.plan, GpsPlan::Fuse { .. }));
+        assert_eq!(job.vel, Some(([0.0, 0.0], sqrtf(s * s + sv * sv))), "on the scalar path the low-speed variance is s^2 + sigma^2");
+    }
+
+    #[test]
+    fn the_first_epoch_after_arming_that_repeats_the_last_fix_is_screened_and_nothing_resets_or_fuses_until_the_fix_changes() {
+        let t = Tuning::DEFAULT;
+        let (mut f, mut w) = flying(&t, 10.0, [0.0; 3]);
+        run(&mut f, &mut w, 3.0, |_| false, |_, _, _| {});
+        assert!(f.yaw_aligned && !f.armed);
+        f.gps_job = None;
+        f.set_armed(true);
+        assert_eq!(f.fix_hist.len, 0);
+        let s0 = *f.stats();
+        f.events = [None; EVENTS];
+        let repeat = next_epoch(&f, 0, |_| {});
+        f.gnss_arrival(&repeat);
+        assert!(f.gps_job.is_none() && !f.started && f.fix_hist.len == 1);
+        assert_eq!(f.stats.gps_e1s, s0.gps_e1s + 1);
+        assert!(f.events().any(|e| e.src == code::GPS_N && e.ok == code::SCREENED));
+        let changed = next_epoch(&f, 1, |_| {});
+        f.gnss_arrival(&changed);
+        assert!(matches!(f.gps_job.map(|j| j.plan), Some(GpsPlan::Reset)));
+        assert_eq!(f.stats.gps_e1s, s0.gps_e1s + 1);
+        f.gps_job(f.gps_job.unwrap());
+        assert_eq!((f.stats.gps_resets, f.stats.gps_pos_fused), (s0.gps_resets + 1, s0.gps_pos_fused));
+    }
+
+    #[test]
+    fn velocity_ne_and_position_ne_are_one_flag_that_needs_the_yaw_aligned_and_not_the_heading_flag() {
+        let t = Tuning::DEFAULT;
+        let mut f = Eskf::new(&t).unwrap();
+        let mut w = World::new(&t);
+        w.v = [1.0, 0.0, 0.0];
+        w.fault = Fault::Gone(14_000_000, 22_000_000);
+        let (mut differ, mut on, mut off, mut on_without_heading) = (0u32, 0u32, 0u32, 0u32);
+        for _ in 0..36_000_000 / PERIOD_US {
+            let mut s = w.step();
+            if w.t_us() > 24_000_000 {
+                s.mag = None;
+            }
+            f.set_armed(w.t_us() >= 4_000_000);
+            let nav = f.update(&s);
+            differ += u32::from(nav.valid.velocity_ne != nav.valid.position_ne);
+            on += u32::from(nav.valid.position_ne);
+            off += u32::from(!nav.valid.position_ne);
+            on_without_heading += u32::from(nav.valid.position_ne && !nav.valid.heading && f.yaw_aligned);
+        }
+        println!("flag rows: differ {differ}, on {on}, off {off}, on without the heading flag {on_without_heading}");
+        assert_eq!(differ, 0);
+        assert!(on > 1_000 && off > 1_000 && on_without_heading > 1_000);
+    }
+
+    #[test]
+    fn a_sample_is_stale_only_when_its_time_is_older_than_now_minus_the_buffer_and_the_edge_itself_is_kept() {
+        let t = Tuning::DEFAULT;
+        let (mut f, mut w) = flying(&t, 10.0, [1.0, 0.0, 0.0]);
+        let buffer = t.nav_buffer_us;
+        let stale_after = |f: &mut Eskf, w: &mut World, put: &dyn Fn(&mut Sensors, u64)| {
+            let mut s = w.step();
+            s.baro = None;
+            s.mag = None;
+            s.gnss = None;
+            put(&mut s, w.t_us());
+            let before = f.stats.stale;
+            f.update(&s);
+            f.stats.stale - before
+        };
+        let baro = |s: &mut Sensors, now: u64, shift: u64| {
+            s.baro = Some(BaroSample { reading: BaroReading { pressure_pa: pressure_at(0.0), temperature_c: 15.0 }, t_us: now - buffer + t.nav_baro_delay_us - shift, seq: 0 });
+        };
+        assert_eq!(stale_after(&mut f, &mut w, &|s, now| baro(s, now, 0)), 0, "barometer: validity time exactly now - buffer");
+        assert_eq!(stale_after(&mut f, &mut w, &|s, now| baro(s, now, 1)), 1, "barometer: one microsecond older");
+        let m = w.clone_mag();
+        let mag = |s: &mut Sensors, now: u64, shift: u64| {
+            s.mag = Some(MagSample { t_us: now - buffer - shift, ..m });
+        };
+        assert_eq!(stale_after(&mut f, &mut w, &|s, now| mag(s, now, 0)), 0, "compass: sample time exactly now - buffer");
+        assert_eq!(stale_after(&mut f, &mut w, &|s, now| mag(s, now, 1)), 1, "compass: one microsecond older");
+        let mut r = w.last_fix.unwrap();
+        r.lat_e7 = r.lat_e7.map(|l| l + 1_000);
+        let gnss = |s: &mut Sensors, now: u64, shift: u64| {
+            s.gnss = Some(GnssSample { reading: r, t_us: now - buffer + t.nav_gps_delay_us - shift, seq: 0 });
+        };
+        let epochs = f.stats.gps_epochs;
+        assert_eq!(stale_after(&mut f, &mut w, &|s, now| gnss(s, now, 0)), 0, "GNSS: arrival time minus the delay exactly now - buffer");
+        assert_eq!(f.stats.gps_epochs, epochs + 1);
+        assert_eq!(stale_after(&mut f, &mut w, &|s, now| gnss(s, now, 1)), 1, "GNSS: one microsecond older");
+        assert_eq!(f.stats.gps_epochs, epochs + 1);
+    }
+
+    #[test]
+    fn the_one_heavy_job_of_a_step_is_propagation_then_gnss_then_barometer_then_compass() {
+        let (mut f, w) = flying(&Tuning::DEFAULT, 10.0, [0.0; 3]);
+        f.gps_job = Some(GpsJob { plan: GpsPlan::Reset, ne: [0.0; 2], sigma_ne: [1.0; 2], vel: None });
+        f.baro_job = Some(BaroJob { h_b: 0.0, stage: 0 });
+        f.mag_job = Some(w.clone_mag().reading.field_ut);
+        f.predict_due = true;
+        let queued = |f: &Eskf| (f.predict_due, f.gps_job.is_some(), f.baro_job.is_some(), f.mag_job.is_some());
+        assert_eq!(f.one_job(), 1);
+        assert_eq!(queued(&f), (false, true, true, true));
+        assert_eq!(f.one_job(), 1);
+        assert_eq!(queued(&f), (false, false, true, true));
+        while f.baro_job.is_some() {
+            assert_eq!(f.one_job(), 1);
+            assert!(f.mag_job.is_some());
+        }
+        assert_eq!(f.one_job(), 1);
+        assert_eq!(queued(&f), (false, false, false, false));
+        assert_eq!(f.one_job(), 0);
+    }
+
+    #[test]
+    fn the_veld_epoch_needs_a_velocity_and_takes_the_newest_s_entry_at_or_before_the_measurement_time_else_it_is_stale() {
+        let t = Tuning::DEFAULT;
+        let arrive = |t_m: u64, vel: Option<[i32; 3]>| {
+            let mut f = Eskf::with_gps_vd(&t).unwrap();
+            f.set_armed(true);
+            f.tilt_aligned = true;
+            for entry in [(1_000_000u64, 1.0f32), (1_010_000, 2.0), (1_020_000, 3.0)] {
+                f.vd_ring.push(entry);
+            }
+            let t_us = t_m + t.nav_gps_delay_us;
+            let mut first = fix(t_us - 200_000, Some(300), 3);
+            first.reading.vel_ned_mm_s = vel;
+            f.vd_arrival(&first);
+            let mut second = fix(t_us, Some(300), 3);
+            second.reading.lat_e7 = Some(ORIGIN.lat_e7 + 1);
+            second.reading.vel_ned_mm_s = vel;
+            f.vd_arrival(&second);
+            (f.vd_job, f.stats.gps_vd_stale)
+        };
+        let z = 500_f32 * 1e-3;
+        let vel = Some([0, 0, 500]);
+        assert_eq!(arrive(1_010_000, vel), (Some((z, 2.0)), 0), "an entry at exactly t_m is taken");
+        assert_eq!(arrive(1_009_999, vel), (Some((z, 1.0)), 0), "an entry after t_m is not");
+        assert_eq!(arrive(1_500_000, vel), (Some((z, 3.0)), 0), "the newest entry at or before t_m");
+        assert_eq!(arrive(999_999, vel), (None, 1), "no entry at or before t_m is stale");
+        assert_eq!(arrive(1_010_000, None), (None, 0), "an epoch without a velocity queues nothing");
+    }
+
+    #[test]
+    fn horizontal_aiding_and_the_ne_flags_hold_strictly_inside_the_aid_timeout_and_need_armed_and_started() {
+        let t = Tuning::DEFAULT;
+        let (mut f, _) = flying(&t, 10.0, [0.0; 3]);
+        f.latest_ok = true;
+        let h = f.horizon();
+        let at = |f: &mut Eskf, age: u64| {
+            f.last_pos_us = h - age;
+            (f.horizontal_aiding(), f.nav().valid.position_ne)
+        };
+        assert_eq!(at(&mut f, t.nav_aid_timeout_us - 1), (true, true));
+        assert_eq!(at(&mut f, t.nav_aid_timeout_us), (false, false));
+        assert_eq!(at(&mut f, 0), (true, true));
+        f.started = false;
+        assert_eq!((f.horizontal_aiding(), f.nav().valid.position_ne), (false, false));
+        f.started = true;
+        f.armed = false;
+        assert_eq!((f.horizontal_aiding(), f.nav().valid.position_ne), (false, false));
+    }
+
+    #[test]
+    fn yaw_set_turns_the_attitude_about_down_by_dpsi_and_gives_the_yaw_row_and_column_the_compass_variance() {
+        let t = Tuning::DEFAULT;
+        let (mut f, _) = flying(&t, 10.0, [0.0; 3]);
+        f.p[ATT + 2][ATT] = 0.01;
+        f.p[ATT][ATT + 2] = 0.01;
+        let (down_row, y0) = (rotation(&f.nom.q)[2], yaw_of(&f.nom.q));
+        f.yaw_set(0.4);
+        let after = rotation(&f.nom.q)[2];
+        assert!(down_row.iter().zip(after).all(|(a, b)| (a - b).abs() < 1e-6), "{down_row:?} {after:?}");
+        assert!(wrap((yaw_of(&f.nom.q) - y0) as f32 - 0.4).abs() < 1e-5);
+        let sm = t.nav_mag_heading_sigma_rad;
+        assert_eq!(f.p[ATT + 2][ATT + 2], sm * sm);
+        assert!((0..N).filter(|&j| j != ATT + 2).all(|j| f.p[ATT + 2][j] == 0.0 && f.p[j][ATT + 2] == 0.0));
+    }
+
+    #[test]
+    fn a_compass_sample_inside_the_fusion_period_is_skipped_once_aligned_and_one_at_its_end_queues_the_job() {
+        let t = Tuning::DEFAULT;
+        let (mut f, w) = flying(&t, 10.0, [0.0; 3]);
+        f.mag_job = None;
+        let field = w.clone_mag().reading.field_ut;
+        let wait = |t_us| MagWait { t_us, field_ut: field, expected: true };
+        f.next_mag_us = 5_000_000;
+        f.mag_due(wait(4_999_999));
+        assert!(f.mag_job.is_none() && f.next_mag_us == 5_000_000);
+        f.mag_due(wait(5_000_000));
+        assert!(f.mag_job.is_some());
+        assert_eq!(f.next_mag_us, 5_000_000 + t.nav_mag_fuse_us);
+        f.mag_job = None;
+        f.yaw_aligned = false;
+        f.mag_due(wait(1));
+        assert!(f.mag_job.is_some(), "before the yaw is aligned the period does not skip");
+    }
+
+    #[test]
+    fn the_no_aid_scalar_is_not_gated_where_the_gated_scalar_refuses_the_same_innovation() {
+        let (mut f, _) = flying(&Tuning::DEFAULT, 10.0, [0.0; 3]);
+        let (innov, var) = (1_000.0, 0.01);
+        assert!(!f.clone().fuse_unit(POS, innov, var).0);
+        let (noaid, p0) = (f.stats.noaid, f.nom.p[0]);
+        f.fuse_noaid(0, innov, var);
+        assert_eq!(f.stats.noaid, noaid + 1);
+        assert!(f.nom.p[0] - p0 > 100.0);
+    }
+
+    #[test]
+    fn reset_state_var_zeroes_the_row_and_the_column_of_one_state_and_sets_its_variance_and_touches_nothing_else() {
+        let mut f = Eskf::new(&Tuning::DEFAULT).unwrap();
+        f.p = [[1.0; N]; N];
+        f.reset_state_var(VEL + 1, 0.25);
+        for i in 0..N {
+            for j in 0..N {
+                let want = if i == VEL + 1 && j == VEL + 1 {
+                    0.25
+                } else if i == VEL + 1 || j == VEL + 1 {
+                    0.0
+                } else {
+                    1.0
+                };
+                assert_eq!(f.p[i][j], want, "P[{i}][{j}]");
+            }
+        }
+    }
+
+    #[test]
+    fn the_barometer_datum_is_the_isa_height_of_the_first_sample_after_the_tilt_alignment_and_is_set_once() {
+        let t = Tuning::DEFAULT;
+        let mut f = Eskf::new(&t).unwrap();
+        let mut w = World::new(&t);
+        w.v = [0.0, 0.0, -1.0];
+        let mut baros: Vec<(u64, f32)> = Vec::new();
+        let mut aligned_at = None;
+        for _ in 0..8_000_000 / PERIOD_US {
+            let s = w.step();
+            if let Some(b) = s.baro {
+                baros.push((b.t_us - t.nav_baro_delay_us, b.reading.pressure_pa));
+            }
+            f.update(&s);
+            if aligned_at.is_none() && f.tilt_aligned {
+                aligned_at = Some(f.horizon());
+            }
+        }
+        let h = aligned_at.expect("tilt aligned");
+        let first = baros.iter().position(|(tv, _)| *tv > h).unwrap();
+        assert!(first > 0);
+        assert_eq!(f.datum_m, Some(isa_height_m(baros[first].1)));
+        assert_ne!(isa_height_m(baros[first - 1].1), isa_height_m(baros[first].1));
+        assert!(isa_height_m(baros[baros.len() - 1].1) - isa_height_m(baros[first].1) > 1.0);
+    }
+
+    #[test]
+    fn the_veld_s_ring_takes_its_first_entry_at_the_first_sample_and_then_one_every_nav_predict_us() {
+        let t = Tuning::DEFAULT;
+        let mut f = Eskf::with_gps_vd(&t).unwrap();
+        let mut w = World::new(&t);
+        let s = w.step();
+        f.update(&s);
+        assert_eq!((f.vd_ring.len, f.vd_ring.get(0).0), (1, s.imu1.t_us));
+        run(&mut f, &mut w, 2.0, |_| false, |_, _, _| {});
+        assert_eq!(f.vd_ring.len, VD_RING);
+        for i in 1..f.vd_ring.len {
+            let gap = f.vd_ring.get(i).0 - f.vd_ring.get(i - 1).0;
+            assert!(gap >= t.nav_predict_us && gap < t.nav_predict_us + PERIOD_US, "gap {gap} us at {i}");
+        }
+    }
+
     #[test]
     fn p21_full_is_new_bit_for_bit() {
         let t = Tuning::DEFAULT;

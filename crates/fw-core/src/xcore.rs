@@ -91,6 +91,8 @@ impl<T: Copy> SeqlockWriter<'_, T> {
 const SLOT_MASK: u8 = 0b011;
 const FRESH: u8 = 0b100;
 
+const _: () = assert!(SLOT_MASK & FRESH == 0);
+
 pub struct TripleBuffer<T> {
     slots: [UnsafeCell<T>; 3],
     middle: AtomicU8,
@@ -262,6 +264,8 @@ const STAT_READ_ATTEMPTS: u32 = 32;
 
 #[repr(C, align(4))]
 struct Storage<const N: usize>([u8; N]);
+
+const _: () = assert!(core::mem::align_of::<Storage<1>>() >= core::mem::align_of::<u32>());
 
 pub struct LogRing<const N: usize> {
     storage: UnsafeCell<Storage<N>>,
@@ -890,6 +894,59 @@ mod tests {
         assert_eq!(reader.read(), (5, true));
         assert_eq!(reader.read(), (5, false));
     }
+
+    #[test]
+    fn seqlock_try_read_gives_up_while_a_write_is_open() {
+        let cell = Seqlock::new(3u32);
+        assert_eq!(cell.try_read(0), None, "no attempt, no value");
+        cell.seq.store(1, Ordering::Relaxed);
+        assert_eq!(cell.try_read(5), None, "an odd sequence is a write in progress");
+        cell.seq.store(2, Ordering::Relaxed);
+        assert_eq!(cell.try_read(1), Some(3));
+    }
+
+    #[test]
+    fn seqlock_sequence_wraps_past_u32_max_and_reads_stay_valid() {
+        let cell = Seqlock::new(0u32);
+        let mut writer = cell.take_writer().unwrap();
+        cell.seq.store(u32::MAX - 1, Ordering::Relaxed);
+        writer.write(9);
+        assert_eq!(cell.seq.load(Ordering::Relaxed), 0);
+        assert_eq!(cell.read(), 9);
+        writer.write(10);
+        assert_eq!(cell.seq.load(Ordering::Relaxed), 2);
+        assert_eq!(cell.try_read(1), Some(10));
+    }
+
+    #[test]
+    fn triple_buffer_reader_gets_the_latest_of_several_writes_and_a_stale_read_leaves_the_middle_alone() {
+        let buf = TripleBuffer::new(9u32);
+        let mut writer = buf.take_writer().unwrap();
+        let mut reader = buf.take_reader().unwrap();
+        assert_eq!(reader.read(), (9, false), "initial value, not fresh");
+        writer.write(1);
+        writer.write(2);
+        writer.write(3);
+        assert_eq!(reader.read(), (3, true), "only the latest of three writes");
+        let middle = buf.middle.load(Ordering::Relaxed);
+        assert_eq!(reader.read(), (3, false));
+        assert_eq!(buf.middle.load(Ordering::Relaxed), middle, "a stale read swaps nothing");
+        writer.write(4);
+        assert_eq!(reader.read(), (4, true));
+    }
+
+    #[test]
+    fn kick_with_no_bits_wakes_nobody_and_leaves_nothing_pending() {
+        let kick = Kick::new();
+        let (counter, waker) = counting_waker();
+        let mut cx = Context::from_waker(&waker);
+        let mut fut = pin!(kick.wait());
+        assert_eq!(fut.as_mut().poll(&mut cx), Poll::Pending);
+        kick.kick(0);
+        assert_eq!(counter.0.load(Ordering::SeqCst), 0);
+        assert_eq!(kick.take(), 0);
+        assert_eq!(fut.as_mut().poll(&mut cx), Poll::Pending);
+    }
 }
 
 #[cfg(test)]
@@ -1189,6 +1246,46 @@ mod log_ring_tests {
                 free_avg: 62
             }
         );
+    }
+
+    #[test]
+    fn take_stats_gives_up_for_this_call_while_the_producer_is_mid_write() {
+        let ring = LogRing::<64>::new();
+        let mut producer = ring.take_producer().unwrap();
+        let mut consumer = ring.take_consumer().unwrap();
+        assert!(producer.push(&[0; 10]));
+        let closed = ring.stats.seq.load(Ordering::Relaxed);
+        ring.stats.seq.store(closed | 1, Ordering::Relaxed);
+        assert_eq!(
+            consumer.take_stats(),
+            LogStats {
+                samples: 0,
+                free_min: 54,
+                free_max: 54,
+                free_avg: 54
+            }
+        );
+        ring.stats.seq.store(closed, Ordering::Relaxed);
+        assert_eq!(
+            consumer.take_stats(),
+            LogStats {
+                samples: 1,
+                free_min: 64,
+                free_max: 64,
+                free_avg: 64
+            }
+        );
+    }
+
+    #[test]
+    fn window_sum_is_wider_than_32_bits() {
+        let mut window = Window::empty(0);
+        for _ in 0..4 {
+            window.add(u32::MAX);
+        }
+        assert_eq!(window.samples, 4);
+        assert_eq!(window.sum, 4 * u64::from(u32::MAX));
+        assert_eq!((window.min, window.max), (u32::MAX, u32::MAX));
     }
 
     struct Model {

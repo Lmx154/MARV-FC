@@ -634,6 +634,17 @@ mod tests {
     }
 
     #[test]
+    fn window_sum_is_wider_than_32_bits() {
+        let mut window = Window::empty(0);
+        for _ in 0..4 {
+            window.add(u32::MAX);
+        }
+        assert_eq!(window.samples, 4);
+        assert_eq!(window.sum, 4 * u64::from(u32::MAX));
+        assert_eq!((window.min, window.max), (u32::MAX, u32::MAX));
+    }
+
+    #[test]
     fn a_bound_ring_hands_out_each_handle_once_and_carries_bytes_through() {
         static RING: ExtLogRing<64> = ExtLogRing::new();
 

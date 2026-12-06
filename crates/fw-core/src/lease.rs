@@ -7,6 +7,8 @@ pub struct LeaseGate {
     state: AtomicU32,
 }
 
+const _: () = assert!(core::mem::size_of::<LeaseGate>() == core::mem::size_of::<u32>());
+
 pub struct Lease<'a> {
     gate: &'a LeaseGate,
     _not_send: PhantomData<*const ()>,
@@ -88,6 +90,16 @@ impl Drop for Lease<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    trait AmbiguousIfSend<A> {
+        fn some_item() {}
+    }
+    impl<T: ?Sized> AmbiguousIfSend<()> for T {}
+    impl<T: ?Sized + Send> AmbiguousIfSend<u8> for T {}
+
+    const _: () = {
+        let _ = <Lease<'static> as AmbiguousIfSend<_>>::some_item;
+    };
 
     #[test]
     fn leases_count_and_drop() {
