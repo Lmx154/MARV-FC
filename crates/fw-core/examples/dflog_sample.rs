@@ -1,10 +1,3 @@
-//! Writes a small, complete sample log in the on-board format, to read back with `mavlogdump.py`.
-//!
-//! `cargo host-run`-style: `cargo run --target x86_64-unknown-linux-gnu -p fw-core --example
-//! dflog_sample -- /path/to/sample.BIN`. Contents: the header sequence, 25 PARM, 3 MSG, then 10 s
-//! of data at the design's rates (IMU 0 and 1 at 25 Hz each, BARO 50 Hz, MAG 100 Hz, GPS 1 Hz,
-//! BAT 10 Hz, RCIN 10 Hz, DEV 7 rows at 1 Hz, DSF 1 Hz), with `TimeUS` increasing.
-
 use fw_core::dflog::{
     Dev, Dsf, Gps, HEADER_SEQUENCE_LEN, encode_baro, encode_bat, encode_dev, encode_dsf,
     encode_gps, encode_imu, encode_mag, encode_msg, encode_parm, encode_rcin, gps_week_ms,
@@ -12,7 +5,6 @@ use fw_core::dflog::{
 };
 use std::io::Write;
 
-/// Appends the record that `f` encodes into a scratch buffer.
 fn push(file: &mut Vec<u8>, f: impl FnOnce(&mut [u8]) -> usize) -> usize {
     let mut b = [0u8; 128];
     let n = f(&mut b);
@@ -21,7 +13,6 @@ fn push(file: &mut Vec<u8>, f: impl FnOnce(&mut [u8]) -> usize) -> usize {
     n
 }
 
-/// Wave in [-1, 1] of period `period_us` (a triangle: no libm in the example either).
 fn tri(t_us: u64, period_us: u64) -> f32 {
     let p = (t_us % period_us) as f32 / period_us as f32;
     if p < 0.5 {

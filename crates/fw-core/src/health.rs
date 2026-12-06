@@ -1,100 +1,40 @@
-//! The per-device health state machine.
-//!
-//! One [`Health`] per device, stepped by the device's own task. It performs no I/O and reads no
-//! clock: the task passes each [`Event`] with the current time in milliseconds and carries out the
-//! [`Action`] that comes back, then feeds the result in as the next event.
-//!
-//! # Driving protocol
-//!
-//! 1. Create the machine with [`Health::new`]; it is in `Starting` and wants a start.
-//! 2. Call [`Health::step`] with [`Event::Tick`] to get the first action ([`Action::Start`]).
-//! 3. Carry the action out. For [`Action::WaitUntil`] sleep until the deadline, then step with
-//!    [`Event::Tick`]. For `Start`, `Reconfigure`, `Recover` and `Restart` run the operation and
-//!    step with its result event. [`Action::None`] means nothing is due (sampling goes on in `Ok` and
-//!    `Degraded`, an operation is in flight in the other states). [`Action::Park`] means no bus
-//!    traffic at all.
-//! 4. Any event may be fed at any time; the returned action is always the current instruction.
-//!    Results that do not match the operation in flight are ignored.
-//!
-//! # Time
-//!
-//! Time is `u64` milliseconds from any monotonic origin (the caller's boot clock). A `u64` does not
-//! wrap in practice, so a back-off deadline is a plain `now + wait` (saturating) and is compared
-//! with `>=`; there is no wrap-around to handle. Time that steps backwards only makes a wait
-//! longer, never shorter.
-//!
-//! # Not in this module
-//!
-//! The caller or the supervisor owns: the `stuck` flag (reported as Failed with error STUCK),
-//! discarding a timeout whose wait overlapped a flash save, the one-text-per-second rate limit and
-//! the sending of the texts (this module only reports the transitions), and the deadlines
-//! `T = max(3 P, 10 ms)`. They are inputs: the task raises [`Event::Error`] with
-//! [`ErrorKind::Timeout`] only for a timeout that counts.
-
-/// The health state of a device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
-    /// Not yet started, or retrying the start.
     Starting,
-    /// Running, error score 0.
     Ok,
-    /// Running with a non-zero error score.
     Degraded,
-    /// Being recovered (back-off, `recover`, `restart`).
     Recovering,
-    /// Given up; parked until RESTART or reboot.
     Failed,
-    /// Never started; parked until RESTART or reboot.
     Absent,
 }
 
-/// The kind of the last error, as in the dialect's error enum.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ErrorKind {
-    /// No error yet.
     #[default]
     None,
-    /// Bus error, checksum or decode error.
     Bus,
-    /// Deadline miss.
     Timeout,
-    /// The device answered with the wrong identity.
     IdMismatch,
-    /// `verify` found a register that differs from the configuration.
     ConfigMismatch,
-    /// Power-on reset seen.
     Por,
-    /// Stuck task (set by the supervisor, never by this machine).
     Stuck,
 }
 
-/// The numbers of the machine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
-    /// Score added per error event.
     pub error_weight: u8,
-    /// Score removed per good sample (floor 0).
     pub good_weight: u8,
-    /// Score at which Degraded becomes Recovering.
     pub threshold: u8,
-    /// Wait before start retry 1, 2, 3 (the last entry is reused for more retries).
     pub start_backoff_ms: [u32; 3],
-    /// Number of start retries; the failure of the last retry makes the device Absent.
     pub start_retries: u8,
-    /// Some: after the start retries the device is never Absent; the start is tried again every this many ms until it succeeds.
     pub start_forever_ms: Option<u32>,
-    /// Back-off before recovery attempt 1, 2, 3, 4 (the last entry is reused beyond four).
     pub recovery_backoff_ms: [u32; 4],
-    /// Recovery attempts per episode; a failed last attempt makes the device Failed.
     pub max_attempts: u8,
-    /// Entering Recovering this many times within the window makes the device Failed (below 2: off).
     pub flap_entries: u8,
-    /// The flap window in milliseconds.
     pub flap_window_ms: u32,
 }
 
 impl Limits {
-    /// The values of the design.
     pub const DESIGN: Limits = Limits {
         error_weight: 3,
         good_weight: 1,
@@ -115,106 +55,64 @@ impl Default for Limits {
     }
 }
 
-/// An input to the machine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event {
-    /// The start succeeded; the device answered its identity.
     StartOk,
-    /// The start failed; `identified` says whether the device answered its identity anyway.
     StartFailed {
-        /// The device answered its identity before the start failed.
         identified: bool,
     },
-    /// A good sample.
     Good,
-    /// An error event: deadline miss ([`ErrorKind::Timeout`]), bus, checksum or decode error ([`ErrorKind::Bus`]), wrong identity ([`ErrorKind::IdMismatch`]).
     Error(ErrorKind),
-    /// `verify` found a mismatch: an error event, and the task must reconfigure at once.
     VerifyMismatch,
-    /// A power-on reset of the device was seen.
     PowerOnReset,
-    /// The reconfigure after a `verify` mismatch finished.
     ReconfigureDone {
-        /// It succeeded.
         ok: bool,
     },
-    /// `recover()` finished.
     RecoverDone {
-        /// It succeeded.
         ok: bool,
     },
-    /// `restart()` finished.
     RestartDone {
-        /// It succeeded.
         ok: bool,
     },
-    /// A FIFO overflow or UART overrun: counted, never an error event.
     Overflow,
-    /// Time has passed (a wait may have ended).
     Tick,
-    /// The ground station's RESTART request: allowed in every state; behaves like boot.
     Restart,
 }
 
-/// What the device's task must do next.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
-    /// Nothing new.
     None,
-    /// Run the device's start (init, identity, configure).
     Start,
-    /// Rewrite the configuration after a `verify` mismatch.
     Reconfigure,
-    /// Call `recover()`.
     Recover,
-    /// Call `restart()`.
     Restart,
-    /// Wait until this time (ms), then step with [`Event::Tick`].
     WaitUntil(u64),
-    /// No bus traffic; nothing is retried automatically.
     Park,
 }
 
-/// A transition the supervisor reports (one text each; Ok/Degraded flapping has none).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Report {
-    /// Entered Recovering.
     EnteredRecovering,
-    /// Recovering -> Ok.
     Recovered,
-    /// Became Failed.
     Failed,
-    /// Became Absent.
     Absent,
 }
 
-/// The result of one [`Health::step`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Step {
-    /// What the task must do next.
     pub action: Action,
-    /// A transition that happened in this step, if one is to be reported.
     pub report: Option<Report>,
 }
 
-/// The counters and report data the machine owns (they feed the device's status row).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Counters {
-    /// Error events counted while Ok or Degraded.
     pub errors: u32,
-    /// Of those, deadline misses.
     pub timeouts: u32,
-    /// Recoveries completed (Recovering -> Ok).
     pub recoveries: u32,
-    /// Recovery attempts started in the current or last episode.
     pub attempts: u8,
-    /// `verify` mismatches repaired by a successful reconfigure.
     pub config_restored: u32,
-    /// FIFO overflows and UART overruns.
     pub overflows: u32,
-    /// Kind of the last error event (or power-on reset).
     pub last_error: ErrorKind,
-    /// The device answered its identity at least once this boot (sticky).
     pub present: bool,
 }
 
@@ -237,7 +135,6 @@ enum Phase {
 
 const FLAP_CAP: usize = 8;
 
-/// The health state machine of one device.
 #[derive(Clone, Debug)]
 pub struct Health {
     limits: Limits,
@@ -255,7 +152,6 @@ fn backoff(table: &[u32], index: usize) -> u64 {
 }
 
 impl Health {
-    /// A machine in `Starting` that wants a start (get it with a first [`Event::Tick`]).
     pub fn new(limits: Limits) -> Self {
         Health {
             limits,
@@ -269,27 +165,22 @@ impl Health {
         }
     }
 
-    /// The current state.
     pub fn state(&self) -> State {
         self.state
     }
 
-    /// The current error score.
     pub fn score(&self) -> u8 {
         self.score
     }
 
-    /// The counters and report data.
     pub fn counters(&self) -> &Counters {
         &self.counters
     }
 
-    /// The limits in use.
     pub fn limits(&self) -> &Limits {
         &self.limits
     }
 
-    /// Feed one event at time `now_ms`; returns the next action and any transition to report.
     pub fn step(&mut self, event: Event, now_ms: u64) -> Step {
         let report = self.apply(event, now_ms);
         let action = self.poll(now_ms);
@@ -556,7 +447,6 @@ mod tests {
             self.h.step(e, t)
         }
 
-        /// Boot to Ok at time `t`.
         fn boot(&mut self, t: u64) {
             assert_eq!(self.at(t, Event::Tick), quiet(Action::Start));
             assert_eq!(self.at(t, Event::StartOk), quiet(Action::None));
@@ -569,7 +459,6 @@ mod tests {
             r
         }
 
-        /// Run recovery attempts that all fail; `t` is the time of entry, each operation takes 10 ms.
         fn fail_all(&mut self, t: u64, attempts: usize) -> (std::vec::Vec<u64>, Step) {
             let mut issued = std::vec::Vec::new();
             let mut now = t;
@@ -746,7 +635,6 @@ mod tests {
         assert_eq!(r.h.counters().timeouts, 3);
     }
 
-    /// Feed `pattern` repeatedly for `periods` periods; true if Recovering was entered.
     fn reaches_recovering(pattern: &[Event], periods: usize) -> bool {
         let mut r = Rig::booted();
         let mut t = 1;
@@ -1161,7 +1049,6 @@ mod tests {
         assert_eq!(r.at(u64::MAX, Event::Tick), quiet(Action::Start));
     }
 
-
     struct Rng(u64);
 
     impl Rng {
@@ -1181,13 +1068,11 @@ mod tests {
 
     #[derive(Debug, PartialEq, Eq)]
     enum Violation {
-        /// I2.1
         TooManyAttempts {
             seq: u64,
             step: usize,
             recovers: u32,
         },
-        /// I2.2
         LeftParked {
             seq: u64,
             step: usize,
@@ -1290,7 +1175,6 @@ mod tests {
         ]
     }
 
-    /// Run `seqs` random sequences of `len` events through `limits` and check the design's invariants (against the design's numbers, not against `limits`).
     fn check(limits: Limits, seed: u64, seqs: u64, len: usize) -> Result<Coverage, Violation> {
         let d = Limits::DESIGN;
         let max_score = d.threshold - 1 + d.error_weight;

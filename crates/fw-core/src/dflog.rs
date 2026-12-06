@@ -1,71 +1,18 @@
-//! The on-board log format: ArduPilot DataFlash `.BIN` records.
-//!
-//! This module only turns plain values into bytes in a caller's buffer. It has no state, no file,
-//! no ring and no clock: every function writes exactly one record (or the whole header) at the
-//! start of `out` and returns the number of bytes written, or 0 when `out` is too small (nothing
-//! is written then; every record is longer than 0 bytes, so 0 is unambiguous).
-//!
-//! # Record layout
-//!
-//! `A3 95 <type> <payload>`, little-endian, fixed length per type. The payload is the columns of
-//! the type in order, each with the size of its format character:
-//!
-//! | Char | Size | Meaning                                                       |
-//! |------|------|---------------------------------------------------------------|
-//! | `B`  | 1    | `u8`                                                          |
-//! | `H`  | 2    | `u16`                                                         |
-//! | `h`  | 2    | `i16`                                                         |
-//! | `c`  | 2    | `i16`, value x 100 (readers divide by 100)                    |
-//! | `i`  | 4    | `i32`                                                         |
-//! | `I`  | 4    | `u32`                                                         |
-//! | `e`  | 4    | `i32`, value x 100 (readers divide by 100)                    |
-//! | `f`  | 4    | `f32`                                                         |
-//! | `L`  | 4    | `i32`, latitude or longitude in 1e-7 degree                   |
-//! | `Q`  | 8    | `u64`                                                         |
-//! | `n`  | 4    | `char[4]`, NUL padded                                         |
-//! | `N`  | 16   | `char[16]`, NUL padded                                        |
-//! | `Z`  | 64   | `char[64]`, NUL padded                                        |
-//!
-//! Text is copied up to its first NUL and truncated to the field size (a full field has no
-//! terminator), as ArduPilot's `strncpy` does. There is no `d` (the firmware has no 64-bit float).
-//!
-//! # The file
-//!
-//! [`write_header`] writes the FMT of FMT (type 128, length 89), then one FMT for every other
-//! type of [`TYPES`]; the start records and the data follow, in any order. Every data type has
-//! `TimeUS` (board microseconds, `Q`) as its first column. There is no FMTU, UNIT or MULT.
-//!
-//! The table [`TYPES`] is the single description of all types: the length of a record is computed
-//! from its format string when the table is built (a wrong format character is a compile error),
-//! so the length that goes into a FMT record and the length of the encoded record cannot differ
-//! (invariant Q3-I1).
-
 pub mod walk;
 
-/// First byte of every record.
 pub const HEAD1: u8 = 0xA3;
-/// Second byte of every record.
 pub const HEAD2: u8 = 0x95;
-/// Bytes of the record header: `HEAD1`, `HEAD2`, the type.
 pub const HEADER_LEN: usize = 3;
 
-/// Description of one record type: the data of its FMT record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RecordDef {
-    /// Type number (the third byte of every record of this type).
     pub type_id: u8,
-    /// Name, at most 4 bytes.
     pub name: &'static str,
-    /// One format character per column, at most 16.
     pub format: &'static str,
-    /// Column names separated by commas, at most 64 bytes.
     pub columns: &'static str,
-    /// Length of a whole record in bytes, header included.
     pub length: u8,
 }
 
-/// Size in bytes of the payload column that format character `c` describes; 0 for a character
-/// this module does not know.
 const fn char_size(c: u8) -> usize {
     match c {
         b'B' => 1,
@@ -78,8 +25,6 @@ const fn char_size(c: u8) -> usize {
     }
 }
 
-/// Length of a record with format string `format`: the header plus its columns, or 0 if a
-/// character is unknown.
 const fn record_len(format: &str) -> usize {
     let mut rest = format.as_bytes();
     let mut len = HEADER_LEN;
@@ -114,168 +59,112 @@ const fn def(
     }
 }
 
-/// Type number of the FMT record, as in ArduPilot.
 pub const ID_FMT: u8 = 128;
-/// Type number of PARM.
 pub const ID_PARM: u8 = 129;
-/// Type number of MSG.
 pub const ID_MSG: u8 = 130;
-/// Type number of IMU.
 pub const ID_IMU: u8 = 131;
-/// Type number of BARO.
 pub const ID_BARO: u8 = 132;
-/// Type number of MAG.
 pub const ID_MAG: u8 = 133;
-/// Type number of GPS.
 pub const ID_GPS: u8 = 134;
-/// Type number of BAT.
 pub const ID_BAT: u8 = 135;
-/// Type number of RCIN.
 pub const ID_RCIN: u8 = 136;
-/// Type number of DEV.
 pub const ID_DEV: u8 = 137;
-/// Type number of DSF.
 pub const ID_DSF: u8 = 138;
-/// Type number of NAV (flight step).
 pub const ID_NAV: u8 = 139;
-/// Type number of SETP (flight step).
 pub const ID_SETP: u8 = 140;
-/// Type number of DMD (flight step).
 pub const ID_DMD: u8 = 141;
-/// Type number of MOT (flight step).
 pub const ID_MOT: u8 = 142;
-/// Type number of ESC (ESC telemetry, by DShot line).
 pub const ID_ESC: u8 = 143;
-/// Type number of RCS (one stick report the flight step consumed).
 pub const ID_RCS: u8 = 144;
-/// Type number of FDS (the flight ring's statistics).
 pub const ID_FDS: u8 = 145;
-/// Type number of GPA (the accuracy of a GNSS sample).
 pub const ID_GPA: u8 = 146;
-/// Type number of NKF1 (an estimator's state; decision-nav-eskf-20261120, 8c).
 pub const ID_NKF1: u8 = 147;
-/// Type number of NKF2 (an estimator's biases and sigmas).
 pub const ID_NKF2: u8 = 148;
-/// Type number of NKI (one scalar fusion or reset of an estimator).
 pub const ID_NKI: u8 = 149;
-/// Type number of MODE (the selected and the effective flight mode; decision-nav-eskf-20261120, 8c, F6).
 pub const ID_MODE: u8 = 150;
-/// Type number of SPN (the altitude setpoint; decision-nav-eskf-20261120, 8c, F1).
 pub const ID_SPN: u8 = 151;
-/// Type number of GPV (the velocity of a GNSS sample).
 pub const ID_GPV: u8 = 152;
-/// Type number of PPS (a whole-second fix paired with its PPS edge: latency measurement).
 pub const ID_PPS: u8 = 153;
-/// Type number of PIDT (the rate loop's target and P, I, D terms per axis; decision-rpm-notch-20261123, 1B).
 pub const ID_PIDT: u8 = 154;
-/// Type number of NTCH (the rate the loop used, the four rotor frequencies and the notch switch).
 pub const ID_NTCH: u8 = 155;
-// 156 was GDN: retired, never reused.
-/// Type number of BFS (a battery level reached; Amendment BATT).
 pub const ID_BFS: u8 = 157;
-/// Type number of RCL (the RC port's counters).
 pub const ID_RCL: u8 = 158;
-/// Type number of LRN (the shadow motor learner, about 10 Hz armed; perf-learn M3).
 pub const ID_LRN: u8 = 159;
-/// Type number of LRNM (the shadow motor learner's map, at each disarm).
 pub const ID_LRNM: u8 = 160;
 
-/// FMT: describes a type (89 bytes).
 pub const FMT: RecordDef = def(ID_FMT, "FMT", "BBnNZ", "Type,Length,Name,Format,Columns");
-/// PARM: one parameter, its value and its default.
 pub const PARM: RecordDef = def(ID_PARM, "PARM", "QNff", "TimeUS,Name,Value,Default");
-/// MSG: one status text.
 pub const MSG: RecordDef = def(ID_MSG, "MSG", "QZ", "TimeUS,Message");
-/// IMU: one sample of one IMU (rad/s, m/s^2, degC).
 pub const IMU: RecordDef = def(
     ID_IMU,
     "IMU",
     "QBfffffff",
     "TimeUS,I,GyrX,GyrY,GyrZ,AccX,AccY,AccZ,T",
 );
-/// BARO: pressure (Pa) and temperature (centi-degC, shown as degC).
 pub const BARO: RecordDef = def(ID_BARO, "BARO", "QBfc", "TimeUS,I,Press,Temp");
-/// MAG: field in milligauss (microtesla x 10).
 pub const MAG: RecordDef = def(ID_MAG, "MAG", "QBhhh", "TimeUS,I,MagX,MagY,MagZ");
-/// GPS: one fix.
 pub const GPS: RecordDef = def(
     ID_GPS,
     "GPS",
     "QBBIHBcLLeff",
     "TimeUS,I,Status,GMS,GWk,NSats,HDop,Lat,Lng,Alt,Spd,GCrs",
 );
-/// BAT: battery voltage (V) and current (A).
 pub const BAT: RecordDef = def(ID_BAT, "BAT", "QBff", "TimeUS,Inst,Volt,Curr");
-/// RCIN: 14 receiver channels (us).
 pub const RCIN: RecordDef = def(
     ID_RCIN,
     "RCIN",
     "QHHHHHHHHHHHHHH",
     "TimeUS,C1,C2,C3,C4,C5,C6,C7,C8,C9,C10,C11,C12,C13,C14",
 );
-/// DEV: one row of the device status table.
 pub const DEV: RecordDef = def(
     ID_DEV,
     "DEV",
     "QBBBIIIHHH",
     "TimeUS,Id,State,Err,Smp,Errs,TOs,Rec,Att,Ovf",
 );
-/// DSF: the logger's own statistics.
 pub const DSF: RecordDef = def(ID_DSF, "DSF", "QIHIIII", "TimeUS,Dp,Blk,Bytes,FMn,FMx,FAv");
-/// NAV: the estimate of one flight step: attitude quaternion (w, x, y, z), body rates (rad/s), valid bits.
 pub const NAV: RecordDef = def(
     ID_NAV,
     "NAV",
     "QfffffffB",
     "TimeUS,Q1,Q2,Q3,Q4,GX,GY,GZ,Vld",
 );
-/// SETP: the setpoint of one flight step: kind, attitude quaternion, rates (rad/s), thrust (N).
 pub const SETP: RecordDef = def(
     ID_SETP,
     "SETP",
     "QBffffffff",
     "TimeUS,K,Q1,Q2,Q3,Q4,RX,RY,RZ,Thr",
 );
-/// DMD: the controller's demand of one flight step: accepted, thrust (N), torques (N.m), saturation bits.
 pub const DMD: RecordDef = def(ID_DMD, "DMD", "QBffffB", "TimeUS,Ok,Thr,TX,TY,TZ,Sat");
-/// MOT: armed, mode, the allocator's levels and the gate's command (0 = Stop), by DShot line.
 pub const MOT: RecordDef = def(
     ID_MOT,
     "MOT",
     "QBBHHHHHHHH",
     "TimeUS,Arm,Mode,A0,A1,A2,A3,C0,C1,C2,C3",
 );
-/// ESC: raw eRPM, volts (centivolts) and temperature (degC) by DShot line, and flag bits (bit i: line i captured an eRPM since the previous ESC record; bit 4: this exchange sent the flight throttles).
 pub const ESC: RecordDef = def(
     ID_ESC,
     "ESC",
     "QIIIIccccBBBBB",
     "TimeUS,E0,E1,E2,E3,V0,V1,V2,V3,T0,T1,T2,T3,Fl",
 );
-/// RCS: one stick report (roll, pitch, throttle, yaw) and the arm switch; `TimeUS` is the report's own time.
 pub const RCS: RecordDef = def(ID_RCS, "RCS", "QffffB", "TimeUS,R,P,T,Y,Arm");
-/// FDS: the flight ring's statistics: records dropped since the log opened, smallest free space.
 pub const FDS: RecordDef = def(ID_FDS, "FDS", "QII", "TimeUS,Dp,FMn");
-/// GPA: the accuracy of one GNSS sample (`TimeUS` is the sample's, as in its GPS record): vertical DOP, horizontal and vertical accuracy in metres, milliseconds since the previous sample.
 pub const GPA: RecordDef = def(ID_GPA, "GPA", "QBcffH", "TimeUS,I,VDop,HAcc,VAcc,Delta");
-/// GPV: the velocity of one GNSS sample from the receiver's NAV-PVT (`TimeUS` is the sample's, as in its GPS record): velocity north, east and down (mm/s, down positive), the NAV-PVT's iTOW (GPS time of week, ms), ground speed gSpeed (mm/s) and heading headMot (0.01 degree).
 pub const GPV: RecordDef = def(
     ID_GPV,
     "GPV",
     "QBiiiIIH",
     "TimeUS,I,VelN,VelE,VelD,GMS,Spd,Hdg",
 );
-/// PPS: one whole-second GNSS fix paired with the PPS edge of its second (`TimeUS` is the fix's sample time, as in GPV): the edge's board time (us), the latency from the edge to `TimeUS` (us), the PPS edges counted and the unpaired ones counted since boot.
 pub const PPS: RecordDef = def(ID_PPS, "PPS", "QQiII", "TimeUS,Edge,Dly,N,Unp");
 
-/// PIDT: the rate loop of one flight step: per axis X, Y, Z the rate target (rad/s) and the P, I and D torques (N.m).
 pub const PIDT: RecordDef = def(
     ID_PIDT,
     "PIDT",
     "Qffffffffffff",
     "TimeUS,TarX,PX,IX,DX,TarY,PY,IY,DY,TarZ,PZ,IZ,DZ",
 );
-/// NTCH: the rate the loop used (rad/s, after the notch) per axis, the rotor frequency f1 (Hz) by DShot line (0: no valid eRPM) and whether the notch is on.
 pub const NTCH: RecordDef = def(
     ID_NTCH,
     "NTCH",
@@ -283,21 +172,14 @@ pub const NTCH: RecordDef = def(
     "TimeUS,GX,GY,GZ,F0,F1,F2,F3,On",
 );
 
-/// BFS: the low-battery monitor reached a level (Amendment BATT): the level (1 LOW, 2 CRITICAL), the critical action (`BATT_FS_CRT_ACT`: 0 warn, 1 descend), the pack voltage (V) and `BATT_CELLS`.
 pub const BFS: RecordDef = def(ID_BFS, "BFS", "QBBfB", "TimeUS,Level,Act,Volt,Cells");
-/// RCL: the RC port's counters while its link is up, once per second: mode (1 CRSF, 2 MAVLink), stick, CRSF link and RADIO_STATUS reports, bytes received, CRC errors, garbage bytes, UART errors, ms since the last ground-station HEARTBEAT (u32::MAX: none).
 pub const RCL: RecordDef = def(ID_RCL, "RCL", "QBIIIIIIII", "TimeUS,Mode,Stk,Lnk,Rad,Rx,Crc,Gar,Uer,Hb");
-/// LRN: the shadow motor learner by DShot line: the predicted (before its update) and measured speed of the latest
-/// learned sample (rad/s, 0 before the first), the highest covered level (-1: none), the plateau flags (bit i: line i),
-/// the shadow K_F (N/(rad/s)^2) and the pack voltage it used (V, 0: paused, stale or invalid).
 pub const LRN: RecordDef = def(
     ID_LRN,
     "LRN",
     "QffffffffhhhhBff",
     "TimeUS,P0,P1,P2,P3,M0,M1,M2,M3,T0,T1,T2,T3,Pl,KF,V",
 );
-/// LRNM: part of one line's learned map: line `M`, first knot `K` (level K x 125), then for six knots the map theta
-/// (rad/s per volt) and the weight (samples, rounded, saturating); knots past the 17th are 0.
 pub const LRNM: RecordDef = def(
     ID_LRNM,
     "LRNM",
@@ -305,26 +187,21 @@ pub const LRNM: RecordDef = def(
     "TimeUS,M,K,T0,W0,T1,W1,T2,W2,T3,W3,T4,W4,T5,W5",
 );
 
-/// NKF1: an estimator's state (decision-nav-eskf-20261120, 8c, B5): instance (0 the steering estimator, 1 the shadow), attitude quaternion, velocity and position NED (m/s, m), valid bits as NAV's.
 pub const NKF1: RecordDef = def(
     ID_NKF1,
     "NKF1",
     "QBffffffffffB",
     "TimeUS,I,Q1,Q2,Q3,Q4,VN,VE,VD,PN,PE,PD,Vld",
 );
-/// NKF2: an estimator's gyro bias (rad/s) and accelerometer bias (m/s^2), and the sigmas of tilt, heading (rad), velocity NE and D (m/s), position NE and D (m); `TimeUS` as NKF1's.
 pub const NKF2: RecordDef = def(
     ID_NKF2,
     "NKF2",
     "QBffffffffffff",
     "TimeUS,I,GBX,GBY,GBZ,ABX,ABY,ABZ,STlt,SHdg,SVne,SVd,SPne,SPd",
 );
-/// NKI: one scalar fusion or reset of an estimator: source, innovation (or the applied change), its variance (or the new variance), outcome (codes: decision-nav-eskf-20261120, 8c, B5, C8); `TimeUS` as NKF1's.
 pub const NKI: RecordDef = def(ID_NKI, "NKI", "QBBffB", "TimeUS,I,Src,Inn,Var,Ok");
 
-/// MODE: the flight mode the pilot selected and the one in effect, written at the first step and at every change of either.
 pub const MODE: RecordDef = def(ID_MODE, "MODE", "QBB", "TimeUS,Sel,Eff");
-/// SPN: the altitude-hold setpoint of one flight step: position NED (m), velocity NED (m/s) and heading (rad).
 pub const SPN: RecordDef = def(
     ID_SPN,
     "SPN",
@@ -332,26 +209,21 @@ pub const SPN: RecordDef = def(
     "TimeUS,PN,PE,PD,VN,VE,VD,Hdg",
 );
 
-/// Every record type of the file, FMT first, in the order of the header.
 pub const TYPES: [RecordDef; 32] = [
     FMT, PARM, MSG, IMU, BARO, MAG, GPS, BAT, RCIN, DEV, DSF, NAV, SETP, DMD, MOT, ESC, RCS, FDS,
     GPA, GPV, NKF1, NKF2, NKI, MODE, SPN, PPS, PIDT, NTCH, BFS, RCL, LRN, LRNM,
 ];
 
-/// Size of the header sequence: the FMT of FMT and one FMT for each other type.
 pub const HEADER_SEQUENCE_LEN: usize = TYPES.len() * FMT.length as usize;
 
-/// The flight-step types (decision-first-pair-wiring-20261119, A6), the ones `encode_step` writes.
 pub const FLIGHT_TYPES: [RecordDef; 6] = [NAV, SETP, DMD, MOT, PIDT, NTCH];
 
-/// Writes one record into the start of a buffer.
 struct Writer<'a> {
     buf: &'a mut [u8],
     pos: usize,
 }
 
 impl<'a> Writer<'a> {
-    /// Starts a record of type `def`: `None` (nothing written) if `buf` is shorter than the record.
     fn start(buf: &'a mut [u8], def: &RecordDef) -> Option<Self> {
         if buf.len() < usize::from(def.length) {
             return None;
@@ -396,7 +268,6 @@ impl<'a> Writer<'a> {
         self.bytes(&v.to_le_bytes());
     }
 
-    /// A text field of `size` bytes: `text` up to its first NUL, truncated, then NUL padding.
     fn text(&mut self, text: &[u8], size: usize) {
         let mut ended = false;
         for i in 0..size {
@@ -411,7 +282,6 @@ impl<'a> Writer<'a> {
     }
 }
 
-/// Writes the FMT record that describes `def` (89 bytes). Returns 89, or 0 if `out` is shorter.
 pub fn fmt_record(def: &RecordDef, out: &mut [u8]) -> usize {
     let Some(mut w) = Writer::start(out, &FMT) else {
         return 0;
@@ -424,7 +294,6 @@ pub fn fmt_record(def: &RecordDef, out: &mut [u8]) -> usize {
     w.pos
 }
 
-/// Writes the header sequence: the FMT of FMT, then one FMT for each other type of [`TYPES`].
 pub fn write_header(out: &mut [u8]) -> usize {
     if out.len() < HEADER_SEQUENCE_LEN {
         return 0;
@@ -439,8 +308,6 @@ pub fn write_header(out: &mut [u8]) -> usize {
     at
 }
 
-/// PARM: parameter `name` (at most 16 bytes) with its `value` (an I32 parameter as `f32`) and
-/// `default`. 35 bytes.
 pub fn encode_parm(out: &mut [u8], time_us: u64, name: &[u8], value: f32, default: f32) -> usize {
     let Some(mut w) = Writer::start(out, &PARM) else {
         return 0;
@@ -452,7 +319,6 @@ pub fn encode_parm(out: &mut [u8], time_us: u64, name: &[u8], value: f32, defaul
     w.pos
 }
 
-/// MSG: one status text, truncated to 64 bytes. 75 bytes.
 pub fn encode_msg(out: &mut [u8], time_us: u64, text: &[u8]) -> usize {
     let Some(mut w) = Writer::start(out, &MSG) else {
         return 0;
@@ -462,7 +328,6 @@ pub fn encode_msg(out: &mut [u8], time_us: u64, text: &[u8]) -> usize {
     w.pos
 }
 
-/// IMU: instance `inst` (0 or 1), angular rate in rad/s, acceleration in m/s^2, temperature in degC.
 pub fn encode_imu(
     out: &mut [u8],
     time_us: u64,
@@ -483,7 +348,6 @@ pub fn encode_imu(
     w.pos
 }
 
-/// `v` x 100 rounded to the nearest integer (halves away from zero), saturating; NaN gives 0.
 fn centi(v: f32) -> i32 {
     let scaled = v * 100.0;
     (if scaled < 0.0 {
@@ -493,8 +357,6 @@ fn centi(v: f32) -> i32 {
     }) as i32
 }
 
-/// BARO: instance `inst`, pressure in Pa, temperature in degC (stored as an `i16` of centi-degC,
-/// saturating). 18 bytes.
 pub fn encode_baro(out: &mut [u8], time_us: u64, inst: u8, press_pa: f32, temp_c: f32) -> usize {
     let Some(mut w) = Writer::start(out, &BARO) else {
         return 0;
@@ -507,7 +369,6 @@ pub fn encode_baro(out: &mut [u8], time_us: u64, inst: u8, press_pa: f32, temp_c
     w.pos
 }
 
-/// MAG: instance `inst`, field in milligauss (microtesla x 10). 18 bytes.
 pub fn encode_mag(out: &mut [u8], time_us: u64, inst: u8, field_mgauss: [i16; 3]) -> usize {
     let Some(mut w) = Writer::start(out, &MAG) else {
         return 0;
@@ -520,34 +381,21 @@ pub fn encode_mag(out: &mut [u8], time_us: u64, inst: u8, field_mgauss: [i16; 3]
     w.pos
 }
 
-/// The values of one GPS record.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Gps {
-    /// Receiver instance.
     pub inst: u8,
-    /// 0 none, 1 no fix, 2 2D, 3 3D.
     pub status: u8,
-    /// Milliseconds of the GPS week (see [`gps_week_ms`]); 0 before a time is known.
     pub gms: u32,
-    /// GPS week; 0 before a time is known.
     pub gwk: u16,
-    /// Satellites used.
     pub nsats: u8,
-    /// Horizontal DOP x 100 (the column shows DOP; values over 327.67 saturate).
     pub hdop_x100: u16,
-    /// Latitude in 1e-7 degree.
     pub lat_e7: i32,
-    /// Longitude in 1e-7 degree.
     pub lng_e7: i32,
-    /// Altitude above mean sea level in centimetres (the column shows metres).
     pub alt_cm: i32,
-    /// Ground speed in m/s.
     pub speed_m_s: f32,
-    /// Course over ground in degrees.
     pub course_deg: f32,
 }
 
-/// GPS: one fix. 42 bytes.
 pub fn encode_gps(out: &mut [u8], time_us: u64, g: &Gps) -> usize {
     let Some(mut w) = Writer::start(out, &GPS) else {
         return 0;
@@ -567,7 +415,6 @@ pub fn encode_gps(out: &mut [u8], time_us: u64, g: &Gps) -> usize {
     w.pos
 }
 
-/// BAT: instance `inst`, voltage in V, current in A. 20 bytes.
 pub fn encode_bat(out: &mut [u8], time_us: u64, inst: u8, volt: f32, curr: f32) -> usize {
     let Some(mut w) = Writer::start(out, &BAT) else {
         return 0;
@@ -579,7 +426,6 @@ pub fn encode_bat(out: &mut [u8], time_us: u64, inst: u8, volt: f32, curr: f32) 
     w.pos
 }
 
-/// RCIN: the 14 channels in microseconds. 39 bytes.
 pub fn encode_rcin(out: &mut [u8], time_us: u64, channels_us: &[u16; 14]) -> usize {
     let Some(mut w) = Writer::start(out, &RCIN) else {
         return 0;
@@ -591,30 +437,19 @@ pub fn encode_rcin(out: &mut [u8], time_us: u64, channels_us: &[u16; 14]) -> usi
     w.pos
 }
 
-/// The values of one DEV record (one row of the device status table).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Dev {
-    /// Row id.
     pub id: u8,
-    /// Health state.
     pub state: u8,
-    /// Error code.
     pub err: u8,
-    /// Samples.
     pub samples: u32,
-    /// Errors.
     pub errors: u32,
-    /// Time-outs.
     pub timeouts: u32,
-    /// Recoveries.
     pub recoveries: u16,
-    /// Attempts.
     pub attempts: u16,
-    /// Overflows.
     pub overflows: u16,
 }
 
-/// DEV: one device status row. 32 bytes.
 pub fn encode_dev(out: &mut [u8], time_us: u64, d: &Dev) -> usize {
     let Some(mut w) = Writer::start(out, &DEV) else {
         return 0;
@@ -632,24 +467,16 @@ pub fn encode_dev(out: &mut [u8], time_us: u64, d: &Dev) -> usize {
     w.pos
 }
 
-/// The values of one DSF record (the logger's statistics).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Dsf {
-    /// Records dropped since the log began.
     pub dropped: u32,
-    /// 512-byte blocks written; only the low 16 bits are stored (ArduPilot's `uint16_t`).
     pub blocks: u32,
-    /// Bytes written.
     pub bytes: u32,
-    /// Smallest free space of the ring over the last second.
     pub free_min: u32,
-    /// Largest free space of the ring over the last second.
     pub free_max: u32,
-    /// Mean free space of the ring over the last second.
     pub free_avg: u32,
 }
 
-/// DSF: the logger's statistics. 33 bytes.
 pub fn encode_dsf(out: &mut [u8], time_us: u64, d: &Dsf) -> usize {
     let Some(mut w) = Writer::start(out, &DSF) else {
         return 0;
@@ -664,7 +491,6 @@ pub fn encode_dsf(out: &mut [u8], time_us: u64, d: &Dsf) -> usize {
     w.pos
 }
 
-/// NAV: attitude quaternion (w, x, y, z), body rates in rad/s, valid bits. 40 bytes.
 pub fn encode_nav(
     out: &mut [u8],
     time_us: u64,
@@ -683,7 +509,6 @@ pub fn encode_nav(
     w.pos
 }
 
-/// SETP: setpoint kind, attitude quaternion, rates in rad/s, thrust in N. 44 bytes.
 pub fn encode_setp(
     out: &mut [u8],
     time_us: u64,
@@ -704,7 +529,6 @@ pub fn encode_setp(
     w.pos
 }
 
-/// DMD: demand accepted, thrust in N, torques in N.m, saturation bits. 29 bytes.
 pub fn encode_dmd(
     out: &mut [u8],
     time_us: u64,
@@ -726,8 +550,6 @@ pub fn encode_dmd(
     w.pos
 }
 
-/// MOT: armed, mode number, the allocator's levels and the gate's command levels (0 = Stop), by
-/// DShot line. 29 bytes.
 pub fn encode_mot(
     out: &mut [u8],
     time_us: u64,
@@ -748,7 +570,6 @@ pub fn encode_mot(
     w.pos
 }
 
-/// PIDT: per axis X, Y, Z the rate target (rad/s) and the P, I and D torques (N.m). 59 bytes.
 pub fn encode_pidt(
     out: &mut [u8],
     time_us: u64,
@@ -769,7 +590,6 @@ pub fn encode_pidt(
     w.pos
 }
 
-/// NTCH: the rate the loop used (rad/s) per axis, the rotor frequency f1 (Hz) by DShot line (0: no valid eRPM) and the notch switch.
 pub fn encode_ntch(
     out: &mut [u8],
     time_us: u64,
@@ -788,8 +608,6 @@ pub fn encode_ntch(
     w.pos
 }
 
-
-/// ESC: raw eRPM, volts in centivolts, temperature in degC, by DShot line, and the flag bits (bit i: line i captured an eRPM since the previous ESC record; bit 4: this exchange sent the flight throttles).
 pub fn encode_esc(
     out: &mut [u8],
     time_us: u64,
@@ -815,8 +633,6 @@ pub fn encode_esc(
     w.pos
 }
 
-/// RCS: one stick report, roll, pitch, throttle, yaw, and the arm switch. `time_us` is the
-/// report's own time. 28 bytes.
 pub fn encode_rcs(out: &mut [u8], time_us: u64, sticks: [f32; 4], armed: bool) -> usize {
     let Some(mut w) = Writer::start(out, &RCS) else {
         return 0;
@@ -829,7 +645,6 @@ pub fn encode_rcs(out: &mut [u8], time_us: u64, sticks: [f32; 4], armed: bool) -
     w.pos
 }
 
-/// FDS: flight-ring records dropped since the log opened, and the ring's smallest free space. 19 bytes.
 pub fn encode_fds(out: &mut [u8], time_us: u64, dropped: u32, free_min: u32) -> usize {
     let Some(mut w) = Writer::start(out, &FDS) else {
         return 0;
@@ -840,7 +655,6 @@ pub fn encode_fds(out: &mut [u8], time_us: u64, dropped: u32, free_min: u32) -> 
     w.pos
 }
 
-/// GPA: the accuracy of one GNSS sample, instance 0.
 pub fn encode_gpa(
     out: &mut [u8],
     time_us: u64,
@@ -870,7 +684,6 @@ pub fn encode_gpa(
     w.pos
 }
 
-/// GPV: the velocity of one GNSS sample, instance 0: north, east, down in mm/s, the GPS time of week in ms (0 when not known), ground speed in mm/s (`u32::MAX` when unknown) and heading in 0.01 degree (`u16::MAX` when unknown), all from the epoch's NAV-PVT.
 pub fn encode_gpv(
     out: &mut [u8],
     time_us: u64,
@@ -893,30 +706,19 @@ pub fn encode_gpv(
     w.pos
 }
 
-/// The values of one RCL record.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Rcl {
-    /// 1 CRSF, 2 MAVLink.
     pub mode: u8,
-    /// Stick reports produced.
     pub sticks: u32,
-    /// CRSF link statistics reports produced.
     pub link_reports: u32,
-    /// RADIO_STATUS reports produced.
     pub radio_reports: u32,
-    /// Bytes received by the UART.
     pub rx_bytes: u32,
-    /// CRSF CRC plus MAVLink checksum errors.
     pub crc_errors: u32,
-    /// Bytes thrown away outside any frame.
     pub garbage_bytes: u32,
-    /// UART errors of every kind.
     pub uart_errors: u32,
-    /// Ms since the last ground-station HEARTBEAT, `u32::MAX` when none was heard.
     pub heartbeat_age_ms: u32,
 }
 
-/// RCL: the RC port's counters. 44 bytes.
 pub fn encode_rcl(out: &mut [u8], time_us: u64, d: &Rcl) -> usize {
     let Some(mut w) = Writer::start(out, &RCL) else {
         return 0;
@@ -934,8 +736,6 @@ pub fn encode_rcl(out: &mut [u8], time_us: u64, d: &Rcl) -> usize {
     w.pos
 }
 
-/// LRN: by line the predicted and measured speed of the latest learned sample (rad/s), the highest covered level (-1:
-/// none), the plateau bits, the shadow K_F and the pack voltage used (0: paused). 60 bytes.
 #[allow(clippy::too_many_arguments, reason = "one argument per field of the record")]
 pub fn encode_lrn(
     out: &mut [u8],
@@ -963,7 +763,6 @@ pub fn encode_lrn(
     w.pos
 }
 
-/// LRNM: line `motor`, first knot `knot`, six knots' theta (rad/s per volt) and weight (samples). 49 bytes.
 pub fn encode_lrnm(out: &mut [u8], time_us: u64, motor: u8, knot: u8, theta: [f32; 6], weight: [u16; 6]) -> usize {
     let Some(mut w) = Writer::start(out, &LRNM) else {
         return 0;
@@ -978,7 +777,6 @@ pub fn encode_lrnm(out: &mut [u8], time_us: u64, motor: u8, knot: u8, theta: [f3
     w.pos
 }
 
-/// PPS: the edge's board time, the latency in us, the edge count and the unpaired count. 31 bytes.
 pub fn encode_pps(out: &mut [u8], time_us: u64, edge_us: u64, latency_us: i32, pulses: u32, unpaired: u32) -> usize {
     let Some(mut w) = Writer::start(out, &PPS) else {
         return 0;
@@ -991,7 +789,6 @@ pub fn encode_pps(out: &mut [u8], time_us: u64, edge_us: u64, latency_us: i32, p
     w.pos
 }
 
-/// NKF1: instance, attitude quaternion (w, x, y, z), velocity and position NED, valid bits. 53 bytes.
 pub fn encode_nkf1(
     out: &mut [u8],
     time_us: u64,
@@ -1013,7 +810,6 @@ pub fn encode_nkf1(
     w.pos
 }
 
-/// NKF2: instance, gyro bias, accelerometer bias, then the sigmas tilt, heading, velocity NE, velocity D, position NE, position D.
 pub fn encode_nkf2(
     out: &mut [u8],
     time_us: u64,
@@ -1033,7 +829,6 @@ pub fn encode_nkf2(
     w.pos
 }
 
-/// NKI: instance, source code, innovation, variance, outcome code. 22 bytes.
 pub fn encode_nki(
     out: &mut [u8],
     time_us: u64,
@@ -1055,7 +850,6 @@ pub fn encode_nki(
     w.pos
 }
 
-/// MODE: the selected and the effective mode, codes 0 to 3. 13 bytes.
 pub fn encode_mode(out: &mut [u8], time_us: u64, selected: u8, effective: u8) -> usize {
     let Some(mut w) = Writer::start(out, &MODE) else {
         return 0;
@@ -1066,7 +860,6 @@ pub fn encode_mode(out: &mut [u8], time_us: u64, selected: u8, effective: u8) ->
     w.pos
 }
 
-/// BFS: the level reached, the critical action, the pack voltage and the cell count. 18 bytes.
 pub fn encode_bfs(out: &mut [u8], time_us: u64, level: u8, action: u8, volts: f32, cells: u8) -> usize {
     let Some(mut w) = Writer::start(out, &BFS) else {
         return 0;
@@ -1079,7 +872,6 @@ pub fn encode_bfs(out: &mut [u8], time_us: u64, level: u8, action: u8, volts: f3
     w.pos
 }
 
-/// SPN: position NED, velocity NED, heading. 39 bytes.
 pub fn encode_spn(
     out: &mut [u8],
     time_us: u64,
@@ -1098,15 +890,12 @@ pub fn encode_spn(
     w.pos
 }
 
-/// GPA's `delta_ms`: milliseconds from the previous GNSS sample's `t_us` to this one's, 0 for the first (`previous_us` `None`) and for a time that went backwards.
 pub fn gpa_delta_ms(previous_us: Option<u64>, t_us: u64) -> u32 {
     previous_us.map_or(0, |p| {
         u32::try_from(t_us.saturating_sub(p) / 1000).unwrap_or(u32::MAX)
     })
 }
 
-/// Days from 1970-01-01 to `y-m-d` (proleptic Gregorian, `m` 1 to 12, `d` 1 to 31), after
-/// Howard Hinnant's `days_from_civil`.
 const fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = y.div_euclid(400);
@@ -1117,13 +906,10 @@ const fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-/// Days from 1970-01-01 to the GPS epoch, 1980-01-06.
 const GPS_EPOCH_DAYS: i64 = 3_657;
-/// Leap seconds between GPS time and UTC since 2017-01-01 (no leap second is scheduled).
 const LEAP_SECONDS: i64 = 18;
 const SECONDS_PER_WEEK: i64 = 604_800;
 
-/// GPS week and milliseconds of the week for a UTC date and time, GPS time being UTC plus 18 leap seconds.
 #[must_use]
 pub fn gps_week_ms(
     year: u16,
@@ -1170,7 +956,6 @@ mod tests {
         parts.concat()
     }
 
-    /// One encoded sample of every type (type id, bytes), with values that are not special.
     fn one_of_each() -> Vec<(u8, Vec<u8>)> {
         let mut out = Vec::new();
         let mut b = [0u8; 256];
@@ -1245,7 +1030,6 @@ mod tests {
         out
     }
 
-    /// Q3-I1: the length of every encoded record equals the length its FMT announces, and the table is consistent (one column per format character, unique types, distinct names).
     #[test]
     fn q3_i1_record_length_equals_fmt_length() {
         let samples = one_of_each();
@@ -1284,7 +1068,6 @@ mod tests {
         assert_eq!(at, all.len());
     }
 
-    /// Q3-I2: the FMT of FMT, byte for byte.
     #[test]
     fn q3_i2_fmt_of_fmt_is_byte_exact() {
         let mut want = [0u8; 89];
@@ -1361,7 +1144,6 @@ mod tests {
         assert!(ntch[55..].iter().all(|&c| c == 0));
     }
 
-    /// The table, as the file announces it (also printed into the report by hand).
     #[test]
     fn table_lengths() {
         let lens: Vec<(&str, u8)> = TYPES.iter().map(|d| (d.name, d.length)).collect();
@@ -1738,7 +1520,6 @@ mod tests {
         assert_eq!(NTCH.format, "QfffffffB");
     }
 
-    /// BFS by hand: type 157 = 0x9D, length 18; Level 2, Act 1, Volt 13.5 V, Cells 4. Not part of the per-step block.
     #[test]
     fn golden_bfs() {
         let mut b = [0xEEu8; 20];

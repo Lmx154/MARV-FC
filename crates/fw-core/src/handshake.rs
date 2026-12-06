@@ -1,23 +1,5 @@
-//! The arm/save handshake: arming and saving can never both win.
-//!
-//! Flags: `ARMED` (stored only by the flight core), `SAVE_INTENT` and `PERMIT` (stored only by core 0).
-//! Each side stores its own flag, then loads the other's and backs out if it is set. Every access is `SeqCst`:
-//! this is the store-then-load (Dekker) pattern, where release/acquire would let both loads read the old value.
-//! Each `begin_save`/`try_arm` is two callable steps (announce, confirm) so tests can interleave them.
-//! Both sides may lose the same race; neither retries here. [`Handshake::armed`] can read `true`
-//! between `announce_arm` and a `confirm_arm` that backs out.
-//!
-//! `PERMIT` (initially false) is the pre-arm permit; arming also needs it set. Arming and a core-0 action never overlap:
-//! - Admission against the gate (different cores): the same Dekker pair (admission stores `PERMIT` false, then loads `ARMED`).
-//! - Admission against the supervisor tick (both on core 0): admission is synchronous and the tick reads the action's
-//!   state and stores `PERMIT` inside one critical section, so each is atomic relative to the other.
-//!
-//! The flight core loads `PERMIT` only in [`Handshake::confirm_arm`], so clearing it while armed changes nothing.
-
 use core::sync::atomic::{AtomicBool, Ordering::SeqCst};
 
-/// The flags of the arm/save handshake and the pre-arm permit; one `static` instance is shared by
-/// both cores.
 pub struct Handshake {
     armed: AtomicBool,
     save_intent: AtomicBool,
@@ -25,7 +7,6 @@ pub struct Handshake {
 }
 
 impl Handshake {
-    /// Disarmed, no save intent, no permit.
     pub const fn new() -> Self {
         Self {
             armed: AtomicBool::new(false),
@@ -34,12 +15,10 @@ impl Handshake {
         }
     }
 
-    /// Core 0, save step 1: stores `SAVE_INTENT`.
     pub fn announce_save(&self) {
         self.save_intent.store(true, SeqCst);
     }
 
-    /// Core 0, save step 2: loads `ARMED`; `true` = may save (call [`Handshake::end_save`] when done); `false` = armed, `SAVE_INTENT` withdrawn, do not save.
     pub fn confirm_save(&self) -> bool {
         if self.armed.load(SeqCst) {
             self.save_intent.store(false, SeqCst);
@@ -49,23 +28,19 @@ impl Handshake {
         }
     }
 
-    /// Core 0: both save steps; `true` = may save.
     pub fn begin_save(&self) -> bool {
         self.announce_save();
         self.confirm_save()
     }
 
-    /// Core 0: the save is over; clears `SAVE_INTENT`.
     pub fn end_save(&self) {
         self.save_intent.store(false, SeqCst);
     }
 
-    /// Flight core, arm step 1: stores `ARMED`.
     pub fn announce_arm(&self) {
         self.armed.store(true, SeqCst);
     }
 
-    /// Flight core, arm step 2: loads `SAVE_INTENT` and `PERMIT`; `true` = armed; `false` = a save is in progress or core 0 does not permit arming, `ARMED` withdrawn.
     pub fn confirm_arm(&self) -> bool {
         if self.save_intent.load(SeqCst) || !self.permit.load(SeqCst) {
             self.armed.store(false, SeqCst);
@@ -75,28 +50,23 @@ impl Handshake {
         }
     }
 
-    /// Flight core: both arm steps; `true` = armed.
     pub fn try_arm(&self) -> bool {
         self.announce_arm();
         self.confirm_arm()
     }
 
-    /// Flight core: clears `ARMED`.
     pub fn disarm(&self) {
         self.armed.store(false, SeqCst);
     }
 
-    /// Whether `ARMED` is set.
     pub fn armed(&self) -> bool {
         self.armed.load(SeqCst)
     }
 
-    /// Core 0: stores `PERMIT` (the supervisor tick, from the pre-arm reasons; `false` at every command admission before it loads `ARMED`).
     pub fn set_permit(&self, permit: bool) {
         self.permit.store(permit, SeqCst);
     }
 
-    /// Whether `PERMIT` is set.
     pub fn permitted(&self) -> bool {
         self.permit.load(SeqCst)
     }
@@ -121,20 +91,15 @@ mod tests {
         ArmDecide,
         SaveStore,
         SaveDecide,
-        /// Admission: `set_permit(false)`.
         PermitClear,
-        /// Admission: loads `ARMED`; not armed: the action starts (its state is set).
         AdmitDecide,
-        /// The tick: reads the action's state.
         TickRead,
-        /// The tick: stores the permit from what it read.
         TickStore,
     }
     use Step::{
         AdmitDecide, ArmDecide, ArmStore, PermitClear, SaveDecide, SaveStore, TickRead, TickStore,
     };
 
-    /// The six orders of two two-step sequences.
     const ORDERS: [[Step; 4]; 6] = [
         [ArmStore, ArmDecide, SaveStore, SaveDecide],
         [ArmStore, SaveStore, ArmDecide, SaveDecide],
@@ -144,13 +109,10 @@ mod tests {
         [SaveStore, SaveDecide, ArmStore, ArmDecide],
     ];
 
-    /// The pre-arm model's atoms.
     const GATE: [&[Step]; 2] = [&[ArmStore], &[ArmDecide]];
     const ADMIT: [&[Step]; 2] = [&[PermitClear], &[AdmitDecide]];
-    /// The tick: one atom (its critical section reads the action's state and stores the permit).
     const TICK: &[&[Step]] = &[&[TickRead, TickStore]];
 
-    /// Every merge of the gate's, admission's and the tick's atoms in which no tick atom lies between admission's two (admission is atomic relative to the tick).
     fn merges(tick: &[&'static [Step]]) -> Vec<Vec<Step>> {
         fn go(left: [usize; 3], actors: &mut Vec<usize>, all: &mut Vec<Vec<usize>>) {
             if left == [0; 3] {

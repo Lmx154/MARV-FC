@@ -1,76 +1,3 @@
-//! Lock-free cells between the two cores: `Seqlock` (flight core to core 0, the writer never waits), `TripleBuffer` (core 0 to flight core, wait-free on both sides), `Kick` (cross-core wake and requests) and `LogRing` (byte ring for whole log records, wait-free on both sides).
-//!
-//! Every cell is `const`-constructible so it can live in a `static`, holds `T: Copy` payloads,
-//! allocates nothing and uses only 8- and 32-bit atomics: `thumbv8m.main-none-eabihf` has no
-//! 64-bit atomics. No cell takes a critical section, and no operation on the flight core's side
-//! (the [`Seqlock`] writer, the [`TripleBuffer`] reader, [`Kick::kick`], [`Kick::take`]) loops.
-//!
-//! # Memory orderings and why each is enough
-//!
-//! [`Seqlock`] (the Linux `seqcount` protocol with one writer):
-//! - writer: `seq.load(Relaxed)`: only the writer stores `seq`, so it reads its own last store.
-//! - writer: `seq.store(odd, Relaxed)` then `fence(Release)`: the fence orders the odd store
-//!   before every later store, so no reader can see a byte of the new payload without the odd
-//!   value being visible to its second sequence load (it pairs with the reader's acquire fence).
-//! - writer: payload stored with one volatile write.
-//! - writer: `seq.store(even, Release)`: the payload stores are visible before the new even value.
-//! - reader: `seq.load(Acquire)`: pairs with that release store, so a reader that sees the even
-//!   value copies at least that write's payload, and the copy cannot be hoisted above the load.
-//! - reader: payload copied into a `MaybeUninit<T>` with one volatile read, then `fence(Acquire)`:
-//!   the copy's loads complete before the second sequence load.
-//! - reader: `seq.load(Relaxed)`: ordered by the fence above; equal to the first value means no
-//!   write began before the copy ended, and only then is the copy turned into a `T`.
-//!
-//! On ARMv8-M the release and acquire operations and the fences compile to `stl`/`lda` or `dmb`, which
-//! order accesses across both cores. The payload accesses are volatile, not atomic: in the Rust
-//! abstract machine an overlapping read and write is a data race (the same approach as the
-//! `seqlock` crate and crossbeam's `AtomicCell` fallback); the protocol never interprets the bytes
-//! of an overlapped copy, which is why the copy stays a `MaybeUninit<T>` until the second check.
-//! The sequence is 32 bits: a reader would accept a torn copy only if it stalled inside one copy
-//! for exactly a multiple of 2^31 writes (about 3 days at 8 kHz).
-//!
-//! [`TripleBuffer`] (one writer, one reader, three slots, one `AtomicU8` holding the middle slot's
-//! index and a fresh bit): each slot belongs to exactly one of the writer, the reader or the
-//! middle word, and changes hands only through a `swap(AcqRel)` of that word. Release publishes the
-//! slot just written (writer) or hands back a slot whose reads are complete (reader); acquire makes
-//! the received slot's contents, or the end of the other side's reads, visible before it is used.
-//! The reader's first `load(Relaxed)` only tests the fresh bit: if it sees the bit, the `swap`
-//! that follows carries the synchronisation. Slot accesses are plain reads and writes: ownership
-//! makes them race-free.
-//!
-//! [`Kick`]: `fetch_or(Release)` in [`Kick::kick`] and `swap(0, Acquire)` in [`Kick::take`] and
-//! [`Kick::wait`]: whatever the kicker wrote before kicking is visible to the task that receives
-//! the bits. No lost wake: `wait` registers its waker, then takes the bits again. Either that
-//! `swap` sees the kick's bits, or the kick's `fetch_or` comes later in `bits`' order and the
-//! kick's `AtomicWaker::wake` (an `AcqRel` read-modify-write of the waker's state) then finds
-//! the registered waker, or wakes the waker being registered.
-//!
-//! [`LogRing`] (one producer, one consumer, a byte ring of `N` bytes, free-running 32-bit write
-//! index `head` and read index `tail`, both stored by one side only): the bytes in `[tail, head)`
-//! belong to the consumer, the other `N - (head - tail)` bytes to the producer.
-//! - producer: `head.load(Relaxed)` (its own last store), `tail.load(Acquire)`: pairs with the
-//!   consumer's `tail.store(Release)`, so every read the consumer made of bytes it released has
-//!   completed before the producer writes over them (a producer never overwrites an unread byte:
-//!   it grants only `len <= N - (head - tail)` bytes, and `tail` never runs ahead of the reads).
-//! - producer: the record's bytes are plain stores into the granted area, then `commit` does
-//!   `head.store(head + len, Release)`: the bytes are visible before the new `head`.
-//! - consumer: `head.load(Acquire)` pairs with that store, so every byte below the loaded `head`
-//!   is complete and visible; a record is granted whole and published by one store of `head`, so
-//!   the consumer sees none of it or all of it (an uncommitted or dropped grant never moves
-//!   `head`). It reads in place, then `consume` does `tail.store(tail + n, Release)`.
-//! - no read-modify-write and no loop on either side: both are wait-free. The producer's
-//!   statistics go through a [`Seqlock`] written by the producer alone; the consumer asks for a
-//!   new window with a counter only it stores (`stat_req`, `Relaxed`: no data is published
-//!   through it); `dropped` is stored by the producer alone (load, saturating add, store).
-//!
-//! Read-modify-writes on ARMv8-M Mainline (`swap`, `fetch_or`, `TripleBuffer` and `Kick`) compile
-//! to a load/store-exclusive pair (`ldaexb`/`stlexb`) that retries only when the exclusive monitor
-//! was cleared between the two (the other core wrote the same word, or an exception was taken):
-//! no algorithmic loop, and retries bounded by the other side's writes to that one word in a
-//! window of a few cycles. The
-//! [`Seqlock`] writer uses no read-modify-write at all. The handle takes (`take_writer`,
-//! `take_reader`) use `swap(true, Relaxed)`: only the uniqueness of the winner matters, no data
-//! is published through those flags.
 #![allow(unsafe_code, reason = "the lock-free cells: `UnsafeCell` access, each use with its SAFETY comment")]
 
 use core::cell::UnsafeCell;
@@ -82,7 +9,6 @@ use core::task::Poll;
 
 use atomic_waker::AtomicWaker;
 
-/// One-writer, many-reader cell, flight core to core 0.
 pub struct Seqlock<T> {
     seq: AtomicU32,
     data: UnsafeCell<T>,
@@ -93,7 +19,6 @@ pub struct Seqlock<T> {
 unsafe impl<T: Copy + Send> Sync for Seqlock<T> {}
 
 impl<T: Copy> Seqlock<T> {
-    /// A cell holding `initial`, with its writer not yet taken.
     pub const fn new(initial: T) -> Self {
         Self {
             seq: AtomicU32::new(0),
@@ -102,19 +27,6 @@ impl<T: Copy> Seqlock<T> {
         }
     }
 
-    /// The cell's one writer: `Some` on the first call, `None` on every later call.
-    ///
-    /// ```
-    /// use fw_core::xcore::Seqlock;
-    ///
-    /// static CELL: Seqlock<u32> = Seqlock::new(0);
-    ///
-    /// let mut writer = CELL.take_writer().expect("first take");
-    /// assert!(CELL.take_writer().is_none());
-    /// writer.write(7);
-    /// assert_eq!(CELL.read(), 7);
-    /// assert_eq!(CELL.try_read(4), Some(7));
-    /// ```
     pub fn take_writer(&self) -> Option<SeqlockWriter<'_, T>> {
         if self.writer_taken.swap(true, Ordering::Relaxed) {
             None
@@ -123,7 +35,6 @@ impl<T: Copy> Seqlock<T> {
         }
     }
 
-    /// A consistent copy of the latest value, retrying while a write overlaps the copy.
     pub fn read(&self) -> T {
         loop {
             if let Some(value) = self.read_once() {
@@ -133,7 +44,6 @@ impl<T: Copy> Seqlock<T> {
         }
     }
 
-    /// A consistent copy of the latest value, or `None` if each of `max_attempts` copies overlapped a write (for example the writer's core was paused in mid-write).
     pub fn try_read(&self, max_attempts: u32) -> Option<T> {
         for _ in 0..max_attempts {
             if let Some(value) = self.read_once() {
@@ -162,13 +72,11 @@ impl<T: Copy> Seqlock<T> {
     }
 }
 
-/// The one writer of a [`Seqlock`], from [`Seqlock::take_writer`]: `Send`, not `Clone`.
 pub struct SeqlockWriter<'a, T> {
     cell: &'a Seqlock<T>,
 }
 
 impl<T: Copy> SeqlockWriter<'_, T> {
-    /// Stores `value`. Wait-free: two stores, one fence, one copy; no loop and no read-modify-write.
     pub fn write(&mut self, value: T) {
         let cell = self.cell;
         let seq = cell.seq.load(Ordering::Relaxed);
@@ -183,26 +91,6 @@ impl<T: Copy> SeqlockWriter<'_, T> {
 const SLOT_MASK: u8 = 0b011;
 const FRESH: u8 = 0b100;
 
-/// One-writer, one-reader cell, core 0 to the flight core: wait-free on both sides.
-///
-/// Three slots and one atomic word holding the middle slot's index and a fresh bit. The writer
-/// fills its own slot and swaps it into the middle; the reader swaps the middle out only when the
-/// fresh bit is set. Both handles are taken once.
-///
-/// ```
-/// use fw_core::xcore::TripleBuffer;
-///
-/// static CELL: TripleBuffer<u32> = TripleBuffer::new(0);
-///
-/// let mut writer = CELL.take_writer().expect("first take");
-/// let mut reader = CELL.take_reader().expect("first take");
-/// assert!(CELL.take_writer().is_none());
-/// assert!(CELL.take_reader().is_none());
-/// assert_eq!(reader.read(), (0, false));
-/// writer.write(5);
-/// assert_eq!(reader.read(), (5, true));
-/// assert_eq!(reader.read(), (5, false));
-/// ```
 pub struct TripleBuffer<T> {
     slots: [UnsafeCell<T>; 3],
     middle: AtomicU8,
@@ -214,7 +102,6 @@ pub struct TripleBuffer<T> {
 unsafe impl<T: Copy + Send> Sync for TripleBuffer<T> {}
 
 impl<T: Copy> TripleBuffer<T> {
-    /// A buffer whose three slots hold `initial`: the reader's first read gives `(initial, false)`.
     pub const fn new(initial: T) -> Self {
         Self {
             slots: [
@@ -228,7 +115,6 @@ impl<T: Copy> TripleBuffer<T> {
         }
     }
 
-    /// The buffer's one writer: `Some` on the first call, `None` on every later call.
     pub fn take_writer(&self) -> Option<TripleWriter<'_, T>> {
         if self.writer_taken.swap(true, Ordering::Relaxed) {
             None
@@ -237,7 +123,6 @@ impl<T: Copy> TripleBuffer<T> {
         }
     }
 
-    /// The buffer's one reader: `Some` on the first call, `None` on every later call.
     pub fn take_reader(&self) -> Option<TripleReader<'_, T>> {
         if self.reader_taken.swap(true, Ordering::Relaxed) {
             None
@@ -256,14 +141,12 @@ impl<T: Copy> TripleBuffer<T> {
     }
 }
 
-/// The one writer of a [`TripleBuffer`], from [`TripleBuffer::take_writer`]: `Send`, not `Clone`.
 pub struct TripleWriter<'a, T> {
     buf: &'a TripleBuffer<T>,
     slot: u8,
 }
 
 impl<T: Copy> TripleWriter<'_, T> {
-    /// Publishes `value`. Wait-free: one slot write and one swap.
     pub fn write(&mut self, value: T) {
         // SAFETY: MARV-S-034
         unsafe { self.buf.slot(self.slot).write(value) };
@@ -272,34 +155,30 @@ impl<T: Copy> TripleWriter<'_, T> {
     }
 }
 
-/// The one reader of a [`TripleBuffer`], from [`TripleBuffer::take_reader`]: `Send`, not `Clone`.
 pub struct TripleReader<'a, T> {
     buf: &'a TripleBuffer<T>,
     slot: u8,
 }
 
 impl<T: Copy> TripleReader<'_, T> {
-    /// The latest published value, and `true` if at least one write was published since the previous read.
     pub fn read(&mut self) -> (T, bool) {
         let fresh = self.buf.middle.load(Ordering::Relaxed) & FRESH != 0;
         if fresh {
             let previous = self.buf.middle.swap(self.slot, Ordering::AcqRel);
             self.slot = previous & SLOT_MASK;
         }
-        // SAFETY: MARV-S-034
+        // SAFETY: MARV-S-043
         let value = unsafe { self.buf.slot(self.slot).read() };
         (value, fresh)
     }
 }
 
-/// The one cross-core wake: request bits plus one waiting task.
 pub struct Kick {
     bits: AtomicU8,
     waker: AtomicWaker,
 }
 
 impl Kick {
-    /// No bits pending, no task registered.
     pub const fn new() -> Self {
         Self {
             bits: AtomicU8::new(0),
@@ -307,8 +186,6 @@ impl Kick {
         }
     }
 
-    /// Sets `bits` (OR-ed into those already pending) and wakes the waiting task. `bits == 0`
-    /// does nothing.
     pub fn kick(&self, bits: u8) {
         if bits == 0 {
             return;
@@ -317,12 +194,10 @@ impl Kick {
         self.waker.wake();
     }
 
-    /// The pending bits, cleared atomically; 0 if none. Never waits.
     pub fn take(&self) -> u8 {
         self.bits.swap(0, Ordering::Acquire)
     }
 
-    /// Waits until bits are pending, then returns them (non-zero) and clears them atomically.
     pub async fn wait(&self) -> u8 {
         poll_fn(|cx| {
             let pending = self.take();
@@ -347,21 +222,14 @@ impl Default for Kick {
     }
 }
 
-/// Statistics of the free space of a [`LogRing`] over one window, from [`LogConsumer::take_stats`] (the DSF record's FMn, FMx and FAv).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LogStats {
-    /// Samples in the window: one per [`LogProducer::reserve`] (so per push, dropped ones too).
     pub samples: u32,
-    /// Smallest free-byte count seen by a sample.
     pub free_min: u32,
-    /// Largest free-byte count seen by a sample.
     pub free_max: u32,
-    /// Integer mean of the free-byte counts of the samples (their sum divided by `samples`, rounded down; the sum is 64-bit, so it cannot overflow).
     pub free_avg: u32,
 }
 
-/// The producer's running statistics of one window; `epoch` is the consumer's request counter
-/// at the time the window began.
 #[derive(Clone, Copy)]
 struct Window {
     epoch: u32,
@@ -390,60 +258,17 @@ impl Window {
     }
 }
 
-/// Attempts [`LogConsumer::take_stats`] makes to read the producer's statistics before it gives up for this call (a try fails only if the producer was inside its few-instruction write).
 const STAT_READ_ATTEMPTS: u32 = 32;
 
-/// The ring's storage, 4-byte aligned so that a 4-byte-aligned file write can read from it.
 #[repr(C, align(4))]
 struct Storage<const N: usize>([u8; N]);
 
-/// Lock-free single-producer single-consumer byte ring for whole log records: `N` bytes (a power
-/// of two, at most 2^31; 32768 in the firmware), wait-free on both sides, usable between two
-/// cores, no critical section.
-///
-/// The producer ([`LogProducer`], taken once) puts a record in WHOLE or not at all: when the free
-/// space is smaller than the record, nothing is written and the drop counter
-/// ([`LogRing::dropped`]) is incremented. The consumer ([`LogConsumer`], taken once) reads BYTES,
-/// in place, as at most two slices ([`LogConsumer::peek`]), and releases them with
-/// [`LogConsumer::consume`]; it never sees a byte of a record that is not committed. The memory
-/// ordering is argued in the module documentation.
-///
-/// The consumer's bytes keep the record order, so a consumer that consumes whole 4096-byte
-/// pieces reads from addresses that are 4-byte aligned (the storage is) whenever the ring is
-/// at least 4096 bytes and it has consumed multiples of 4096 since the start.
-///
-/// ```
-/// use fw_core::xcore::LogRing;
-///
-/// static RING: LogRing<64> = LogRing::new();
-///
-/// let mut producer = RING.take_producer().expect("first take");
-/// let mut consumer = RING.take_consumer().expect("first take");
-/// assert!(RING.take_producer().is_none());
-/// assert!(producer.push(b"hello"));
-/// assert!(!producer.push(&[0; 100]), "does not fit: dropped, counted");
-/// assert_eq!(RING.dropped(), 1);
-/// // Encode in place: `reserve`, fill the slices, `commit`.
-/// let mut grant = producer.reserve(3).expect("fits");
-/// let (first, _second) = grant.slices();
-/// first.copy_from_slice(b"abc");
-/// grant.commit();
-/// let (a, b) = consumer.peek();
-/// assert_eq!((a, b), (&b"helloabc"[..], &b""[..]));
-/// assert_eq!(consumer.consume(8), 8);
-/// assert_eq!(consumer.readable(), 0);
-/// ```
 pub struct LogRing<const N: usize> {
     storage: UnsafeCell<Storage<N>>,
-    /// Free-running write index: stored by the producer only.
     head: AtomicU32,
-    /// Free-running read index: stored by the consumer only.
     tail: AtomicU32,
-    /// Records dropped (saturating): stored by the producer only.
     dropped: AtomicU32,
-    /// Number of windows the consumer has taken: stored by the consumer only.
     stat_req: AtomicU32,
-    /// The producer's current statistics window; its writer is the producer's taken-once flag.
     stats: Seqlock<Window>,
     consumer_taken: AtomicBool,
 }
@@ -452,8 +277,6 @@ pub struct LogRing<const N: usize> {
 unsafe impl<const N: usize> Sync for LogRing<N> {}
 
 impl<const N: usize> LogRing<N> {
-    /// An empty ring with both handles not yet taken. A compile error unless `N` is a power of
-    /// two and at most 2^31.
     pub const fn new() -> Self {
         const {
             assert!(
@@ -472,7 +295,6 @@ impl<const N: usize> LogRing<N> {
         }
     }
 
-    /// The ring's one producer: `Some` on the first call, `None` on every later call.
     pub fn take_producer(&self) -> Option<LogProducer<'_, N>> {
         let stats = self.stats.take_writer()?;
         Some(LogProducer {
@@ -482,7 +304,6 @@ impl<const N: usize> LogRing<N> {
         })
     }
 
-    /// The ring's one consumer: `Some` on the first call, `None` on every later call.
     pub fn take_consumer(&self) -> Option<LogConsumer<'_, N>> {
         if self.consumer_taken.swap(true, Ordering::Relaxed) {
             None
@@ -494,22 +315,18 @@ impl<const N: usize> LogRing<N> {
         }
     }
 
-    /// The ring's size in bytes.
     pub const fn capacity(&self) -> usize {
         N
     }
 
-    /// Records dropped since the start (saturates at `u32::MAX`). Readable from any core.
     pub fn dropped(&self) -> u32 {
         self.dropped.load(Ordering::Relaxed)
     }
 
-    /// Committed bytes not yet consumed.
     pub fn readable(&self) -> usize {
         self.readable_with(|| {})
     }
 
-    /// [`readable`](Self::readable) with `between` run after the first load and before the second (the tests' hook for the other side's work between them).
     fn readable_with(&self, between: impl FnOnce()) -> usize {
         let tail = self.tail.load(Ordering::Acquire);
         between();
@@ -517,7 +334,6 @@ impl<const N: usize> LogRing<N> {
         head.wrapping_sub(tail) as usize
     }
 
-    /// Free bytes (`capacity - readable`). Readable from any core, same caveat as `readable`.
     pub fn free(&self) -> usize {
         N - self.readable().min(N)
     }
@@ -533,8 +349,6 @@ impl<const N: usize> Default for LogRing<N> {
     }
 }
 
-/// The one producer of a [`LogRing`], from [`LogRing::take_producer`]: `Send`, not `Clone`.
-/// Every method is wait-free.
 pub struct LogProducer<'a, const N: usize> {
     ring: &'a LogRing<N>,
     stats: SeqlockWriter<'a, Window>,
@@ -542,19 +356,16 @@ pub struct LogProducer<'a, const N: usize> {
 }
 
 impl<const N: usize> LogProducer<'_, N> {
-    /// Free bytes now: at least this many, because only the consumer can change it, upwards.
     pub fn free(&self) -> usize {
         let head = self.ring.head.load(Ordering::Relaxed);
         let tail = self.ring.tail.load(Ordering::Acquire);
         N - (head.wrapping_sub(tail) as usize).min(N)
     }
 
-    /// Records dropped since the start (saturates at `u32::MAX`).
     pub fn dropped(&self) -> u32 {
         self.ring.dropped()
     }
 
-    /// Puts `record` in whole, or not at all: `false` (nothing written, the drop counter incremented) if fewer than `record.len()` bytes are free, which includes a record longer than the ring.
     pub fn push(&mut self, record: &[u8]) -> bool {
         match self.reserve(record.len()) {
             Some(mut grant) => {
@@ -566,7 +377,6 @@ impl<const N: usize> LogProducer<'_, N> {
         }
     }
 
-    /// Encodes one record straight into the ring: `encode` gets a CONTIGUOUS buffer of exactly `len` bytes (the maximum the record can need) and returns how many bytes it wrote (`dflog`'s `encode_*` functions have this shape: `|b| encode_bat(b, t, 0, v, a)`); those bytes, at most `len`, are committed.
     pub fn push_with(&mut self, len: usize, encode: impl FnOnce(&mut [u8]) -> usize) -> bool {
         if len > PUSH_WITH_MAX {
             self.sample(self.free());
@@ -588,7 +398,6 @@ impl<const N: usize> LogProducer<'_, N> {
         true
     }
 
-    /// Reserves `len` bytes for one record: `Some(grant)` to fill and [`Grant::commit`], or `None` (nothing written, the drop counter incremented) if fewer than `len` bytes are free.
     pub fn reserve(&mut self, len: usize) -> Option<Grant<'_, N>> {
         let head = self.ring.head.load(Ordering::Relaxed);
         let tail = self.ring.tail.load(Ordering::Acquire);
@@ -625,10 +434,8 @@ impl<const N: usize> LogProducer<'_, N> {
     }
 }
 
-/// The longest record [`LogProducer::push_with`] takes (it holds a stack buffer of this size for the case of a free area that wraps around the end of the storage).
 pub const PUSH_WITH_MAX: usize = 320;
 
-/// Space reserved in a [`LogRing`] for one record, from [`LogProducer::reserve`]: one or two mutable slices (two when the area wraps around the end of the storage), `len` bytes in all.
 pub struct Grant<'a, const N: usize> {
     ring: &'a LogRing<N>,
     head: u32,
@@ -636,17 +443,14 @@ pub struct Grant<'a, const N: usize> {
 }
 
 impl<const N: usize> Grant<'_, N> {
-    /// The reserved bytes in all.
     pub fn len(&self) -> usize {
         self.len as usize
     }
 
-    /// `true` for a grant of 0 bytes.
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
 
-    /// The reserved area as two slices, in record order: the second is empty unless the area wraps around the end of the storage.
     pub fn slices(&mut self) -> (&mut [u8], &mut [u8]) {
         let start = self.head as usize & (N - 1);
         let len = self.len as usize;
@@ -661,7 +465,6 @@ impl<const N: usize> Grant<'_, N> {
         }
     }
 
-    /// Copies `src` to the start of the grant, as many bytes as `src` and the grant have in common, across the wrap if there is one; returns how many.
     pub fn copy_from(&mut self, src: &[u8]) -> usize {
         let (first, second) = self.slices();
         let n = src.len().min(first.len() + second.len());
@@ -675,14 +478,11 @@ impl<const N: usize> Grant<'_, N> {
         n
     }
 
-    /// Publishes the whole grant to the consumer.
     pub fn commit(self) {
         let len = self.len;
         self.commit_len(len);
     }
 
-    /// Publishes the first `n` bytes of the grant (`n` over its length counts as its length)
-    /// and gives the rest back.
     pub fn commit_up_to(self, n: usize) {
         let n = u32::try_from(n).unwrap_or(u32::MAX).min(self.len);
         self.commit_len(n);
@@ -695,27 +495,22 @@ impl<const N: usize> Grant<'_, N> {
     }
 }
 
-/// The one consumer of a [`LogRing`], from [`LogRing::take_consumer`]: `Send`, not `Clone`.
 pub struct LogConsumer<'a, const N: usize> {
     ring: &'a LogRing<N>,
-    /// Windows taken so far; a window the producer began after the last take has this epoch.
     epoch: u32,
 }
 
 impl<const N: usize> LogConsumer<'_, N> {
-    /// Committed bytes not yet consumed (the producer may commit more at any time).
     pub fn readable(&self) -> usize {
         let tail = self.ring.tail.load(Ordering::Relaxed);
         let head = self.ring.head.load(Ordering::Acquire);
         head.wrapping_sub(tail) as usize
     }
 
-    /// All committed bytes as at most two slices, in order, in place: the second is empty unless they wrap around the end of the storage.
     pub fn peek(&self) -> (&[u8], &[u8]) {
         self.peek_up_to(usize::MAX)
     }
 
-    /// The first `max` committed bytes (or all, if fewer) as at most two slices; see `peek`.
     pub fn peek_up_to(&self, max: usize) -> (&[u8], &[u8]) {
         let tail = self.ring.tail.load(Ordering::Relaxed);
         let head = self.ring.head.load(Ordering::Acquire);
@@ -732,7 +527,6 @@ impl<const N: usize> LogConsumer<'_, N> {
         }
     }
 
-    /// Releases the first `n` committed bytes to the producer; returns how many were released (`n` over `readable()` counts as `readable()`).
     pub fn consume(&mut self, n: usize) -> usize {
         let tail = self.ring.tail.load(Ordering::Relaxed);
         let head = self.ring.head.load(Ordering::Acquire);
@@ -743,17 +537,14 @@ impl<const N: usize> LogConsumer<'_, N> {
         n
     }
 
-    /// Records dropped since the start (saturates at `u32::MAX`).
     pub fn dropped(&self) -> u32 {
         self.ring.dropped()
     }
 
-    /// Free bytes now (`capacity - readable`; the producer may use them at any time).
     pub fn free(&self) -> usize {
         N - self.readable().min(N)
     }
 
-    /// The statistics of the free space since the previous call (or the start), and a new window begins.
     pub fn take_stats(&mut self) -> LogStats {
         if let Some(window) = self.ring.stats.try_read(STAT_READ_ATTEMPTS)
             && window.epoch == self.epoch
@@ -836,7 +627,6 @@ mod tests {
         })
     }
 
-    /// The negative control: the real reader minus the second sequence check.
     fn read_without_second_check(cell: &Seqlock<Payload>) -> Payload {
         loop {
             if cell.seq.load(Ordering::Acquire) & 1 == 0 {
@@ -983,7 +773,6 @@ mod tests {
         assert_eq!(fut.as_mut().poll(&mut cx), Poll::Ready(0b1000));
     }
 
-    /// The cell under test plus a waker whose first `clone` kicks it.
     struct KickOnClone {
         kick: Kick,
         bits: u8,
@@ -1029,7 +818,6 @@ mod tests {
         }
     }
 
-    /// Minimal thread-park executor; `None` if `timeout` passes with the future still pending, without polling it again after the deadline (so a lost wake is a failure, not a delay).
     fn block_on_timeout<F: Future>(fut: F, timeout: Duration) -> Option<F::Output> {
         let waker = Waker::from(Arc::new(ThreadWaker(thread::current())));
         let mut cx = Context::from_waker(&waker);
@@ -1077,6 +865,31 @@ mod tests {
         assert_eq!(received.load(Ordering::SeqCst), KICKS);
         assert_eq!(kick.take(), 0);
     }
+
+    #[test]
+    fn seqlock_writer_is_taken_once_and_its_value_reads_back() {
+        static CELL: Seqlock<u32> = Seqlock::new(0);
+
+        let mut writer = CELL.take_writer().expect("first take");
+        assert!(CELL.take_writer().is_none());
+        writer.write(7);
+        assert_eq!(CELL.read(), 7);
+        assert_eq!(CELL.try_read(4), Some(7));
+    }
+
+    #[test]
+    fn triple_buffer_hands_out_each_handle_once_and_reports_fresh_values() {
+        static CELL: TripleBuffer<u32> = TripleBuffer::new(0);
+
+        let mut writer = CELL.take_writer().expect("first take");
+        let mut reader = CELL.take_reader().expect("first take");
+        assert!(CELL.take_writer().is_none());
+        assert!(CELL.take_reader().is_none());
+        assert_eq!(reader.read(), (0, false));
+        writer.write(5);
+        assert_eq!(reader.read(), (5, true));
+        assert_eq!(reader.read(), (5, false));
+    }
 }
 
 #[cfg(test)]
@@ -1087,7 +900,6 @@ mod log_ring_tests {
     use std::time::{Duration, Instant};
     use std::vec::Vec;
 
-    /// Small deterministic generator (xorshift64*), so that a failure repeats.
     struct Rng(u64);
 
     impl Rng {
@@ -1379,8 +1191,6 @@ mod log_ring_tests {
         );
     }
 
-    /// A reference ring: bytes in a `VecDeque`, a drop count and the free-byte samples of the
-    /// current statistics window.
     struct Model {
         bytes: VecDeque<u8>,
         dropped: u32,
@@ -1416,7 +1226,6 @@ mod log_ring_tests {
         }
     }
 
-    /// `ops` random operations against the model; every byte read equals the model's, in order, `dropped` equals the model's count at every step, and the statistics windows equal the model's.
     fn model_run<const N: usize>(ops: u32, seed: u64) -> (u64, u64) {
         let ring = LogRing::<N>::new();
         let mut producer = ring.take_producer().unwrap();
@@ -1575,8 +1384,6 @@ mod log_ring_tests {
     const PUSHES: u32 = 400_000;
     const DEADLINE: Duration = Duration::from_secs(30);
 
-    /// A record of `len` bytes (6 to `MAX_RECORD`): the length as `u16`, the sequence number as
-    /// `u32`, then the bytes `seq + i`.
     fn record_byte(len: usize, seq: u32, i: usize) -> u8 {
         match i {
             0 => len as u8,
@@ -1676,5 +1483,25 @@ mod log_ring_tests {
         assert_eq!(u64::from(delivered) + u64::from(dropped), u64::from(pushed));
         assert!(delivered > 0);
         assert_eq!(ring.readable(), 0);
+    }
+
+    #[test]
+    fn log_ring_drops_what_does_not_fit_and_encodes_in_place_through_a_grant() {
+        static RING: LogRing<64> = LogRing::new();
+
+        let mut producer = RING.take_producer().expect("first take");
+        let mut consumer = RING.take_consumer().expect("first take");
+        assert!(RING.take_producer().is_none());
+        assert!(producer.push(b"hello"));
+        assert!(!producer.push(&[0; 100]), "does not fit: dropped, counted");
+        assert_eq!(RING.dropped(), 1);
+        let mut grant = producer.reserve(3).expect("fits");
+        let (first, _second) = grant.slices();
+        first.copy_from_slice(b"abc");
+        grant.commit();
+        let (a, b) = consumer.peek();
+        assert_eq!((a, b), (&b"helloabc"[..], &b""[..]));
+        assert_eq!(consumer.consume(8), 8);
+        assert_eq!(consumer.readable(), 0);
     }
 }

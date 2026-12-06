@@ -1,124 +1,60 @@
-//! The vehicle's side of the mission (waypoint list) service: MARV-GCS `docs/link-contract.md` section 17
-//! (MAVLink's mission protocol cut down to six messages, plan type 0).
-//!
-//! [`MissionService`] is pure: no I/O, no clock of its own (time is passed in as microseconds), no
-//! allocation and no dependency on the MAVLink crates. Its inputs are the plain [`Frame`] and [`Rx`]
-//! values that mirror the fields of the six messages (MISSION_COUNT, MISSION_REQUEST_INT,
-//! MISSION_ITEM_INT, MISSION_ACK, MISSION_REQUEST_LIST, MISSION_CLEAR_ALL); its outputs are [`Tx`]
-//! values: "send this message to this system and component on this link". At most one output
-//! comes from each [`MissionService::handle`] and each [`MissionService::poll`].
-//!
-//! It holds the committed list (up to 16 waypoints and the return item, last, of 12 bytes each: `x`, `y` and the 4 bytes of `z`), a staging
-//! copy that replaces it in one step on the last valid item, and one transaction at a time across
-//! both links, owned by (link, system id, component id). The reply slot and its pacing, the
-//! accept list, the frame encoding and decoding and the critical-section static are the
-//! board's; the contract's reply-pacing rule (one slot per link) is not modelled here: a message
-//! is "handed to the slot" when it is returned, and the timers start at that call's time.
-//!
-//! Where the contract is not explicit (none changes a number or a code):
-//! - A re-request caused by a wrong item restarts the 1500 ms timer and leaves the retry count
-//!   as it was (it is not counted, and it does not reset the count either).
-//! - The download's 9000 ms run from the last mission message of the owner that passed the
-//!   addressing check, whatever the message was (the start message included, a dropped item too).
-//! - The addressing rule is applied here ([`Frame::target_system`], [`Frame::target_component`]):
-//!   a frame for any other target is dropped without any effect.
-
 #[cfg(test)]
 use crate::record::crc32;
 use crate::record::crc32_update;
 
-/// Waypoints the list holds.
 pub const CAPACITY: usize = 16;
-/// Bytes of one stored waypoint: `x`, `y` and `z` as little-endian 32-bit values.
 pub const ITEM_BYTES: usize = 12;
-/// The `frame` the vehicle stores and sends: `MAV_FRAME_GLOBAL_RELATIVE_ALT`.
 pub const FRAME_STORED: u8 = 3;
-/// The `frame` accepted as the same frame: `MAV_FRAME_GLOBAL_RELATIVE_ALT_INT`.
 pub const FRAME_ALT_INT: u8 = 6;
-/// The `command` of a waypoint: `MAV_CMD_NAV_WAYPOINT`.
 pub const COMMAND_WAYPOINT: u16 = 16;
-/// The return item's `command` (`MAV_CMD_NAV_RETURN_TO_LAUNCH`): the last item of every upload, its `z` the return height.
 pub const COMMAND_RETURN: u16 = 20;
-/// Items the list holds: up to [`CAPACITY`] waypoints and the return item.
 pub const MAX_ITEMS: usize = CAPACITY + 1;
-/// The default `GDN_ALT_MIN`, m: what the service holds until [`MissionService::set_limits`] is called.
 pub const ALT_MIN_DEFAULT: f32 = 5.0;
-/// The default `GDN_ALT_MAX`, m.
 pub const ALT_MAX_DEFAULT: f32 = 50.0;
-/// The vehicle's system id: a frame is handled only when its target system is 0 or this.
 pub const VEHICLE_SYSTEM: u8 = 1;
-/// The vehicle's component id: a frame is handled only when its target component is 0 or this.
 pub const VEHICLE_COMPONENT: u8 = 1;
-/// A request is sent again this long after its previous send (1500 ms).
 pub const RETRY_US: u64 = 1_500_000;
-/// Retries of one request (6 sends); 1500 ms after the sixth the vehicle gives up.
 pub const MAX_RETRIES: u8 = 5;
-/// A download ends after this long (9000 ms) without a mission message from its owner.
 pub const DOWNLOAD_IDLE_US: u64 = 9_000_000;
 
-/// `MAV_MISSION_RESULT` values the vehicle sends.
 pub mod result {
-    /// `MAV_MISSION_ACCEPTED`.
     pub const ACCEPTED: u8 = 0;
-    /// `MAV_MISSION_ERROR`.
     pub const ERROR: u8 = 1;
-    /// `MAV_MISSION_UNSUPPORTED_FRAME`.
     pub const UNSUPPORTED_FRAME: u8 = 2;
-    /// `MAV_MISSION_UNSUPPORTED`.
     pub const UNSUPPORTED: u8 = 3;
-    /// `MAV_MISSION_NO_SPACE`.
     pub const NO_SPACE: u8 = 4;
-    /// MAV_MISSION_INVALID.
     pub const INVALID: u8 = 5;
-    /// `MAV_MISSION_INVALID_PARAM5_X`.
     pub const INVALID_PARAM5_X: u8 = 10;
-    /// `MAV_MISSION_INVALID_PARAM6_Y`.
     pub const INVALID_PARAM6_Y: u8 = 11;
-    /// `MAV_MISSION_INVALID_SEQUENCE`.
     pub const INVALID_PARAM7: u8 = 12;
-    /// MAV_MISSION_INVALID_SEQUENCE.
     pub const INVALID_SEQUENCE: u8 = 13;
-    /// `MAV_MISSION_DENIED`.
     pub const DENIED: u8 = 14;
-    /// `MAV_MISSION_OPERATION_CANCELLED`.
     pub const OPERATION_CANCELLED: u8 = 15;
 }
 
-/// The vehicle's two links; one service serves both.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Link {
-    /// The USB serial link.
     Usb,
-    /// The radio link.
     Radio,
 }
 
-/// Who owns a transaction: the link, system id and component id of the frame that started it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Owner {
-    /// The link the frame came from.
     pub link: Link,
-    /// The sender's system id (frame header).
     pub system: u8,
-    /// The sender's component id (frame header).
     pub component: u8,
 }
 
-/// One stored waypoint (`frame` 3 and `command` 16 are not stored).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Item {
-    /// Latitude in degrees x 10^7.
     pub x: i32,
-    /// Longitude in degrees x 10^7.
     pub y: i32,
-    /// The 4 bytes of `z` (IEEE-754 single-precision bits), stored unchanged and never used.
     pub z_bits: u32,
 }
 
 impl Item {
     const ZERO: Self = Self { x: 0, y: 0, z_bits: 0 };
 
-    /// The 12 bytes the plan id covers: `x`, `y`, `z` little-endian.
     pub fn bytes(&self) -> [u8; ITEM_BYTES] {
         let mut out = [0u8; ITEM_BYTES];
         let x = self.x.to_le_bytes();
@@ -131,153 +67,94 @@ impl Item {
     }
 }
 
-/// A MISSION_ITEM_INT as the vehicle checks it (`current`, `autocontinue` and `param1` to `param4` are ignored by the contract and not carried).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RxItem {
-    /// `seq`.
     pub seq: u16,
-    /// `frame`.
     pub frame: u8,
-    /// `command`.
     pub command: u16,
-    /// `x`, latitude in degrees x 10^7.
     pub x: i32,
-    /// `y`, longitude in degrees x 10^7.
     pub y: i32,
-    /// `z` as IEEE-754 single-precision bits.
     pub z_bits: u32,
-    /// `mission_type`.
     pub mission_type: u8,
 }
 
-/// A mission message received from the station, with the fields the vehicle looks at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rx {
-    /// MISSION_COUNT (`opaque_id` is ignored).
     Count {
-        /// `count`.
         count: u16,
-        /// `mission_type`.
         mission_type: u8,
     },
-    /// MISSION_REQUEST_LIST.
     RequestList {
-        /// `mission_type`.
         mission_type: u8,
     },
-    /// MISSION_CLEAR_ALL.
     ClearAll {
-        /// `mission_type`.
         mission_type: u8,
     },
-    /// MISSION_ACK (any `type` ends the transaction; `opaque_id` is ignored).
     Ack {
-        /// `type`.
         result: u8,
-        /// `mission_type`.
         mission_type: u8,
     },
-    /// MISSION_REQUEST_INT.
     RequestInt {
-        /// `seq`.
         seq: u16,
-        /// `mission_type`.
         mission_type: u8,
     },
-    /// MISSION_ITEM_INT.
     ItemInt(RxItem),
 }
 
-/// A mission frame that arrived: where it came from and where it was addressed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Frame {
-    /// The link it came from.
     pub link: Link,
-    /// The sender's system id (frame header).
     pub src_system: u8,
-    /// The sender's component id (frame header).
     pub src_component: u8,
-    /// `target_system`.
     pub target_system: u8,
-    /// `target_component`.
     pub target_component: u8,
-    /// The message.
     pub msg: Rx,
 }
 
-/// A mission message the vehicle sends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TxMsg {
-    /// MISSION_REQUEST_INT (`mission_type` 0).
     RequestInt {
-        /// `seq`.
         seq: u16,
     },
-    /// MISSION_COUNT (`mission_type` 0), the answer to MISSION_REQUEST_LIST.
     Count {
-        /// The number stored.
         count: u16,
-        /// `opaque_id`: the plan id of the stored list.
         opaque_id: u32,
     },
-    /// MISSION_ACK.
     Ack {
-        /// `type`, a [`result`] value.
         result: u8,
-        /// `mission_type`: that of the message answered (0 when the vehicle gives up by itself).
         mission_type: u8,
-        /// `opaque_id`: the new plan id of an accepted upload, 0 in every other MISSION_ACK.
         opaque_id: u32,
     },
-    /// MISSION_ITEM_INT of a download, the return item (`seq` n - 1): `command` [`COMMAND_RETURN`], `frame` [`FRAME_STORED`], `x` 0, `y` 0, `current` 0, `autocontinue` 1, `param1` to `param4` 0.0, `mission_type` 0.
     ReturnItem {
-        /// `seq`.
         seq: u16,
-        /// `z` as single-precision bits, as stored.
         z_bits: u32,
     },
-    /// MISSION_ITEM_INT of a download: `frame` [`FRAME_STORED`], `command` [`COMMAND_WAYPOINT`], `current` 0, `autocontinue` 1, `param1` to `param4` 0.0, `mission_type` 0.
     Item {
-        /// `seq`.
         seq: u16,
-        /// `x`.
         x: i32,
-        /// `y`.
         y: i32,
-        /// `z` as single-precision bits, as stored.
         z_bits: u32,
     },
 }
 
-/// A message to send: to this system and component, on this link.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Tx {
-    /// The link to send it on.
     pub link: Link,
-    /// `target_system`: the system that sent the message answered (the owner for a timer's message).
     pub dst_system: u8,
-    /// `target_component`: the component that sent the message answered.
     pub dst_component: u8,
-    /// The message.
     pub msg: TxMsg,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
     Upload {
-        /// Items announced by MISSION_COUNT (1 to 17: the waypoints and the return item).
         n: u8,
-        /// The `seq` expected next.
         next: u16,
-        /// Retries of the request for `next` so far.
         retries: u8,
-        /// When the request for `next` was last sent (or re-requested).
         sent_us: u64,
-        /// The running CRC-32 register over the accepted items' bytes (starts at `u32::MAX`).
         crc: u32,
     },
     Download {
-        /// When the owner's last mission message arrived.
         last_rx_us: u64,
     },
 }
@@ -288,7 +165,6 @@ struct Txn {
     kind: Kind,
 }
 
-/// The last upload that ended at an item (accepted, or refused at an item): kept to answer a repeat of that item (a lost final MISSION_ACK).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct LastUpload {
     owner: Owner,
@@ -298,12 +174,10 @@ struct LastUpload {
     opaque_id: u32,
 }
 
-/// The plan id of a CRC-32 over a non-empty list: 0 means "no plan", so 0 becomes 1.
 fn plan_id_from_crc(crc: u32) -> u32 {
     if crc == 0 { 1 } else { crc }
 }
 
-/// The plan id of a list: the CRC-32 of each item's `x`, `y`, `z` little-endian; 0 when empty.
 #[cfg(test)]
 fn plan_id_of(items: &[Item]) -> u32 {
     if items.is_empty() {
@@ -318,7 +192,6 @@ fn plan_id_of(items: &[Item]) -> u32 {
     plan_id_from_crc(crc32(buf.get(..len).unwrap_or(&[])))
 }
 
-/// The checks an upload item passes, in the contract's order (the `seq` check is before them).
 fn validate(armed: bool, last: bool, limits: (f32, f32), it: &RxItem) -> Result<Item, u8> {
     let z = f32::from_bits(it.z_bits);
     if it.mission_type != 0 {
@@ -350,20 +223,13 @@ fn ack(owner: Owner, result: u8, mission_type: u8, opaque_id: u32) -> Option<Tx>
     to(owner, TxMsg::Ack { result, mission_type, opaque_id })
 }
 
-/// MISSION_REQUEST_LIST.
 pub const MISSION_REQUEST_LIST_ID: u32 = 43;
-/// MISSION_COUNT.
 pub const MISSION_COUNT_ID: u32 = 44;
-/// MISSION_CLEAR_ALL.
 pub const MISSION_CLEAR_ALL_ID: u32 = 45;
-/// MISSION_ACK.
 pub const MISSION_ACK_ID: u32 = 47;
-/// MISSION_REQUEST_INT.
 pub const MISSION_REQUEST_INT_ID: u32 = 51;
-/// MISSION_ITEM_INT.
 pub const MISSION_ITEM_INT_ID: u32 = 73;
 
-/// Reads a MAVLink 2 payload of `message_id` as the vehicle's input: the target system, the target component and the message.
 pub fn decode(message_id: u32, payload: &[u8]) -> Option<(u8, u8, Rx)> {
     fn extend<const N: usize>(p: &[u8]) -> [u8; N] {
         let mut b = [0u8; N];
@@ -422,31 +288,20 @@ pub fn decode(message_id: u32, payload: &[u8]) -> Option<(u8, u8, Rx)> {
     }
 }
 
-/// How many targets the guidance takes from the mission: all of its waypoints (not the return item).
 pub const GDN_TARGETS: usize = CAPACITY;
 
-/// The guidance's target set as core 0 pushes it to the flight core: the committed mission's waypoints (0 is off), the arrival radius (m) and the targets as (latitude, longitude) in 1e-7 degree, the unused ones 0.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GdnTargets {
-    /// Targets in use, at most [`GDN_TARGETS`].
     pub count: u8,
-    /// The arrival radius, m.
     pub radius_m: f32,
-    /// The targets as (latitude, longitude).
     pub targets: [(i32, i32); GDN_TARGETS],
-    /// The waypoints' `z`, m above home, one per target (0.0 for the unused ones).
     pub alts_m: [f32; GDN_TARGETS],
-    /// The return height, m above home: the return item's `z` (0.0 with no mission).
     pub return_m: f32,
-    /// The committed mission's plan id (0 with no mission).
     pub plan_id: u32,
-    /// The mission has its return item, and every waypoint `z` and the return height are finite and within the height limits given to [`select_targets`] (`GDN_ALT_MIN`, `GDN_ALT_MAX` when the set was pushed).
     pub heights_ok: bool,
-    /// `GDN_ALT_MAX` given to [`select_targets`], m: the cap on RETURN's height on the flight core.
     pub alt_max_m: f32,
 }
 
-/// The target set to push: the committed mission's waypoints (`mission` without its last item, the return item, whose `z` is the return height) with `radius_m` and the mission's `plan_id`.
 pub fn select_targets(radius_m: f32, mission: &[Item], plan_id: u32, alt_limits_m: (f32, f32)) -> GdnTargets {
     let mut targets = [(0, 0); GDN_TARGETS];
     let mut alts_m = [0.0; GDN_TARGETS];
@@ -482,7 +337,6 @@ pub fn select_targets(radius_m: f32, mission: &[Item], plan_id: u32, alt_limits_
     }
 }
 
-/// The vehicle's mission service; see the module documentation.
 #[derive(Clone, Debug)]
 pub struct MissionService {
     items: [Item; MAX_ITEMS],
@@ -490,7 +344,6 @@ pub struct MissionService {
     plan_id: u32,
     changes: u32,
     staging: [Item; MAX_ITEMS],
-    /// `GDN_ALT_MIN` and `GDN_ALT_MAX` in force (m), as of the last [`MissionService::set_limits`].
     limits: (f32, f32),
     txn: Option<Txn>,
     last_upload: Option<LastUpload>,
@@ -503,7 +356,6 @@ impl Default for MissionService {
 }
 
 impl MissionService {
-    /// An empty list (plan id 0, change counter 0) and no transaction: the state after boot.
     pub const fn new() -> Self {
         Self {
             items: [Item::ZERO; MAX_ITEMS],
@@ -517,42 +369,34 @@ impl MissionService {
         }
     }
 
-    /// Sets the height limits (`GDN_ALT_MIN`, `GDN_ALT_MAX`, m) the next uploaded items are checked against.
     pub fn set_limits(&mut self, alt_min: f32, alt_max: f32) {
         self.limits = (alt_min, alt_max);
     }
 
-    /// The committed items, `seq` 0 first: the waypoints, then the return item (empty when no list is stored).
     pub fn items(&self) -> &[Item] {
         self.items.get(..usize::from(self.count)).unwrap_or(&[])
     }
 
-    /// The number of committed items (the waypoints and the return item).
     pub fn count(&self) -> u8 {
         self.count
     }
 
-    /// The plan id of the committed list: 0 when empty, else the CRC-32 (0 becomes 1).
     pub fn plan_id(&self) -> u32 {
         self.plan_id
     }
 
-    /// Increments (wrapping) on every commit and every clear, also a clear of an empty list.
     pub fn change_counter(&self) -> u32 {
         self.changes
     }
 
-    /// Whether a transaction runs, on either link.
     pub fn busy(&self) -> bool {
         self.txn.is_some()
     }
 
-    /// The owner of the running transaction, if any.
     pub fn owner(&self) -> Option<Owner> {
         self.txn.map(|t| t.owner)
     }
 
-    /// Handles one mission frame at `now_us` with the vehicle's `armed` state; returns the message to send, if any.
     pub fn handle(&mut self, now_us: u64, armed: bool, frame: &Frame) -> Option<Tx> {
         if !matches!(frame.target_system, 0 | VEHICLE_SYSTEM)
             || !matches!(frame.target_component, 0 | VEHICLE_COMPONENT)
@@ -594,7 +438,6 @@ impl MissionService {
         }
     }
 
-    /// The timers at `now_us`: the vehicle's request sent again 1500 ms after its previous send (up to 5 retries, then MISSION_ACK OPERATION_CANCELLED to the owner and the upload ends), and the download dropped after 9000 ms without a message from its owner.
     pub fn poll(&mut self, now_us: u64) -> Option<Tx> {
         let txn = self.txn?;
         match txn.kind {
@@ -623,7 +466,6 @@ impl MissionService {
         }
     }
 
-    /// `link` went down: its owner's transaction ends at once (staging discarded, the list unchanged, nothing sent) and the last upload of an owner on that link is forgotten.
     pub fn link_down(&mut self, link: Link) {
         if self.txn.is_some_and(|t| t.owner.link == link) {
             self.txn = None;
@@ -647,7 +489,6 @@ impl MissionService {
         self.changes = self.changes.wrapping_add(1);
     }
 
-    /// Rule 3: no transaction runs.
     fn idle(&mut self, now_us: u64, armed: bool, from: Owner, msg: Rx) -> Option<Tx> {
         match msg {
             Rx::Count { count, mission_type } => {
@@ -700,7 +541,6 @@ impl MissionService {
         }
     }
 
-    /// Rules 4 and 5: a message of the owner (not a start message) while its transaction runs.
     fn in_transaction(&mut self, now_us: u64, armed: bool, from: Owner, msg: Rx) -> Option<Tx> {
         let txn = self.txn?;
         match txn.kind {
@@ -858,7 +698,6 @@ mod tests {
         Rx::Ack { result: result::ACCEPTED, mission_type: 0 }
     }
 
-    /// What the vehicle must send: to the station (255, 190) on `link`.
     fn to_station(link: Link, msg: TxMsg) -> Option<Tx> {
         Some(Tx { link, dst_system: 255, dst_component: 190, msg })
     }
@@ -871,7 +710,6 @@ mod tests {
         to_station(link, TxMsg::RequestInt { seq })
     }
 
-    /// The contract's three points (open ocean, made up).
     fn points3() -> [Item; 3] {
         [
             Item { x: 100_000_000, y: -300_000_000, z_bits: 10.0f32.to_bits() },
@@ -882,7 +720,6 @@ mod tests {
 
     const PLAN3: u32 = 0x99C3_BD49;
 
-    /// The three points and a return item of 20.0 m: the contract's worked example 3.
     fn full3() -> [Item; 4] {
         let p = points3();
         [p[0], p[1], p[2], Item { x: 0, y: 0, z_bits: 20.0f32.to_bits() }]
@@ -890,7 +727,6 @@ mod tests {
 
     const PLAN3R: u32 = 0x1862_F4A2;
 
-    /// An item as the station sends it: the return item (x = y = 0, z) is the last one of `n`.
     fn rx_of_n(it: &Item, seq: u16, n: usize) -> Rx {
         Rx::ItemInt(RxItem {
             seq,
@@ -903,7 +739,6 @@ mod tests {
         })
     }
 
-    /// An item as the station sends it; one with x = y = 0 is the return item (command 20).
     fn rx_of(it: &Item, seq: u16) -> Rx {
         Rx::ItemInt(RxItem {
             seq,
@@ -916,8 +751,6 @@ mod tests {
         })
     }
 
-    /// A whole upload by the station on `link`, one step per 40 ms from `t0`; every step is checked;
-    /// returns the vehicle's final answer.
     fn upload(s: &mut MissionService, link: Link, pts: &[Item], t0: u64) -> Option<Tx> {
         let mut t = t0;
         let mut out = s.handle(t, false, &fr(link, count(pts.len() as u16)));
@@ -929,7 +762,6 @@ mod tests {
         out
     }
 
-    /// A list of `n` items as uploaded: `n` - 1 waypoints (z 10 to 25 m) and the return item (0, 0, 20 m); empty for 0.
     fn upload_to_the_end(s: &mut MissionService, link: Link, pts: &[Item]) -> Option<Tx> {
         let mut out = s.handle(0, false, &fr(link, count(pts.len() as u16)));
         for (i, it) in pts.iter().enumerate() {
@@ -960,7 +792,6 @@ mod tests {
     fn held(s: &MissionService) -> (std::vec::Vec<Item>, u32, u32) {
         (s.items().to_vec(), s.plan_id(), s.change_counter())
     }
-
 
     #[test]
     fn crc32_check_value() {
@@ -1054,7 +885,6 @@ mod tests {
         assert_eq!(s.plan_id(), 1);
     }
 
-
     #[test]
     fn worked_example_3() {
         let pts = full3();
@@ -1139,7 +969,6 @@ mod tests {
         assert_eq!(held(&s), before);
     }
 
-
     #[test]
     fn seventeen_accepted_eighteen_no_space() {
         let mut s = MissionService::new();
@@ -1220,7 +1049,6 @@ mod tests {
         assert_eq!(s.change_counter(), 3);
     }
 
-
     fn refusal(frame_msg: Rx, armed: bool, code: u8, mission_type: u8) {
         let mut s = MissionService::new();
         let r = Link::Radio;
@@ -1278,7 +1106,6 @@ mod tests {
         );
     }
 
-    /// Starts an upload of 3, sends the item `seq` 0 as `mutate` makes it and returns the answer.
     fn item_refusal(mutate: impl Fn(&mut RxItem), armed: bool) -> (MissionService, Option<Tx>) {
         let mut s = MissionService::new();
         let r = Link::Radio;
@@ -1412,7 +1239,6 @@ mod tests {
         assert!(!s.busy());
     }
 
-
     #[test]
     fn count_check_order() {
         refusal(Rx::Count { count: 17, mission_type: 1 }, true, result::UNSUPPORTED, 1);
@@ -1425,7 +1251,6 @@ mod tests {
         refusal(Rx::ClearAll { mission_type: 255 }, true, result::UNSUPPORTED, 255);
     }
 
-    /// A stored list, then an upload of 4 whose first three items are good and whose last (the return item) is as `mutate` makes it, sent with the service's limits `limits`; returns the answer and whether the list kept its content.
     fn last_item(mutate: impl Fn(&mut RxItem), limits: (f32, f32)) -> (Option<Tx>, bool) {
         let mut s = MissionService::new();
         let r = Link::Radio;
@@ -1653,7 +1478,6 @@ mod tests {
         assert_eq!(s.handle(0, true, &other), want_ack(Link::Usb, result::DENIED, 9, 0));
     }
 
-
     #[test]
     fn out_of_order_and_repeat_dropped_and_rerequested() {
         let pts = many(4);
@@ -1783,7 +1607,6 @@ mod tests {
         assert_eq!(s.poll(t0 + 109_000 * MS), want_ack(r, result::OPERATION_CANCELLED, 0, 0));
     }
 
-
     #[test]
     fn atomic_on_failure_at_the_last_item() {
         let mut s = MissionService::new();
@@ -1864,7 +1687,6 @@ mod tests {
         );
         assert_eq!(held(&s), before);
     }
-
 
     #[test]
     fn second_owner_denied_and_first_continues() {
@@ -1973,7 +1795,6 @@ mod tests {
         assert_eq!(s.handle(7, false, &fr(Link::Usb, count(2))), want_req(Link::Usb, 0));
     }
 
-
     #[test]
     fn armed_refuses_count_clear_and_every_upload_item_but_serves_downloads() {
         let mut s = MissionService::new();
@@ -2018,7 +1839,6 @@ mod tests {
         assert_eq!(s.handle(2, true, &fr(r, done_ack())), None);
         assert_eq!(held(&s), before);
     }
-
 
     #[test]
     fn download_returns_exactly_what_was_committed() {
@@ -2081,7 +1901,6 @@ mod tests {
         assert!(!s.busy());
     }
 
-
     #[test]
     fn repeated_count_restarts_the_upload_silently() {
         let mut s = MissionService::new();
@@ -2137,7 +1956,6 @@ mod tests {
             assert_eq!(s.poll(100_000 * MS), None);
         }
     }
-
 
     #[test]
     fn lost_final_ack_is_answered_again() {
@@ -2232,7 +2050,6 @@ mod tests {
         assert_eq!(s.change_counter(), 0);
     }
 
-
     #[test]
     fn addressing_other_targets_dropped() {
         let mut s = MissionService::new();
@@ -2288,8 +2105,6 @@ mod tests {
         assert_eq!(s.poll(u64::MAX), None);
     }
 
-
-    /// `GDN_ALT_MIN`, `GDN_ALT_MAX` at their defaults.
     const LIMITS: (f32, f32) = (ALT_MIN_DEFAULT, ALT_MAX_DEFAULT);
 
     #[test]

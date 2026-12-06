@@ -1,71 +1,10 @@
-//! The settings record codec for the flash settings region.
-//!
-//! The region is two 4096-byte flash sectors, A and B, with one record per sector. A save writes
-//! the sector that does not hold the current record; at boot the valid record with the highest
-//! sequence wins. This module only turns bytes into records and back: it never touches flash,
-//! and it does not know which parameters exist (the caller decides which values are stored).
-//!
-//! # Layout (version 1, all integers little-endian)
-//!
-//! A record starts at offset 0 of its sector. Its length is `16 + 24 * count + 4` bytes, at most
-//! 4076 for 169 entries.
-//!
-//! | Offset                  | Size | Field                                                       |
-//! |-------------------------|------|-------------------------------------------------------------|
-//! | 0                       | 4    | magic, the ASCII bytes `MRVS`                               |
-//! | 4                       | 2    | layout version `u16`, 1                                     |
-//! | 6                       | 2    | entry count `u16`, 0 to 169                                 |
-//! | 8                       | 4    | sequence number `u32`                                       |
-//! | 12                      | 4    | record length `u32` in bytes, CRC included (exactly the formula above) |
-//! | 16 + 24 * i             | 24   | entry `i`                                                   |
-//! | 16 + 24 * count         | 4    | CRC-32 `u32`                                                |
-//! | 20 + 24 * count to 4095 | rest | unused tail, left 0xFF                                      |
-//!
-//! Header size: 16 bytes. Entry (24 bytes):
-//!
-//! | Offset | Size | Field                                                                    |
-//! |--------|------|--------------------------------------------------------------------------|
-//! | 0      | 16   | name: ASCII `A-Z0-9_`, zero-padded to 16 bytes                           |
-//! | 16     | 1    | type code: 1 = `I32`, 2 = `F32`                                          |
-//! | 17     | 3    | padding, MUST be zero                                                    |
-//! | 20     | 4    | value `u32`: the `i32` as is, or the `f32` as `to_bits`                  |
-//!
-//! The CRC is the IEEE CRC-32 (reflected polynomial 0xEDB88320, initial value and final XOR
-//! 0xFFFFFFFF; the check value of `"123456789"` is 0xCBF43926). It covers bytes
-//! `0 .. length - 4`: the header and every entry. It sits in the last four bytes of the record.
-//!
-//! The unused tail (bytes from `length` to 4095) is NOT covered by the CRC and is ignored by the
-//! decoder: it is not part of the record. A corruption there does not change which record is
-//! chosen. An erased sector reads 0xFF everywhere.
-//!
-//! # Decoding rules
-//!
-//! A sector is `Erased` when all 4096 bytes are 0xFF. It is `Invalid` when the magic, the layout
-//! version, the count (above 169), the length (not exactly the formula) or the CRC is wrong. A
-//! record with a good CRC is valid; inside it an entry is skipped (and counted in
-//! [`Record::skipped`]) when its name is not a valid [`ParamName`] or not zero-padded, its type
-//! code is not 1 or 2, or its padding is not zero.
-//!
-//! # Choosing
-//!
-//! [`choose`] takes the valid record with the highest sequence, compared as a plain `u32`
-//! (no wrap-around handling). With equal sequences sector A wins. The next save writes the sector
-//! that does not hold the current record (A when there is none) with sequence `current + 1`,
-//! saturating at `u32::MAX` (unreachable in practice: flash endurance is far below 2^32 saves).
-
 use mavlink_device::{ParamName, ParamValue};
 
-/// Size of one settings sector, in bytes.
 pub const SECTOR_LEN: usize = 4096;
-/// Most entries one record holds.
 pub const MAX_ENTRIES: usize = 169;
-/// Size of the record header, in bytes.
 pub const HEADER_LEN: usize = 16;
-/// Size of one entry, in bytes.
 pub const ENTRY_LEN: usize = 24;
-/// The layout version this module reads and writes.
 pub const LAYOUT_VERSION: u16 = 1;
-/// The record magic.
 pub const MAGIC: [u8; 4] = *b"MRVS";
 
 const CRC_LEN: usize = 4;
@@ -74,33 +13,24 @@ const TYPE_F32: u8 = 2;
 
 const _: () = assert!(HEADER_LEN + MAX_ENTRIES * ENTRY_LEN + CRC_LEN <= SECTOR_LEN);
 
-/// One stored parameter value.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Entry {
-    /// The parameter's name.
     pub name: ParamName,
-    /// The parameter's value.
     pub value: ParamValue,
 }
 
-/// Why [`encode`] refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EncodeError {
-    /// More than [`MAX_ENTRIES`] entries were given.
     TooManyEntries,
 }
 
-/// One of the two settings sectors.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sector {
-    /// The first sector.
     A,
-    /// The second sector.
     B,
 }
 
 impl Sector {
-    /// The other sector.
     pub const fn other(self) -> Self {
         match self {
             Self::A => Self::B,
@@ -109,12 +39,10 @@ impl Sector {
     }
 }
 
-/// The IEEE CRC-32 of `data` (bitwise, no table).
 pub fn crc32(data: &[u8]) -> u32 {
     !crc32_update(u32::MAX, data)
 }
 
-/// Runs `data` through the CRC-32 register `crc` (start at `u32::MAX`, finish with `!`).
 pub fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
     for &byte in data {
         crc ^= u32::from(byte);
@@ -153,7 +81,6 @@ fn write_entry(out: &mut [u8], offset: usize, entry: &Entry) {
     put(out, offset + 20, &bits.to_le_bytes());
 }
 
-/// Encodes a record with `sequence` and `entries` into `out`, and returns the record's length.
 pub fn encode<I>(
     sequence: u32,
     entries: I,
@@ -202,7 +129,6 @@ fn parse_entry(chunk: &[u8]) -> Option<Entry> {
     Some(Entry { name, value })
 }
 
-/// A record that passed the magic, version, length and CRC checks.
 #[derive(Clone, Copy, Debug)]
 pub struct Record<'a> {
     bytes: &'a [u8; SECTOR_LEN],
@@ -218,22 +144,18 @@ impl<'a> Record<'a> {
             .unwrap_or(&[])
     }
 
-    /// The record's sequence number.
     pub fn sequence(&self) -> u32 {
         self.sequence
     }
 
-    /// The entry count the record declares (valid and skipped entries together).
     pub fn declared_count(&self) -> usize {
         self.count
     }
 
-    /// How many entries were skipped: invalid name, type code or padding.
     pub fn skipped(&self) -> usize {
         self.skipped
     }
 
-    /// The valid entries, in stored order (at most [`MAX_ENTRIES`]).
     pub fn entries(&self) -> impl Iterator<Item = Entry> + use<'a> {
         self.entry_bytes()
             .as_chunks::<ENTRY_LEN>()
@@ -243,18 +165,13 @@ impl<'a> Record<'a> {
     }
 }
 
-/// The result of decoding one sector.
 #[derive(Clone, Copy, Debug)]
 pub enum Decoded<'a> {
-    /// Every byte is 0xFF.
     Erased,
-    /// Not erased and not a valid record.
     Invalid,
-    /// A valid record.
     Valid(Record<'a>),
 }
 
-/// Decodes one sector's bytes.
 pub fn decode(bytes: &[u8; SECTOR_LEN]) -> Decoded<'_> {
     decode_impl(bytes, true)
 }
@@ -304,35 +221,23 @@ fn parse_record(bytes: &[u8; SECTOR_LEN], check_crc: bool) -> Option<Record<'_>>
     Some(record)
 }
 
-/// What the boot found in the settings region.
 #[derive(Clone, Copy, Debug)]
 pub enum Boot<'a> {
-    /// A current record, in `sector`.
     Current {
-        /// The sector holding it.
         sector: Sector,
-        /// The record.
         record: Record<'a>,
     },
-    /// No valid record and both sectors erased: run on defaults (INFO).
     DefaultsErased,
-    /// No valid record and at least one sector not erased: run on defaults (WARNING); nothing
-    /// is erased.
     DefaultsInvalid,
 }
 
-/// The decision of [`choose`].
 #[derive(Clone, Copy, Debug)]
 pub struct Choice<'a> {
-    /// What the boot found.
     pub boot: Boot<'a>,
-    /// The sector the next save must write: the one not holding the current record, A if none.
     pub write_sector: Sector,
-    /// The sequence number of the next save: current + 1 (saturating), 1 when there is no record.
     pub next_sequence: u32,
 }
 
-/// Picks the current record from both sectors' bytes.
 pub fn choose<'a>(a: &'a [u8; SECTOR_LEN], b: &'a [u8; SECTOR_LEN]) -> Choice<'a> {
     choose_impl(a, b, true)
 }
@@ -542,7 +447,6 @@ mod tests {
         assert!(encode(1, entries(169), &mut buf).is_ok());
     }
 
-    /// Corrupts every position of the newest record with each of `xors`, in both sector orders, and returns (cases, cases where the older record was NOT chosen).
     fn corruption_run(check_crc: bool, n: usize, xors: &[u8]) -> (usize, usize) {
         let (old, _) = sector(5, 3);
         let (new, len) = sector(6, n);

@@ -1,38 +1,15 @@
-//! Log file rules of the SD logger, pure: the numbers, the names, `LASTLOG.TXT` and the clean-up plan.
-//!
-//! Logs are `LOGS/NNNNNNNN.BIN`, numbered 1 to [`MAX_LOG_NUMBER`] (500) and then 1 again (the
-//! file that held the number is deleted first). `LOGS/LASTLOG.TXT` holds the last number used, in
-//! decimal. The order of a new log's start is:
-//!
-//! 1. [`parse_lastlog`] the file (if it exists), take the largest [`parse_file_name`] number of the
-//!    `LOGS/` listing, and [`last_number`] gives the last number used (0 if nothing).
-//! 2. [`next_number`] gives the number of the new log.
-//! 3. `LASTLOG.TXT` is written with [`format_lastlog`] BEFORE the log is opened.
-//! 4. [`plan_cleanup`] is called with the listing, one deletion per call, until it says
-//!    [`CleanUp::Nothing`] (go on) or [`CleanUp::Full`] (no log: "SD: card full"). The firmware
-//!    never asks the file system for free space (a full FAT scan takes 67 s after a power cut): the
-//!    space used is the sum of the sizes of the log files.
-
-/// The largest log number: numbering goes 1 to this, then 1 again.
 pub const MAX_LOG_NUMBER: u32 = 500;
 
-/// Length of a log's file name, `NNNNNNNN.BIN`.
 pub const FILE_NAME_LEN: usize = 12;
 
-/// The directory of the logs.
 pub const LOG_DIR: &str = "LOGS";
 
-/// The name of the file that holds the last log number.
 pub const LASTLOG_NAME: &str = "LASTLOG.TXT";
 
-/// Space that must stay free when a log starts: 500 MiB.
 pub const RESERVE_BYTES: u64 = 500 * 1024 * 1024;
 
-/// Free space below which there is no log ("card full"): 8 MiB.
 pub const FULL_BYTES: u64 = 8 * 1024 * 1024;
 
-/// The number of the log after `last`: `last + 1`, and 1 after 500. `None`, 0 and any number
-/// above 500 (not a log number) give 1.
 pub const fn next_number(last: Option<u32>) -> u32 {
     match last {
         Some(n @ 1..MAX_LOG_NUMBER) => n + 1,
@@ -40,12 +17,10 @@ pub const fn next_number(last: Option<u32>) -> u32 {
     }
 }
 
-/// The decimal digit of `n` worth `scale` (1, 10, 100, ...), as ASCII.
 const fn digit(n: u32, scale: u32) -> u8 {
     b'0' + (n / scale % 10) as u8
 }
 
-/// The file name of log `n`: 8 decimal digits, zero padded, then `.BIN` (`00000007.BIN`).
 pub const fn file_name(n: u32) -> [u8; FILE_NAME_LEN] {
     let n = n % 100_000_000;
     [
@@ -64,7 +39,6 @@ pub const fn file_name(n: u32) -> [u8; FILE_NAME_LEN] {
     ]
 }
 
-/// The log number a file name carries: exactly 8 ASCII digits, a dot and `BIN` in any case (an 8.3 name; no spaces, no long name), with a number from 1 to 500.
 pub fn parse_file_name(name: &[u8]) -> Option<u32> {
     let [d @ .., b'.', e1, e2, e3] = name else {
         return None;
@@ -86,7 +60,6 @@ pub fn parse_file_name(name: &[u8]) -> Option<u32> {
     (1..=MAX_LOG_NUMBER).contains(&n).then_some(n)
 }
 
-/// Writes the content of `LASTLOG.TXT` for log `n` into `out`: the decimal digits, then CR LF (as ArduPilot writes it).
 pub fn format_lastlog(n: u32, out: &mut [u8]) -> usize {
     let mut digits = [0u8; 10];
     let mut count = 0;
@@ -115,7 +88,6 @@ pub fn format_lastlog(n: u32, out: &mut [u8]) -> usize {
     total
 }
 
-/// The log number in the content of `LASTLOG.TXT`: one or more decimal digits, then anything of spaces, tabs, CR, LF, NUL and `D` (ArduPilot may append one).
 pub fn parse_lastlog(content: &[u8]) -> Option<u32> {
     let digits = content
         .iter()
@@ -139,7 +111,6 @@ pub fn parse_lastlog(content: &[u8]) -> Option<u32> {
     (n >= 1).then_some(n)
 }
 
-/// The last log number used: the number `LASTLOG.TXT` holds if it parsed (`lastlog`, from [`parse_lastlog`]), else the largest log number of the `LOGS/` listing (`listing_max`, from [`parse_file_name`]), else 0.
 pub fn last_number(lastlog: Option<u32>, listing_max: Option<u32>) -> u32 {
     let valid = |n: &u32| (1..=MAX_LOG_NUMBER).contains(n);
     lastlog
@@ -148,38 +119,13 @@ pub fn last_number(lastlog: Option<u32>, listing_max: Option<u32>) -> u32 {
         .unwrap_or(0)
 }
 
-/// What the clean-up planner decided.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CleanUp {
-    /// Enough space: open the log.
     Nothing,
-    /// Delete this log (`LOGS/NNNNNNNN.BIN`), then ask again with the new listing.
     Delete(u32),
-    /// No log: even with every other log deleted less than [`FULL_BYTES`] would be free ("SD:
-    /// card full").
     Full,
 }
 
-/// Plans the clean-up before log `current` is opened, ONE step per call (so the firmware can
-/// delete between chunks and re-list).
-///
-/// `logs` is the `LOGS/` listing as `(number, size in bytes)`, numbers from [`parse_file_name`]
-/// (each file once; an entry with a number outside 1 to 500 is ignored). The space used is the
-/// sum of the sizes of all of them, `current` included if it is listed (an old file of that
-/// number that the new log replaces: delete it first, or leave it out of the listing, if it
-/// should not count). `volume_bytes` is the size of the partition.
-///
-/// - [`CleanUp::Full`] if `volume_bytes` minus the size of `current` (listed or not) is under
-///   [`FULL_BYTES`]: deleting every other log would not help.
-/// - [`CleanUp::Nothing`] if the used space is at most `volume_bytes` minus `reserve_bytes`
-///   ([`RESERVE_BYTES`]; a reserve under [`FULL_BYTES`] counts as [`FULL_BYTES`]), or if it is
-///   more but only `current` is listed.
-/// - else [`CleanUp::Delete`] of the OLDEST log other than `current`: ring order, the first
-///   number after `current` going up, wrapping from 500 to 1 (after writing 7 the oldest is 8,
-///   then 9, ... 500, 1, ... 6). `current` outside 1 to 500 (0 for "none yet") counts as 0, so
-///   the oldest is the lowest number.
-///
-/// One pass over `logs`, no allocation.
 pub fn plan_cleanup(
     volume_bytes: u64,
     reserve_bytes: u64,
@@ -228,7 +174,6 @@ mod tests {
 
     const MIB: u64 = 1024 * 1024;
     const GIB: u64 = 1024 * MIB;
-    /// A 64 GB card's partition, about 59.5 GiB.
     const VOLUME: u64 = 124_735_488 * 512;
 
     #[test]
@@ -319,7 +264,6 @@ mod tests {
         }
     }
 
-    /// missing, garbage, 500 (and the wrap after it).
     #[test]
     fn q4_i3_lastlog_parse_and_the_number_rule() {
         assert_eq!(parse_lastlog(b"7"), Some(7));

@@ -1,52 +1,3 @@
-//! `ExtLogRing`: the [`LogRing`](crate::xcore::LogRing) protocol over a byte buffer that is not in
-//! the ring's own memory: the control block (indices, statistics, a bound pointer) lives in the
-//! struct, in SRAM, and the `N` bytes of storage are a [`PsramBuf`] bound at run time.
-//!
-//! The log buffers (`logger::RING`, `logdl::HANDOVER`)
-//! are the only users; the board places its [`PsramBuf`] statics in the `.psram` section and binds
-//! them once the PSRAM is initialised and verified.
-//!
-//! # The four rules of the external memory
-//!
-//! - P1: core 1 never touches it. Core 1 makes no XIP/QMI access; this module's code is not in the
-//!   flight core's RAM-code selector (the module is `extring`, not `xcore`) and only core-0 tasks
-//!   call it.
-//! - P2: core-0 thread mode only. Never from an interrupt handler or an interrupt executor, never
-//!   during a flash operation (the QSPI bus is then not mapped as PSRAM).
-//! - P3: no atomic and no initial value in the external memory. The bytes are plain loads and
-//!   stores (through the slices of [`Grant::slices`] and [`LogConsumer::peek`]); a load/store
-//!   exclusive loop outside SRAM never completes on the RP2350, so every atomic (the indices, the
-//!   drop counter, the statistics, the taken flags, the bound pointer) is in the control block.
-//!   [`PsramBuf`] holds `MaybeUninit` bytes (nothing is programmed into `.psram`: the image carries
-//!   no initial value), [`ExtLogRing::bind`] zeroes the `N` bytes once, at run time, and the ring
-//!   reads only `[tail, head)`, which the producer wrote after the bind.
-//! - P4: no access before the bind. [`ExtLogRing::take_producer`] and
-//!   [`ExtLogRing::take_consumer`] return `None` until [`ExtLogRing::bind`] has succeeded, and
-//!   `bind` needs a [`PsramReady`], which the board makes only after the PSRAM is initialised and
-//!   its canary verified. After a flash operation the board must not use the handles until it has
-//!   remapped and verified the PSRAM again (the board's rule; a ring does not know).
-//!
-//! # Protocol
-//!
-//! Identical to `LogRing`, whose module documentation ([`crate::xcore`]) argues each ordering:
-//! free-running 32-bit `head` (stored by the producer only, `Release` after the bytes) and `tail`
-//! (stored by the consumer only, `Release` after the reads), `Acquire` loads on the other side, no
-//! read-modify-write and no loop on either side. The bound pointer is stored once, with
-//! `compare_exchange(AcqRel)`, and every access to the bytes loads it with `Acquire`, so a handle
-//! passed to another thread still sees the bytes of a buffer bound before.
-//!
-//! The statistics use `xcore`'s `Seqlock` (a plain struct of the control block, in SRAM). Its
-//! generic code, instantiated for this module's window type, carries `xcore` in its mangled name,
-//! so the RAM-code selector `*7fw_core5xcore*` places that small instance in SRAM on core 0's
-//! behalf; the ring's own code stays in flash.
-//!
-//! The byte slices: [`Grant::slices`] and [`LogProducer::push_with`]'s `encode` get `&mut [u8]`
-//! over the buffer, which must never cover uninitialised memory (a `&mut [u8]` over it is
-//! undefined behaviour in Rust, whatever the bytes are used for). [`ExtLogRing::bind`] therefore
-//! writes zeroes over all `N` bytes before it publishes the buffer (64 KiB of PSRAM, about 3 ms
-//! once at boot), as `LogRing`'s storage is zeroed. The contents of a grant are still not defined
-//! until written (stale bytes of an earlier lap): callers treat them as write-only, as
-//! `LogRing`'s documentation says; the encoders in `dflog` do.
 #![allow(unsafe_code, reason = "the external-memory ring: raw buffer access, each use with its SAFETY comment")]
 
 use core::cell::UnsafeCell;
@@ -56,7 +7,6 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 
 use crate::xcore::{LogStats, PUSH_WITH_MAX, Seqlock, SeqlockWriter};
 
-/// `N` bytes of external memory for one [`ExtLogRing`]: the one type the board places in the `.psram` section.
 #[repr(C, align(4))]
 pub struct PsramBuf<const N: usize>(UnsafeCell<MaybeUninit<[u8; N]>>);
 
@@ -64,7 +14,6 @@ pub struct PsramBuf<const N: usize>(UnsafeCell<MaybeUninit<[u8; N]>>);
 unsafe impl<const N: usize> Sync for PsramBuf<N> {}
 
 impl<const N: usize> PsramBuf<N> {
-    /// An uninitialised buffer (`static BUF: PsramBuf<N> = PsramBuf::new()`).
     pub const fn new() -> Self {
         Self(UnsafeCell::new(MaybeUninit::uninit()))
     }
@@ -76,12 +25,10 @@ impl<const N: usize> Default for PsramBuf<N> {
     }
 }
 
-/// Proof that the PSRAM is initialised and its canary verified.
 #[derive(Debug)]
 pub struct PsramReady(());
 
 impl PsramReady {
-    /// A token.
     // SAFETY: MARV-S-023
     #[expect(clippy::missing_safety_doc, reason = "the caller's contract is MARV-S-023 in tools/safety.toml")]
     pub const unsafe fn new() -> Self {
@@ -89,14 +36,11 @@ impl PsramReady {
     }
 }
 
-/// Why [`ExtLogRing::bind`] refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BindError {
-    /// The ring is already bound (to this buffer or another); a ring is bound once.
     AlreadyBound,
 }
 
-/// The producer's running statistics of one window; `epoch` is the consumer's request counter at the time the window began (the same as `xcore`'s).
 #[derive(Clone, Copy)]
 struct Window {
     epoch: u32,
@@ -125,52 +69,19 @@ impl Window {
     }
 }
 
-/// Attempts [`LogConsumer::take_stats`] makes to read the producer's statistics before it gives
-/// up for this call.
 const STAT_READ_ATTEMPTS: u32 = 32;
 
-/// Lock-free single-producer single-consumer byte ring for whole log records over external
-/// memory: the API and semantics of [`LogRing`](crate::xcore::LogRing) (`N` a power of two, at
-/// most 2^31; whole records or a counted drop; the consumer reads in place as at most two
-/// slices), with the bytes in a [`PsramBuf`] bound once by [`ExtLogRing::bind`]. See the module
-/// documentation for the rules P1 to P4.
-///
-/// ```
-/// use fw_core::extring::{ExtLogRing, PsramBuf, PsramReady};
-///
-/// static RING: ExtLogRing<64> = ExtLogRing::new();
-/// static mut BUF: PsramBuf<64> = PsramBuf::new();
-///
-/// assert!(RING.take_producer().is_none(), "not bound yet");
-/// // The board does this after the PSRAM is initialised and verified.
-/// let ready = unsafe { PsramReady::new() };
-/// let buf = unsafe { &mut *core::ptr::addr_of_mut!(BUF) };
-/// RING.bind(buf, &ready).expect("first bind");
-/// let mut producer = RING.take_producer().expect("first take");
-/// let mut consumer = RING.take_consumer().expect("first take");
-/// assert!(producer.push(b"hello"));
-/// assert_eq!(consumer.peek(), (&b"hello"[..], &b""[..]));
-/// assert_eq!(consumer.consume(5), 5);
-/// ```
 pub struct ExtLogRing<const N: usize> {
-    /// The first byte of the bound buffer; null until bound. Stored once.
     buf: AtomicPtr<u8>,
-    /// Free-running write index: stored by the producer only.
     head: AtomicU32,
-    /// Free-running read index: stored by the consumer only.
     tail: AtomicU32,
-    /// Records dropped (saturating): stored by the producer only.
     dropped: AtomicU32,
-    /// Number of windows the consumer has taken: stored by the consumer only.
     stat_req: AtomicU32,
-    /// The producer's current statistics window; its writer is the producer's taken-once flag.
     stats: Seqlock<Window>,
     consumer_taken: AtomicBool,
 }
 
 impl<const N: usize> ExtLogRing<N> {
-    /// An unbound ring with both handles not yet taken. A compile error unless `N` is a power of
-    /// two and at most 2^31.
     pub const fn new() -> Self {
         const {
             assert!(
@@ -189,7 +100,6 @@ impl<const N: usize> ExtLogRing<N> {
         }
     }
 
-    /// Binds the ring to its external buffer, once: after `Ok` the handles can be taken.
     pub fn bind(&self, buf: &'static mut PsramBuf<N>, ready: &PsramReady) -> Result<(), BindError> {
         let _ = ready;
         if self.is_bound() {
@@ -207,13 +117,10 @@ impl<const N: usize> ExtLogRing<N> {
         }
     }
 
-    /// `true` once [`bind`](Self::bind) has succeeded.
     pub fn is_bound(&self) -> bool {
         !self.buf.load(Ordering::Acquire).is_null()
     }
 
-    /// The ring's one producer: `Some` on the first call after the bind, `None` before it and on
-    /// every later call.
     pub fn take_producer(&self) -> Option<LogProducer<'_, N>> {
         if !self.is_bound() {
             return None;
@@ -226,8 +133,6 @@ impl<const N: usize> ExtLogRing<N> {
         })
     }
 
-    /// The ring's one consumer: `Some` on the first call after the bind, `None` before it and on
-    /// every later call.
     pub fn take_consumer(&self) -> Option<LogConsumer<'_, N>> {
         if !self.is_bound() {
             return None;
@@ -242,30 +147,24 @@ impl<const N: usize> ExtLogRing<N> {
         }
     }
 
-    /// The ring's size in bytes.
     pub const fn capacity(&self) -> usize {
         N
     }
 
-    /// Records dropped since the start (saturates at `u32::MAX`). Readable from any core.
     pub fn dropped(&self) -> u32 {
         self.dropped.load(Ordering::Relaxed)
     }
 
-    /// Committed bytes not yet consumed.
     pub fn readable(&self) -> usize {
         let tail = self.tail.load(Ordering::Acquire);
         let head = self.head.load(Ordering::Acquire);
         head.wrapping_sub(tail) as usize
     }
 
-    /// Free bytes (`capacity - readable`). Readable from any core, same caveat as `readable`.
     pub fn free(&self) -> usize {
         N - self.readable().min(N)
     }
 
-    /// The first byte of the buffer. Only called through a handle, which exists only after the
-    /// bind, so it is not null.
     fn base(&self) -> *mut u8 {
         self.buf.load(Ordering::Acquire)
     }
@@ -277,8 +176,6 @@ impl<const N: usize> Default for ExtLogRing<N> {
     }
 }
 
-/// The one producer of an [`ExtLogRing`], from [`ExtLogRing::take_producer`]: `Send`, not
-/// `Clone`. Every method is wait-free.
 pub struct LogProducer<'a, const N: usize> {
     ring: &'a ExtLogRing<N>,
     stats: SeqlockWriter<'a, Window>,
@@ -286,19 +183,16 @@ pub struct LogProducer<'a, const N: usize> {
 }
 
 impl<const N: usize> LogProducer<'_, N> {
-    /// Free bytes now: at least this many, because only the consumer can change it, upwards.
     pub fn free(&self) -> usize {
         let head = self.ring.head.load(Ordering::Relaxed);
         let tail = self.ring.tail.load(Ordering::Acquire);
         N - (head.wrapping_sub(tail) as usize).min(N)
     }
 
-    /// Records dropped since the start (saturates at `u32::MAX`).
     pub fn dropped(&self) -> u32 {
         self.ring.dropped()
     }
 
-    /// Puts `record` in whole, or not at all: `false` (nothing written, the drop counter incremented) if fewer than `record.len()` bytes are free, which includes a record longer than the ring.
     pub fn push(&mut self, record: &[u8]) -> bool {
         match self.reserve(record.len()) {
             Some(mut grant) => {
@@ -310,7 +204,6 @@ impl<const N: usize> LogProducer<'_, N> {
         }
     }
 
-    /// As `LogProducer::push_with` of `LogRing`: `encode` gets a CONTIGUOUS buffer of exactly `len` bytes (write-only: its contents are not defined) and returns how many it wrote; those bytes, at most `len`, are committed.
     pub fn push_with(&mut self, len: usize, encode: impl FnOnce(&mut [u8]) -> usize) -> bool {
         if len > PUSH_WITH_MAX {
             self.sample(self.free());
@@ -332,7 +225,6 @@ impl<const N: usize> LogProducer<'_, N> {
         true
     }
 
-    /// Reserves `len` bytes for one record: `Some(grant)` to fill and [`Grant::commit`], or `None` (nothing written, the drop counter incremented) if fewer than `len` bytes are free.
     pub fn reserve(&mut self, len: usize) -> Option<Grant<'_, N>> {
         let head = self.ring.head.load(Ordering::Relaxed);
         let tail = self.ring.tail.load(Ordering::Acquire);
@@ -369,7 +261,6 @@ impl<const N: usize> LogProducer<'_, N> {
     }
 }
 
-/// Space reserved in an [`ExtLogRing`] for one record, from [`LogProducer::reserve`]: one or two mutable slices (two when the area wraps around the end of the buffer), `len` bytes in all.
 pub struct Grant<'a, const N: usize> {
     ring: &'a ExtLogRing<N>,
     head: u32,
@@ -377,17 +268,14 @@ pub struct Grant<'a, const N: usize> {
 }
 
 impl<const N: usize> Grant<'_, N> {
-    /// The reserved bytes in all.
     pub fn len(&self) -> usize {
         self.len as usize
     }
 
-    /// `true` for a grant of 0 bytes.
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
 
-    /// The reserved area as two slices, in record order: the second is empty unless the area wraps around the end of the buffer.
     pub fn slices(&mut self) -> (&mut [u8], &mut [u8]) {
         let start = self.head as usize & (N - 1);
         let len = self.len as usize;
@@ -402,7 +290,6 @@ impl<const N: usize> Grant<'_, N> {
         }
     }
 
-    /// Copies `src` to the start of the grant, as many bytes as `src` and the grant have in common, across the wrap if there is one; returns how many.
     pub fn copy_from(&mut self, src: &[u8]) -> usize {
         let (first, second) = self.slices();
         let n = src.len().min(first.len() + second.len());
@@ -416,14 +303,11 @@ impl<const N: usize> Grant<'_, N> {
         n
     }
 
-    /// Publishes the whole grant to the consumer.
     pub fn commit(self) {
         let len = self.len;
         self.commit_len(len);
     }
 
-    /// Publishes the first `n` bytes of the grant (`n` over its length counts as its length)
-    /// and gives the rest back.
     pub fn commit_up_to(self, n: usize) {
         let n = u32::try_from(n).unwrap_or(u32::MAX).min(self.len);
         self.commit_len(n);
@@ -436,27 +320,22 @@ impl<const N: usize> Grant<'_, N> {
     }
 }
 
-/// The one consumer of an [`ExtLogRing`], from [`ExtLogRing::take_consumer`]: `Send`, not `Clone`.
 pub struct LogConsumer<'a, const N: usize> {
     ring: &'a ExtLogRing<N>,
-    /// Windows taken so far; a window the producer began after the last take has this epoch.
     epoch: u32,
 }
 
 impl<const N: usize> LogConsumer<'_, N> {
-    /// Committed bytes not yet consumed (the producer may commit more at any time).
     pub fn readable(&self) -> usize {
         let tail = self.ring.tail.load(Ordering::Relaxed);
         let head = self.ring.head.load(Ordering::Acquire);
         head.wrapping_sub(tail) as usize
     }
 
-    /// All committed bytes as at most two slices, in order, in place: the second is empty unless they wrap around the end of the buffer.
     pub fn peek(&self) -> (&[u8], &[u8]) {
         self.peek_up_to(usize::MAX)
     }
 
-    /// The first `max` committed bytes (or all, if fewer) as at most two slices; see `peek`.
     pub fn peek_up_to(&self, max: usize) -> (&[u8], &[u8]) {
         let tail = self.ring.tail.load(Ordering::Relaxed);
         let head = self.ring.head.load(Ordering::Acquire);
@@ -473,7 +352,6 @@ impl<const N: usize> LogConsumer<'_, N> {
         }
     }
 
-    /// Releases the first `n` committed bytes to the producer; returns how many were released (`n` over `readable()` counts as `readable()`).
     pub fn consume(&mut self, n: usize) -> usize {
         let tail = self.ring.tail.load(Ordering::Relaxed);
         let head = self.ring.head.load(Ordering::Acquire);
@@ -484,17 +362,14 @@ impl<const N: usize> LogConsumer<'_, N> {
         n
     }
 
-    /// Records dropped since the start (saturates at `u32::MAX`).
     pub fn dropped(&self) -> u32 {
         self.ring.dropped()
     }
 
-    /// Free bytes now (`capacity - readable`; the producer may use them at any time).
     pub fn free(&self) -> usize {
         N - self.readable().min(N)
     }
 
-    /// The statistics of the free space since the previous call (or the start), and a new window begins; exactly as `LogConsumer::take_stats` of `LogRing`.
     pub fn take_stats(&mut self) -> LogStats {
         if let Some(window) = self.ring.stats.try_read(STAT_READ_ATTEMPTS)
             && window.epoch == self.epoch
@@ -538,11 +413,10 @@ mod tests {
         Box::leak(Box::new(PsramBuf::<N>::new()))
     }
 
-    /// A leaked buffer with every byte `fill`, and a raw pointer to inspect it with after the bind.
     fn filled<const N: usize>(fill: u8) -> (&'static mut PsramBuf<N>, *const u8) {
         let buf = leaked::<N>();
         let p = buf.0.get().cast::<u8>();
-        // SAFETY: MARV-S-024
+        // SAFETY: MARV-S-041
         unsafe { p.write_bytes(fill, N) };
         (buf, p.cast_const())
     }
@@ -613,7 +487,6 @@ mod tests {
         assert_eq!(ring.dropped(), u32::MAX);
     }
 
-    /// `bind` writes zeroes over all `N` bytes of a buffer that held anything, before the ring publishes it (so no `&mut [u8]` of a grant covers uninitialised bytes), and a refused second bind writes nothing.
     #[test]
     fn bind_zeroes_the_whole_buffer_and_a_refused_bind_writes_nothing() {
         const N: usize = 4096;
@@ -639,7 +512,6 @@ mod tests {
         }
     }
 
-    /// The buffer holds no initial value the ring may rely on: after the bind (which zeroes it) the test fills it with a sentinel again, as stale bytes of an earlier lap would be, and whatever the consumer is given, over many laps and wraps, is only bytes the producer wrote (a sentinel byte never appears in the output, the output equals the input), and the producer writes nothing outside its grants (the untouched tail of a fresh buffer stays sentinel).
     #[test]
     fn consumer_reads_only_what_the_producer_wrote_never_the_sentinel() {
         const SENTINEL: u8 = 0xA5;
@@ -647,7 +519,7 @@ mod tests {
         let ring = ExtLogRing::<N>::new();
         let (buf, base) = filled::<N>(SENTINEL);
         ring.bind(buf, &ready()).unwrap();
-        // SAFETY: MARV-S-024
+        // SAFETY: MARV-S-042
         unsafe { base.cast_mut().write_bytes(SENTINEL, N) };
         let mut producer = ring.take_producer().unwrap();
         let mut consumer = ring.take_consumer().unwrap();
@@ -703,7 +575,6 @@ mod tests {
         assert!(sent.len() > 100 * N, "many laps: {}", sent.len());
     }
 
-    /// 10 million bytes in records of 1 to 200 bytes, one thread producing and one consuming, the output byte for byte the input, no drop.
     #[test]
     fn ten_million_bytes_two_threads_byte_identical() {
         const TOTAL: u64 = 10_000_000;
@@ -760,5 +631,19 @@ mod tests {
         assert_eq!(ring.dropped(), 0);
         assert_eq!(ring.readable(), 0);
         std::println!("10 MB two threads: {:?}", start.elapsed());
+    }
+
+    #[test]
+    fn a_bound_ring_hands_out_each_handle_once_and_carries_bytes_through() {
+        static RING: ExtLogRing<64> = ExtLogRing::new();
+
+        assert!(RING.take_producer().is_none(), "not bound yet");
+        let ready = ready();
+        RING.bind(leaked::<64>(), &ready).expect("first bind");
+        let mut producer = RING.take_producer().expect("first take");
+        let mut consumer = RING.take_consumer().expect("first take");
+        assert!(producer.push(b"hello"));
+        assert_eq!(consumer.peek(), (&b"hello"[..], &b""[..]));
+        assert_eq!(consumer.consume(5), 5);
     }
 }

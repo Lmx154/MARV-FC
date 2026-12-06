@@ -1,74 +1,33 @@
-//! Gyroscope, one-position accelerometer and compass calibration: the accumulation and the
-//! decision, pure.
-//!
-//! Samples go in (per IMU, with the sample's `seq`: a sample is counted once), a per-IMU offset or
-//! the reason for the failure comes out. No clock, no hardware, `f32` only (the compass takes the
-//! sample's own time stamp).
-//!
-//! - Gyroscope: Betaflight `performGyroCalibration` (`src/main/sensors/gyro.c`): the samples of a
-//!   fixed duration, `gyroCalibrationDuration` = 125 (1.25 s, `pgResetFn_gyroConfig`), their mean is
-//!   the offset; moving when the standard deviation (`devStandardDeviation`, `common/maths.c`, n - 1)
-//!   of any axis exceeds `gyroMovementCalibrationThreshold` = 48 raw counts, at the 2000 dps scale
-//!   Betaflight runs every gyro at (`GYRO_SCALE_2000DPS` = 2000 / 2^15 dps per count,
-//!   `drivers/accgyro/accgyro.h`): 2.93 dps. Betaflight starts over when moving; here it fails.
-//! - Accelerometer, one position: ArduPilot `AP_InertialSensor::simple_accel_cal`: averages of 50
-//!   samples; two successive averages closer than `accel_convergence_limit` = 0.05 m/s^2 (length of
-//!   the difference) converge, the offset is their mean minus gravity (the specific force a level
-//!   vehicle reads, (0, 0, -g) in the body frame, in the board frame); not converged within "up to
-//!   10 seconds": failed. The largest offset accepted is ArduPilot's `AccelCalibrator::accept_result`
-//!   (`GRAVITY_MSS` per axis): `simple_accel_cal` itself has no limit.
-//! - Compass, minimum and maximum: Betaflight `compassUpdate` (`src/main/sensors/compass.c`, tags up
-//!   to 4.4.3; master and 4.5 fit a bias estimator instead): for 30 s (`(currentTimeUs - tCal) <
-//!   30000000`) the minimum and maximum of every axis are tracked, and the offset is
-//!   `(min + max) / 2`. Betaflight accepts whatever comes out; here the radius seen on an axis,
-//!   `(max - min) / 2`, must lie strictly between ArduPilot's `FIELD_RADIUS_MIN` = 150 mG and
-//!   `FIELD_RADIUS_MAX` = 950 mG (`CompassCalibrator.cpp`, `fit_acceptable_status`:
-//!   `radius <= FIELD_RADIUS_MIN || radius >= FIELD_RADIUS_MAX` is `FAILED_RADIUS`) on every axis.
-
 use core::f32::consts::PI;
 
 use crate::rotation::Rotation;
 
-/// Standard gravity, m/s^2 (ArduPilot `GRAVITY_MSS`).
 pub const GRAVITY_MSS: f32 = 9.806_65;
 
-/// Gyro samples averaged: Betaflight's 1.25 s at the 100 samples per second core 0 sees per IMU.
 pub const GYRO_SAMPLES: u32 = 125;
 
-/// Betaflight's moving limit, 48 counts at 2000 / 2^15 dps per count, in rad/s (standard deviation).
 pub const GYRO_MOVING_SD_RADS: f32 = 48.0 * (2000.0 / 32768.0) * PI / 180.0;
 
-/// The gyros' full scale, rad/s: 2000 dps, the scale Betaflight runs every gyro at (`GYRO_SCALE_2000DPS`).
 pub const GYRO_FULL_SCALE_RADS: f32 = 2000.0 * PI / 180.0;
 
-/// Samples per accelerometer average (ArduPilot `simple_accel_cal`: 50 points).
 pub const ACCEL_WINDOW: u32 = 50;
 
-/// Successive averages closer than this converge, m/s^2 (`accel_convergence_limit`).
 pub const ACCEL_CONVERGENCE_MSS: f32 = 0.05;
 
-/// Averages tried before the accelerometer calibration fails: 10 s at 100 samples per second.
 pub const ACCEL_WINDOWS: u32 = 20;
 
-/// The largest accelerometer offset accepted per axis, m/s^2 (`AccelCalibrator::accept_result`).
 pub const ACCEL_OFFSET_MAX_MSS: f32 = GRAVITY_MSS;
 
-/// The number of IMUs a run covers.
 pub const IMUS: usize = 2;
 
-/// The compass calibration's duration, microseconds (Betaflight: 30 s).
 pub const MAG_DURATION_US: u64 = 30_000_000;
 
-/// The smallest field radius accepted per axis, microtesla: ArduPilot `FIELD_RADIUS_MIN` = 150 mG.
 pub const MAG_RADIUS_MIN_UT: f32 = 15.0;
 
-/// The largest field radius accepted per axis, microtesla: ArduPilot `FIELD_RADIUS_MAX` = 950 mG.
 pub const MAG_RADIUS_MAX_UT: f32 = 95.0;
 
-/// The largest compass offset the parameters hold per axis, microtesla (`MAG_OFFX/Y/Z`).
 pub const MAG_OFFSET_MAX_UT: f32 = 200.0;
 
-/// Mean and variance per axis, Welford's update in `f32` (Betaflight `devPush`, `devVariance`).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Stats3 {
     n: u32,
@@ -77,7 +36,6 @@ pub struct Stats3 {
 }
 
 impl Stats3 {
-    /// No sample yet.
     pub const fn new() -> Self {
         Self {
             n: 0,
@@ -86,7 +44,6 @@ impl Stats3 {
         }
     }
 
-    /// Adds one sample.
     pub fn push(&mut self, x: [f32; 3]) {
         self.n = self.n.saturating_add(1);
         let n = self.n as f32;
@@ -97,17 +54,14 @@ impl Stats3 {
         }
     }
 
-    /// The number of samples.
     pub const fn count(&self) -> u32 {
         self.n
     }
 
-    /// The mean per axis (0 with no sample).
     pub const fn mean(&self) -> [f32; 3] {
         self.mean
     }
 
-    /// The sample variance per axis (n - 1; 0 below two samples).
     pub fn variance(&self) -> [f32; 3] {
         if self.n < 2 {
             return [0.0; 3];
@@ -117,7 +71,6 @@ impl Stats3 {
     }
 }
 
-/// The square root by Newton's method (`core` has no `f32::sqrt`); 0 for `s <= 0`.
 pub fn sqrt(s: f32) -> f32 {
     if s.is_nan() || s <= 0.0 {
         return 0.0;
@@ -129,7 +82,6 @@ pub fn sqrt(s: f32) -> f32 {
     x
 }
 
-/// The length of a vector.
 pub fn norm3(v: [f32; 3]) -> f32 {
     sqrt(v.iter().map(|x| x * x).sum::<f32>())
 }
@@ -146,23 +98,18 @@ fn add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [ax + bx, ay + by, az + bz]
 }
 
-/// One IMU's offsets, what the adapter subtracts from every sample.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ImuOffsets {
-    /// Gyro offsets, rad/s, in the board frame (after the chip's fixed rotation, before `AHRS_ORIENTATION`).
     pub gyro_rads: [f32; 3],
-    /// Accelerometer offsets, m/s^2, in the board frame.
     pub accel_ms2: [f32; 3],
 }
 
 impl ImuOffsets {
-    /// No offset.
     pub const ZERO: Self = Self {
         gyro_rads: [0.0; 3],
         accel_ms2: [0.0; 3],
     };
 
-    /// The calibrated sample: `raw - offsets` (gyro, accelerometer).
     pub fn remove(&self, gyro_rads: [f32; 3], accel_ms2: [f32; 3]) -> ([f32; 3], [f32; 3]) {
         (
             sub(gyro_rads, self.gyro_rads),
@@ -170,7 +117,6 @@ impl ImuOffsets {
         )
     }
 
-    /// The published sample from a chip sample, in the order the adapters apply: `mount` (the chip's fixed rotation), then the offsets removed (they are in the board frame), then `board` (`AHRS_ORIENTATION`).
     #[inline(always)]
     pub fn publish(
         &self,
@@ -183,7 +129,6 @@ impl ImuOffsets {
         (board.rotate(gyro), board.rotate(accel))
     }
 
-    /// The board-frame sample (`mount * chip`, offsets not removed) from a published one: `board^T * published + offsets`.
     pub fn unpublish(
         &self,
         board: Rotation,
@@ -196,7 +141,6 @@ impl ImuOffsets {
         )
     }
 
-    /// The raw sample again from a calibrated one: `calibrated + offsets`.
     pub fn restore(&self, gyro_rads: [f32; 3], accel_ms2: [f32; 3]) -> ([f32; 3], [f32; 3]) {
         (
             add(gyro_rads, self.gyro_rads),
@@ -205,26 +149,17 @@ impl ImuOffsets {
     }
 }
 
-/// Why a calibration produced no offsets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Failure {
-    /// No IMU was Ok at the start.
     NoImu,
-    /// The vehicle moved (by the source's criterion).
     Moving,
-    /// An offset is beyond the accepted limit.
     OffsetTooLarge,
-    /// Compass: a radius is not between the two bounds (the vehicle was not rotated through all
-    /// orientations).
     NotRotated,
-    /// Compass: the offsets would fall outside the parameters' range.
     OffsetOutOfRange,
-    /// Cancelled: nothing is written.
     Cancelled,
 }
 
 impl Failure {
-    /// The text after "<calibration>: ".
     pub const fn text(self) -> &'static str {
         match self {
             Self::NoImu => "no IMU Ok",
@@ -237,7 +172,6 @@ impl Failure {
     }
 }
 
-/// Counts a sample once: `true` for a `seq` not seen just before.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Fresh(Option<u32>);
 
@@ -249,7 +183,6 @@ impl Fresh {
     }
 }
 
-/// One IMU's gyro calibration.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct GyroCal {
     fresh: Fresh,
@@ -257,7 +190,6 @@ pub struct GyroCal {
 }
 
 impl GyroCal {
-    /// No sample yet.
     pub const fn new() -> Self {
         Self {
             fresh: Fresh(None),
@@ -265,24 +197,20 @@ impl GyroCal {
         }
     }
 
-    /// Adds a raw sample (rad/s) unless its `seq` was the previous one or enough are in.
     pub fn push(&mut self, seq: u32, gyro_rads: [f32; 3]) {
         if self.fresh.take(seq) && self.stats.count() < GYRO_SAMPLES {
             self.stats.push(gyro_rads);
         }
     }
 
-    /// The samples counted.
     pub const fn count(&self) -> u32 {
         self.stats.count()
     }
 
-    /// 0 to 100.
     pub fn percent(&self) -> u8 {
         (self.stats.count().min(GYRO_SAMPLES) * 100 / GYRO_SAMPLES) as u8
     }
 
-    /// `None` until [`GYRO_SAMPLES`] are in; then the mean (the offset) or the failure.
     pub fn result(&self) -> Option<Result<[f32; 3], Failure>> {
         if self.stats.count() < GYRO_SAMPLES {
             return None;
@@ -296,15 +224,12 @@ impl GyroCal {
     }
 }
 
-/// The gravity a level, still accelerometer reads in the body frame (FRD), m/s^2: specific force, up (ArduPilot `simple_accel_cal`: `rotated_gravity(0, 0, -GRAVITY_MSS)`).
 pub const BODY_GRAVITY_MSS: [f32; 3] = [0.0, 0.0, -GRAVITY_MSS];
 
-/// The gravity a level, still accelerometer reads in the board frame, m/s^2: `board^T * (0, 0, -g)` (the samples the calibration sees are un-rotated with the `board` core 1 applied).
 pub fn board_gravity(board: Rotation) -> [f32; 3] {
     board.rotate_inverse(BODY_GRAVITY_MSS)
 }
 
-/// One IMU's one-position accelerometer calibration (the vehicle level, +Z of the body down).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AccelCal {
     expected: [f32; 3],
@@ -317,7 +242,6 @@ pub struct AccelCal {
 }
 
 impl AccelCal {
-    /// No sample yet.
     pub const fn new(expected_ms2: [f32; 3]) -> Self {
         Self {
             expected: expected_ms2,
@@ -330,8 +254,6 @@ impl AccelCal {
         }
     }
 
-    /// Adds a raw sample (m/s^2, board frame) unless its `seq` was the previous one or the result
-    /// is in.
     pub fn push(&mut self, seq: u32, accel_ms2: [f32; 3]) {
         if !self.fresh.take(seq) || self.done.is_some() {
             return;
@@ -363,12 +285,10 @@ impl AccelCal {
         }
     }
 
-    /// The averages completed.
     pub const fn windows(&self) -> u32 {
         self.windows
     }
 
-    /// 0 to 100 (100 when the result is in).
     pub fn percent(&self) -> u8 {
         if self.done.is_some() {
             100
@@ -377,39 +297,28 @@ impl AccelCal {
         }
     }
 
-    /// `None` until two averages converge or the averages run out; then the offset or the failure.
     pub const fn result(&self) -> Option<Result<[f32; 3], Failure>> {
         self.done
     }
 }
 
-/// A compass calibration's measurement: the offsets (midpoints) and the radii seen, microtesla.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MagFit {
-    /// `(max + min) / 2` per axis.
     pub offset_ut: [f32; 3],
-    /// `(max - min) / 2` per axis.
     pub radius_ut: [f32; 3],
 }
 
-/// The raw field again from a published one: `published + offsets` (the adapter publishes
-/// `raw - offsets`), microtesla.
 pub fn mag_raw(published_ut: [f32; 3], offsets_ut: [f32; 3]) -> [f32; 3] {
     add(published_ut, offsets_ut)
 }
 
-/// Where a compass calibration stands.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum MagOutcome {
-    /// Still collecting.
     Running,
-    /// Accepted: write these offsets.
     Done(MagFit),
-    /// Nothing is written; the measurement the failure came from, when there is one.
     Failed(Failure, Option<MagFit>),
 }
 
-/// The compass calibration, minimum and maximum of the raw field per axis over [`MAG_DURATION_US`] of the samples' own time (a sample is counted once by its `seq`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MagCal {
     fresh: Fresh,
@@ -427,7 +336,6 @@ impl Default for MagCal {
 }
 
 impl MagCal {
-    /// No sample yet.
     pub const fn new() -> Self {
         Self {
             fresh: Fresh(None),
@@ -439,7 +347,6 @@ impl MagCal {
         }
     }
 
-    /// Adds a raw sample (microtesla, the offsets in force added back) taken at `t_us`, unless its `seq` was the previous one, the time is up, or the run was cancelled.
     pub fn push(&mut self, seq: u32, t_us: u64, field_ut: [f32; 3]) {
         if self.cancelled || self.done() || !self.fresh.take(seq) {
             return;
@@ -463,17 +370,14 @@ impl MagCal {
         self.elapsed_us >= MAG_DURATION_US
     }
 
-    /// 0 to 100: the share of the duration gone.
     pub fn percent(&self) -> u8 {
         (self.elapsed_us.min(MAG_DURATION_US) * 100 / MAG_DURATION_US) as u8
     }
 
-    /// Stops the run: it ends [`Failure::Cancelled`] and gives no offset.
     pub fn cancel(&mut self) {
         self.cancelled = true;
     }
 
-    /// Where the run stands.
     pub fn outcome(&self) -> MagOutcome {
         if self.cancelled {
             return MagOutcome::Failed(Failure::Cancelled, None);
@@ -505,12 +409,9 @@ impl MagCal {
     }
 }
 
-/// Which calibration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
-    /// Gyro, both IMUs.
     Gyro,
-    /// One-position accelerometer, both IMUs.
     Accel,
 }
 
@@ -536,18 +437,13 @@ impl Imu {
     }
 }
 
-/// Where a run stands.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Outcome {
-    /// Still collecting.
     Running,
-    /// Every IMU in the run has its offset; `None` for an IMU skipped at the start.
     Done([Option<[f32; 3]>; IMUS]),
-    /// No offset is written; the IMU the failure came from, if one.
     Failed(Failure, Option<usize>),
 }
 
-/// One calibration over both IMUs.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Run {
     kind: Kind,
@@ -556,7 +452,6 @@ pub struct Run {
 }
 
 impl Run {
-    /// A run over the IMUs that are Ok; [`Failure::NoImu`] when none is.
     pub fn start(kind: Kind, ok: [bool; IMUS], board: Rotation) -> Result<Self, Failure> {
         if !ok.iter().any(|o| *o) {
             return Err(Failure::NoImu);
@@ -574,18 +469,14 @@ impl Run {
         })
     }
 
-    /// Which calibration.
     pub const fn kind(&self) -> Kind {
         self.kind
     }
 
-    /// Whether IMU `imu` (0 or 1) is in the run.
     pub fn includes(&self, imu: usize) -> bool {
         matches!(self.imus.get(imu), Some(Some(_)))
     }
 
-    /// A raw sample of IMU `imu` (ignored for an IMU not in the run, a repeated `seq`, or after
-    /// a cancel).
     pub fn push(&mut self, imu: usize, seq: u32, gyro_rads: [f32; 3], accel_ms2: [f32; 3]) {
         if self.cancelled {
             return;
@@ -597,7 +488,6 @@ impl Run {
         }
     }
 
-    /// The progress, 0 to 100: the slowest IMU in the run.
     pub fn percent(&self) -> u8 {
         self.imus
             .iter()
@@ -607,12 +497,10 @@ impl Run {
             .unwrap_or(100)
     }
 
-    /// Stops the run: it ends [`Failure::Cancelled`] and gives no offset.
     pub fn cancel(&mut self) {
         self.cancelled = true;
     }
 
-    /// Where the run stands; a failure of any IMU fails the run.
     pub fn outcome(&self) -> Outcome {
         if self.cancelled {
             return Outcome::Failed(Failure::Cancelled, None);
@@ -645,7 +533,6 @@ mod tests {
         a.iter().zip(b).all(|(x, y)| (x - y).abs() <= tol)
     }
 
-    /// Feeds both IMUs until the run is no longer running (bounded).
     fn feed(run: &mut Run, sample: impl Fn(u32) -> ([f32; 3], [f32; 3])) -> Outcome {
         for seq in 0..10_000u32 {
             let (g, a) = sample(seq);
@@ -840,12 +727,10 @@ mod tests {
         assert_eq!(run.outcome(), Outcome::Failed(Failure::Moving, Some(1)));
     }
 
-    /// With the board rotation B = YAW_90 (not its own inverse) and nonzero offsets on every axis, the path chip sample -> published (`publish`, as the adapters apply it) -> core 0 (`unpublish`) gives the chip sample rotated by the mount M, and both calibrations recover the injected offsets.
     const MOUNT: Rotation = Rotation::Roll180;
     const GYRO_OFF: [f32; 3] = [0.012, -0.034, 0.005];
     const ACCEL_OFF: [f32; 3] = [0.15, -0.21, 0.08];
 
-    /// A still, level vehicle seen by the chip: the board-frame truth `B^T * body gravity` plus the accelerometer offset and the gyro offset, as the chip reports them (M is its own inverse).
     fn chip_sample(board: Rotation) -> ([f32; 3], [f32; 3]) {
         let accel_board = board_gravity(board);
         let accel_board = [
@@ -904,7 +789,6 @@ mod tests {
         assert_eq!(oa, ob);
     }
 
-    /// The accel reference is (0, 0, -g) for B = 0 and (0, 0, +g) for B = ROLL_180; B^T for YAW_90.
     #[test]
     fn the_accel_reference_is_the_body_gravity_in_the_board_frame() {
         assert_eq!(board_gravity(Rotation::None), [0.0, 0.0, -GRAVITY_MSS]);
@@ -952,7 +836,6 @@ mod tests {
 
     const CENTRE: [f32; 3] = [10.0, -20.0, 30.0];
 
-    /// Sample `i` of `n` on the sphere of `radius` about `centre` (golden-angle spiral).
     fn sphere(i: u32, n: u32, radius: f32, centre: [f32; 3]) -> [f32; 3] {
         let z = 1.0 - 2.0 * (i as f32 + 0.5) / n as f32;
         let r = (1.0 - z * z).sqrt();
@@ -964,7 +847,6 @@ mod tests {
         ]
     }
 
-    /// 100 samples per second for 31 s (bounded), through `sample(i)`; the outcome at the end.
     fn mag_run(sample: impl Fn(u32) -> [f32; 3]) -> MagOutcome {
         let mut cal = MagCal::new();
         for i in 0..3_100u32 {

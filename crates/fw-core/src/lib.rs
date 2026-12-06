@@ -1,6 +1,3 @@
-//! Pure `no_std` core of the MARV V2 firmware: the logic that is tested on the host.
-//! Device health, parameters, record codecs, command admission, calibration maths and the lock-free
-//! cells between the two cores.
 #![no_std]
 #![deny(unsafe_code)]
 #![cfg_attr(

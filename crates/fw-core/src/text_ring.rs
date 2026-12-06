@@ -1,36 +1,17 @@
-//! The STATUSTEXT ring shared by the ground-station links.
-//!
-//! [`DEPTH`] (8) entries in order of arrival (another depth through the const parameter `N`) and
-//! one read cursor per link: every text reaches each link once, in order. When a link falls more
-//! than `N` texts behind (it is slow, or down), the oldest
-//! texts are dropped for that link only and counted; a link that never reads holds back neither the
-//! writer nor the other links. Two sticky slots (the boot report) are kept until every link has
-//! taken them, so a link that connects later still gets them; a link takes its sticky texts first,
-//! oldest first, then the ring's.
-
-/// Entries in the ring unless `N` says otherwise.
 pub const DEPTH: usize = 8;
-/// Sticky slots (the boot report).
 pub const STICKY: usize = 2;
 
-/// The ring of `N` entries with a cursor for each of `LINKS` links (link ids `0..LINKS`).
 pub struct TextRing<T, const LINKS: usize, const N: usize = DEPTH> {
     entries: [Option<T>; N],
-    /// Sequence number of the next text written.
     head: u32,
-    /// Per link: the sequence number of the next text it reads.
     cursors: [u32; LINKS],
-    /// Per link: texts dropped before it read them.
     dropped: [u32; LINKS],
-    /// Sticky texts with their sequence number among the sticky texts.
     sticky: [Option<(u32, T)>; STICKY],
-    /// Per sticky slot: the links that have not taken it yet.
     owed: [[bool; LINKS]; STICKY],
     sticky_next: u32,
 }
 
 impl<T: Copy, const LINKS: usize, const N: usize> TextRing<T, LINKS, N> {
-    /// An empty ring.
     pub const fn new() -> Self {
         Self::starting_at(0)
     }
@@ -53,7 +34,6 @@ impl<T: Copy, const LINKS: usize, const N: usize> TextRing<T, LINKS, N> {
         }
     }
 
-    /// Appends a text for every link.
     pub fn push(&mut self, text: T) -> usize {
         if let Some(slot) = self.entries.get_mut(Self::index(self.head)) {
             *slot = Some(text);
@@ -72,7 +52,6 @@ impl<T: Copy, const LINKS: usize, const N: usize> TextRing<T, LINKS, N> {
         losers
     }
 
-    /// Keeps a text in a sticky slot until every link has taken it.
     pub fn push_sticky(&mut self, text: T) -> bool {
         let Some(free) = self.sticky.iter().position(Option::is_none) else {
             return false;
@@ -85,7 +64,6 @@ impl<T: Copy, const LINKS: usize, const N: usize> TextRing<T, LINKS, N> {
         true
     }
 
-    /// The next text for `link`: its oldest sticky text not yet taken, else the next ring entry.
     pub fn pop(&mut self, link: usize) -> Option<T> {
         if let Some(text) = self.pop_sticky(link) {
             return Some(text);
@@ -123,13 +101,11 @@ impl<T: Copy, const LINKS: usize, const N: usize> TextRing<T, LINKS, N> {
         text
     }
 
-    /// Whether `link` has a text to read (sticky or ring).
     pub fn pending(&self, link: usize) -> bool {
         let sticky = self.owed.iter().any(|owed| owed.get(link) == Some(&true));
         sticky || self.cursors.get(link).is_some_and(|&c| c != self.head)
     }
 
-    /// Texts `link` lost because it was more than `N` behind (0 for an unknown link).
     pub fn dropped(&self, link: usize) -> u32 {
         self.dropped.get(link).copied().unwrap_or(0)
     }
@@ -271,8 +247,6 @@ mod tests {
         assert_eq!(ring.dropped(1), 3);
     }
 
-    /// The ring against a per-link queue model over a bounded pseudo-random run of pushes, sticky
-    /// pushes and reads.
     #[test]
     fn matches_a_per_link_queue_model() {
         let mut ring = TextRing::<u32, 2>::new();

@@ -1,45 +1,25 @@
-//! A device self-test (`MAV_CMD_MARV_DEVICE` action 2) as its result crosses from the device's task
-//! to the action: the [`Verdict`] and the failed axes as a bit mask, never figures; the final result
-//! of the action; and its one STATUSTEXT.
-//!
-//! Failed-axis mask: IMU1 bits 0..=2 accelerometer X, Y, Z and 3..=5 gyroscope X, Y, Z; IMU2 bits
-//! 0..=2 low-g X, Y, Z, 3..=5 gyroscope, 6..=8 high-g; MAG bits 0..=3 X+, X-, Y+, Y- (the order the
-//! BMM350 runs them). [`axes`] builds the bits of one three-axis channel.
-
 use core::fmt;
 
 use mavlink_device::marv::{MarvDevice, MavResult};
 
 use crate::health::ErrorKind;
 
-/// What one self-test found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
-    /// Every tested axis passed.
     Pass,
-    /// The test completed and did not pass; the failed axes (module documentation), 0 when the
-    /// driver names none.
     Fail(u16),
-    /// The driver returned an error of this kind; nothing was judged.
     Error(ErrorKind),
-    /// The device has no self-test.
     Unsupported,
 }
 
-/// A finished self-test as the device's task publishes it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Outcome {
-    /// The request's number (the device's restart numbering: the restart that follows the test
-    /// carries the same number).
     pub number: u32,
-    /// What the test found.
     pub verdict: Verdict,
-    /// How long the driver's test took, us.
     pub took_us: u32,
 }
 
 impl Outcome {
-    /// The action's final result: ACCEPTED only when the test passed and the device came back Ok (`device_ok`, the outcome of the restart with the same number), FAILED otherwise.
     pub fn result(&self, device_ok: bool) -> MavResult {
         if self.verdict == Verdict::Pass && device_ok {
             MavResult::MAV_RESULT_ACCEPTED
@@ -49,14 +29,11 @@ impl Outcome {
     }
 }
 
-/// The mask bits of three-axis channel `channel` (0 based, in the device's order) for the axes
-/// that failed.
 pub const fn axes(channel: u8, x_failed: bool, y_failed: bool, z_failed: bool) -> u16 {
     let bits = (x_failed as u16) | ((y_failed as u16) << 1) | ((z_failed as u16) << 2);
     bits << (3 * channel)
 }
 
-/// The channel names of a three-axis device, in mask order.
 fn channels(device: MarvDevice) -> &'static [&'static str] {
     match device {
         MarvDevice::MARV_DEVICE_IMU1 => &["accel", "gyro"],
@@ -65,18 +42,12 @@ fn channels(device: MarvDevice) -> &'static [&'static str] {
     }
 }
 
-/// The magnetometer's entries, in mask order.
 const MAG_ENTRIES: [&str; 4] = ["X+", "X-", "Y+", "Y-"];
 
-/// The self-test's STATUSTEXT (at most 50 bytes for the names in use): `IMU1 self-test: PASS`, `IMU2 self-test FAIL: lowg X gyro YZ`, `MAG self-test FAIL: X+ Y-`, `IMU1 self-test: error bus`.
 pub struct Text<'a> {
-    /// The device, for its mask layout.
     pub device: MarvDevice,
-    /// Its name in the text.
     pub name: &'a str,
-    /// What the test found.
     pub verdict: Verdict,
-    /// The name of an error kind (the firmware's names).
     pub error_name: fn(ErrorKind) -> &'static str,
 }
 

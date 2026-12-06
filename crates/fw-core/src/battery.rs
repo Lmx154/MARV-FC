@@ -1,64 +1,31 @@
-//! The low-battery monitor: pure state machine on the raw pack voltage under
-//! load. It runs on core 0 at 10 Hz and hands one byte ([`Update::cell`]) to the flight core.
-//!
-//! Rules (ArduPilot `AP_BattMonitor_Backend::update_failsafes`, `AP_BattMonitor::check_failsafes`; PX4 `batteryCheck`):
-//! - LOW is `BATT_LOW_CELL` x `BATT_CELLS` volts, CRITICAL is `BATT_CRT_CELL` x `BATT_CELLS`. A level is reached when the
-//!   voltage has been below it continuously for more than `BATT_LOW_TIMER` seconds (the first sample below starts the
-//!   timer; any sample at or above the level restarts it).
-//! - Only while armed. A level only rises, and clears at disarm.
-//! - `BATT_CELLS` 0 is off; `BATT_LOW_TIMER` 0 is off (ArduPilot: "a value of zero disables low voltage errors"); a
-//!   critical threshold at or above the low one is off with a notice.
-//! - A sample older than [`STALE_MS`], or not a positive finite voltage, is no data: the timers restart and, armed, one
-//!   notice is raised.
-//!
-//! No clock and no hardware: the caller passes the time in ms. The monitor only reads the sample it is given and the armed
-//! flag; the facts for other code are [`Monitor::level`], [`Monitor::warning_reached`], [`Monitor::critical_reached`],
-//! [`Monitor::voltage_valid`] and [`Monitor::known_not_critical`].
-
-/// A sample older than this (ms) is no data.
 pub const STALE_MS: u64 = 5_000;
 
-/// The highest voltage of one lithium cell, V (full).
 pub const CELL_FULL_V: f32 = 4.2;
 
-/// A pack voltage above `cells` x [`CELL_FULL_V`] x this is implausible (PX4 `px4-battery.cpp:378-379`): the cell count is probably set too low.
 pub const PLAUSIBLE_MARGIN: f32 = 1.05;
 
-/// Bit 2 of the cell byte: the critical action is "descend" and the critical level is reached.
 pub const CELL_DESCEND: u8 = 4;
 
-/// Bit 3 of the cell byte, added by core 0: [`Monitor::known_not_critical`] (the hands-off state machine's `battery_ok`).
 pub const CELL_KNOWN_OK: u8 = 8;
 
-/// The level reached; only rises while armed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Level {
-    /// Neither level reached.
     #[default]
     None = 0,
-    /// LOW reached.
     Low = 1,
-    /// CRITICAL reached.
     Critical = 2,
 }
 
-/// The monitor's settings, as stored (the parameters `BATT_CELLS`, `BATT_LOW_CELL`, `BATT_CRT_CELL`, `BATT_LOW_TIMER`, `BATT_FS_CRT_ACT`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Config {
-    /// Cells in series; 0 is off.
     pub cells: i32,
-    /// LOW threshold per cell, V.
     pub low_cell_v: f32,
-    /// CRITICAL threshold per cell, V.
     pub crt_cell_v: f32,
-    /// Seconds below a level before it is reached; 0 is off.
     pub timer_s: i32,
-    /// The critical action: 0 warn, 1 descend.
     pub act: i32,
 }
 
 impl Config {
-    /// The parameter table's defaults: 4 cells, 3.6 V and 3.5 V per cell, 10 s, warn only.
     pub const DEFAULT: Config = Config {
         cells: 4,
         low_cell_v: 3.6,
@@ -67,7 +34,6 @@ impl Config {
         act: 0,
     };
 
-    /// What the settings amount to.
     pub fn setup(&self) -> Setup {
         if self.cells <= 0 || self.timer_s <= 0 {
             Setup::Off
@@ -81,86 +47,61 @@ impl Config {
     }
 }
 
-/// What the settings amount to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Setup {
-    /// No cells or no timer: no level is ever reached, no notice.
     Off,
-    /// The critical threshold is at or above the low one (or not a number): no level is reached; one notice.
     Inverted,
-    /// Both levels are watched.
     On,
 }
 
-/// One voltage sample.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Sample {
-    /// Pack voltage, V.
     pub volts: f32,
-    /// When it was taken, ms.
     pub t_ms: u64,
 }
 
-/// Notices of one step, a bitset; each is raised once per episode.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Notices(u8);
 
 impl Notices {
-    /// Armed with no usable sample for [`STALE_MS`].
     pub const NO_DATA: Notices = Notices(1);
-    /// The voltage is above `cells` x 4.2 V x 1.05: the cell count is probably too low.
     pub const IMPLAUSIBLE: Notices = Notices(1 << 1);
-    /// The settings are `Setup::Inverted`.
     pub const INVERTED: Notices = Notices(1 << 2);
 
-    /// Whether every bit of `other` is set.
     pub const fn contains(self, other: Notices) -> bool {
         self.0 & other.0 == other.0
     }
 
-    /// No notice.
     pub const fn is_empty(self) -> bool {
         self.0 == 0
     }
 }
 
-/// What one step decided.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Update {
-    /// The level now.
     pub level: Level,
-    /// The level reached by this step, if it rose.
     pub rose: Option<Level>,
-    /// The voltage of the newest usable sample (0 when there is none).
     pub volts: f32,
-    /// The notices raised by this step.
     pub notices: Notices,
-    /// The byte for the flight core: bits 0 and 1 the level, [`CELL_DESCEND`] when the level is critical and the action
-    /// is 1.
     pub cell: u8,
 }
 
-/// Whether the flight core's cell byte asks for the descent.
 pub const fn cell_descends(cell: u8) -> bool {
     cell & CELL_DESCEND != 0
 }
 
-/// Whether the flight core's cell byte says CRITICAL is reached (armed, latched until disarm; whatever the action).
 pub const fn cell_critical(cell: u8) -> bool {
     cell & 3 == Level::Critical as u8
 }
 
-/// Whether the flight core's cell byte says LOW (or CRITICAL) is reached (armed, latched until disarm).
 pub const fn cell_low(cell: u8) -> bool {
     cell & 3 >= Level::Low as u8
 }
 
-/// Whether the flight core's cell byte carries [`CELL_KNOWN_OK`].
 pub const fn cell_known_ok(cell: u8) -> bool {
     cell & CELL_KNOWN_OK != 0
 }
 
-/// The monitor's state.
 #[derive(Clone, Copy, Debug)]
 pub struct Monitor {
     level: Level,
@@ -182,7 +123,6 @@ impl Default for Monitor {
 }
 
 impl Monitor {
-    /// Nothing reached, no sample seen.
     pub const fn new() -> Self {
         Self {
             level: Level::None,
@@ -198,7 +138,6 @@ impl Monitor {
         }
     }
 
-    /// One step (call at 10 Hz): `now_ms` the time, `armed` the gate's armed state, `sample` the newest voltage sample (the same one may be given again: it is used once).
     pub fn step(&mut self, cfg: &Config, now_ms: u64, armed: bool, sample: Option<Sample>) -> Update {
         let mut notices = 0u8;
         let setup = cfg.setup();
@@ -269,7 +208,6 @@ impl Monitor {
         }
     }
 
-    /// ArduPilot's timer for one level: true once the voltage has been below `threshold_v` for more than `window_ms`.
     fn timer(since: &mut Option<u64>, s: Sample, threshold_v: f32, window_ms: u64) -> bool {
         if s.volts < threshold_v {
             let start = *since.get_or_insert(s.t_ms);
@@ -280,27 +218,22 @@ impl Monitor {
         }
     }
 
-    /// The level reached since arming.
     pub fn level(&self) -> Level {
         self.level
     }
 
-    /// LOW or CRITICAL has been reached since arming.
     pub fn warning_reached(&self) -> bool {
         self.level >= Level::Low
     }
 
-    /// CRITICAL has been reached since arming.
     pub fn critical_reached(&self) -> bool {
         self.level == Level::Critical
     }
 
-    /// The newest sample is usable: a positive finite voltage no older than [`STALE_MS`].
     pub fn voltage_valid(&self) -> bool {
         self.fresh
     }
 
-    /// The battery is known not to be critical: the monitor is on (cells, timer and thresholds set), the voltage is valid and CRITICAL has not been reached.
     pub fn known_not_critical(&self) -> bool {
         self.setup == Setup::On && self.fresh && self.level != Level::Critical
     }
@@ -312,8 +245,6 @@ mod tests {
 
     const DEFAULT: Config = Config::DEFAULT;
 
-    /// Runs the monitor at 10 Hz from `t0` for `secs` seconds at constant `volts`, returning the end time and the
-    /// first rise.
     fn run(m: &mut Monitor, cfg: &Config, t0: u64, secs: u64, volts: f32, armed: bool) -> (u64, Option<(Level, u64)>) {
         let mut first = None;
         let mut t = t0;
@@ -559,7 +490,6 @@ mod tests {
         assert!(m.voltage_valid());
     }
 
-    /// By text: the monitor's source reaches no gate, no disarm and no throttle, and holds no voltage literal outside the defaults and the plausibility constants.
     #[test]
     fn the_source_reaches_no_gate_disarm_or_throttle() {
         let source = include_str!("battery.rs");
@@ -574,7 +504,6 @@ mod tests {
         }
     }
 
-    /// The recorded pack voltage of a flight log (BAT, instance 0, two armed windows, 10 Hz) replayed through the monitor.
     #[test]
     fn log_286_replay_fires_where_the_pre_study_did() {
         let csv = include_str!("battery_log286_bat.csv");

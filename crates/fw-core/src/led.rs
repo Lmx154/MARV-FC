@@ -1,134 +1,74 @@
-//! The status LED's display: what the one LED shows, as a pure
-//! function of the device rows, a few flags, the brightness level and the time since boot.
-//!
-//! Boot: steady white until [`ROLL_CALL_START_MS`], then the roll call (nine blinks, one per device
-//! in the order IMU1, IMU2, BARO, MAG, GNSS, BATT, RC, SD, ESC: green OK, red FAILED, yellow
-//! anything else), then the running display: a one-second pulse whose colour is the highest row
-//! that applies (see [`Mode`]). Three quick flashes (green good, red bad) are drawn over it when a
-//! settings save or a calibration ends; an event that arrives before the roll call has finished
-//! waits for its end, and at most one waits (a newer one replaces an older one).
-//!
-//! No hardware and no clock: the caller passes the time. The colour type is this module's own (three
-//! bytes), so the crate does not depend on the LED driver.
-
 use crate::health::State;
 
-/// The LED's colour, 8 bits per channel (the driver scales it by the brightness).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Colour {
-    /// Red.
     pub r: u8,
-    /// Green.
     pub g: u8,
-    /// Blue.
     pub b: u8,
 }
 
 impl Colour {
-    /// All channels off.
     pub const BLACK: Self = Self::new(0, 0, 0);
-    /// Steady colour of the first seconds after boot.
     pub const WHITE: Self = Self::new(255, 255, 255);
-    /// OK; the good flashes; GNSS fix.
     pub const GREEN: Self = Self::new(0, 255, 0);
-    /// FAILED; the bad flashes; a vital device failed.
     pub const RED: Self = Self::new(255, 0, 0);
-    /// Anything else in the roll call; something degraded.
     pub const YELLOW: Self = Self::new(255, 255, 0);
-    /// Nothing wrong, no GNSS fix; half of the calibration alternation.
     pub const BLUE: Self = Self::new(0, 0, 255);
-    /// A motor is being commanded.
     pub const PURPLE: Self = Self::new(160, 0, 255);
 
-    /// A colour from its channels.
     pub const fn new(r: u8, g: u8, b: u8) -> Self {
         Self { r, g, b }
     }
 }
 
-/// What to show now: the colour and the driver's brightness (0 dark, 255 full).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Output {
-    /// The colour before the brightness scaling.
     pub colour: Colour,
-    /// 0 to 255.
     pub brightness: u8,
 }
 
 impl Output {
-    /// Dark (one canonical value, so that a change of "dark colour" is never a change).
     pub const DARK: Self = Self {
         colour: Colour::BLACK,
         brightness: 0,
     };
 }
 
-/// Index of IMU1 in [`Inputs::rows`] (the roll call's order).
 pub const IMU1: usize = 0;
-/// Index of IMU2.
 pub const IMU2: usize = 1;
-/// Index of the barometer.
 pub const BARO: usize = 2;
-/// Index of the magnetometer.
 pub const MAG: usize = 3;
-/// Index of the GNSS receiver.
 pub const GNSS: usize = 4;
-/// Index of the battery monitor.
 pub const BATT: usize = 5;
-/// Index of the radio receiver.
 pub const RC: usize = 6;
-/// Index of the SD card.
 pub const SD: usize = 7;
-/// Index of the ESCs.
 pub const ESC: usize = 8;
-/// The number of rows the display reads (the roll call's blinks).
 pub const ROWS: usize = 9;
 
-/// What the display reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Inputs {
-    /// The nine rows' health states in roll-call order (the index constants of this module).
     pub rows: [State; ROWS],
-    /// The motor test's spin is active.
     pub motor_spin: bool,
-    /// A calibration is running.
     pub calibrating: bool,
-    /// A log is open on the SD card.
     pub log_open: bool,
-    /// The latest GNSS sample is younger than 3 s and has a 3D fix or better.
     pub gnss_fix: bool,
-    /// `LED_BRIGHT`: 0 off, 1 dim, 2 medium, 3 bright (see [`level_brightness`]).
     pub level: i32,
-    /// The low-battery monitor's level: 0 none, 1 LOW, 2 CRITICAL (`fw_core::battery::Level`).
     pub battery: u8,
 }
 
-/// The roll call starts this long after boot (ms); the ESCs are stable from about 5.4 s.
 pub const ROLL_CALL_START_MS: u32 = 6000;
-/// One roll-call blink's lit time (ms).
 pub const BLINK_ON_MS: u32 = 200;
-/// The dark time after each roll-call blink (ms).
 pub const BLINK_OFF_MS: u32 = 150;
-/// The roll call's end (ms since boot): nine blinks of 350 ms.
 pub const ROLL_CALL_END_MS: u32 = ROLL_CALL_START_MS + ROWS as u32 * (BLINK_ON_MS + BLINK_OFF_MS);
 
-/// The pulse's period (ms).
 pub const PULSE_MS: u32 = 1000;
-/// The pulse's lowest brightness, in thousandths of the level.
 pub const PULSE_MIN_PERMILLE: u32 = 150;
-/// The double blink's lit time of each blink and the dark time between them (ms); then dark to the
-/// end of the pulse's period.
 pub const DOUBLE_BLINK_MS: u32 = 100;
-/// The calibration alternation's half period: blue, white, blue, ... at 5 Hz (ms).
 pub const ALTERNATE_MS: u32 = 100;
-/// A flash's lit time and the dark time after it (ms).
 pub const FLASH_MS: u32 = 100;
-/// The number of flashes of an event.
 pub const FLASHES: u32 = 3;
-/// The time an event's flashes take (ms).
 pub const EVENT_MS: u32 = FLASHES * 2 * FLASH_MS;
 
-/// The driver brightness of a level: 0 off, 1 -> 20, 2 -> 80, 3 and above -> 255 (a level below 0 is off).
 pub const fn level_brightness(level: i32) -> u8 {
     match level {
         i32::MIN..=0 => 0,
@@ -138,28 +78,18 @@ pub const fn level_brightness(level: i32) -> u8 {
     }
 }
 
-/// The running display's row that applies, highest first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
-    /// Red, double blink: IMU1, IMU2, BARO, MAG or BATT is FAILED.
     VitalFailed,
-    /// Red at 5 Hz: the battery monitor reached CRITICAL.
     BatteryCritical,
-    /// Yellow at 5 Hz: the battery monitor reached LOW.
     BatteryLow,
-    /// Purple, solid: a motor is being commanded.
     MotorSpin,
-    /// Blue / white at 5 Hz: a calibration is running.
     Calibrating,
-    /// Yellow pulse: something is degraded, recovering or failed, or no log is open.
     Attention,
-    /// Green pulse: a GNSS fix.
     GnssFix,
-    /// Blue pulse: otherwise.
     Normal,
 }
 
-/// The row that applies. RC or ESC merely ABSENT or STARTING (radio off, no battery) is `Normal`.
 pub fn mode(inputs: &Inputs) -> Mode {
     let row = |i: usize| inputs.rows.get(i).copied().unwrap_or(State::Absent);
     if [IMU1, IMU2, BARO, MAG, BATT]
@@ -192,7 +122,6 @@ pub fn mode(inputs: &Inputs) -> Mode {
     }
 }
 
-/// The roll call's colour for a row: green OK, red FAILED, yellow anything else.
 pub const fn roll_call_colour(state: State) -> Colour {
     match state {
         State::Ok => Colour::GREEN,
@@ -201,7 +130,6 @@ pub const fn roll_call_colour(state: State) -> Colour {
     }
 }
 
-/// The pulse's brightness in thousandths of the level at `now_ms`: a smoothstep up over the first half of each period and down over the second, between [`PULSE_MIN_PERMILLE`] and 1000.
 pub const fn pulse_permille(now_ms: u32) -> u32 {
     let phase = now_ms % PULSE_MS;
     let half = PULSE_MS / 2;
@@ -227,8 +155,6 @@ fn lit(colour: Colour, brightness: u8) -> Output {
     }
 }
 
-/// The display without the event flashes: white, the roll call, then the running row, at `now_ms`
-/// since boot.
 pub fn display(inputs: &Inputs, now_ms: u32) -> Output {
     let base = level_brightness(inputs.level);
     if now_ms < ROLL_CALL_START_MS {
@@ -271,17 +197,13 @@ pub fn display(inputs: &Inputs, now_ms: u32) -> Output {
     }
 }
 
-/// The LED's state: the event flashes and the one waiting event. Everything else is [`display`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Led {
-    /// The event waiting (true good, false bad); a newer one replaces it.
     pending: Option<bool>,
-    /// The flashes in progress: (good, start in ms since boot).
     flashing: Option<(bool, u32)>,
 }
 
 impl Led {
-    /// An LED with nothing pending.
     pub const fn new() -> Self {
         Self {
             pending: None,
@@ -289,12 +211,10 @@ impl Led {
         }
     }
 
-    /// A save or a calibration ended: good (accepted) or bad (failed).
     pub fn event(&mut self, good: bool) {
         self.pending = Some(good);
     }
 
-    /// What to show at `now_ms` since boot (not going back in time between calls).
     pub fn show(&mut self, inputs: &Inputs, now_ms: u32) -> Output {
         if let Some((_, start)) = self.flashing
             && now_ms.saturating_sub(start) >= EVENT_MS
@@ -347,7 +267,6 @@ mod tests {
         }
     }
 
-    /// A time well after the roll call, at the start of a pulse period.
     const RUN: u32 = 20_000;
 
     #[test]
@@ -704,7 +623,6 @@ mod tests {
         assert_eq!(display(&healthy(), 0).colour, Colour::WHITE);
     }
 
-    /// CRITICAL is red and LOW yellow at 5 Hz (100 ms on, 100 ms off), above the motor spin, the calibration and the yellow pulse, below a failed vital device; level 0 changes nothing.
     #[test]
     fn the_battery_levels_blink_at_5_hz_above_row_2_and_below_row_1() {
         let base = |battery| Inputs { battery, ..healthy() };

@@ -6,6 +6,9 @@ edition = "2024"
 publish = false
 license = "MIT"
 
+
+[package.metadata.marv]
+comment-free = true
 [workspace]
 members = ["crates/fw-core", "crates/fw-flight", "crates/fw-settings"]
 resolver = "3"

@@ -1,75 +1,35 @@
-//! The mapping from firmware state to the SYS_STATUS bits.
-//!
-//! Pure functions over plain values, from the per-device health rows to what the ground station
-//! is sent: the three SYS_STATUS sensor masks ([`sensor_masks`]), the HEARTBEAT `system_status`
-//! ([`system_status`]) and the dialect's `MARV_DEVICE_STATUS` row ([`device_status`]). Invariant: the health
-//! bit of a device is set if and only if it is Ok and not stuck; for the receiver, if and only if the port is locked.
-//!
-//! # Bit table
-//!
-//! | device | bits |
-//! |---|---|
-//! | IMU1 | 3D_GYRO + 3D_ACCEL |
-//! | IMU2 | 3D_GYRO2 + 3D_ACCEL2 |
-//! | MAG | 3D_MAG |
-//! | BARO | ABSOLUTE_PRESSURE |
-//! | GNSS | GPS |
-//! | RC (receiver) | RC_RECEIVER |
-//! | BATT | BATTERY |
-//! | SD | LOGGING |
-//! | PSRAM, LED, ESC | none |
-//!
-//! A device with no row in the slice sets no bit; two rows of one device are ORed.
-
 use crate::health::{Counters, ErrorKind, State};
 use mavlink_device::dialect::MavState;
 use mavlink_device::marv::{
     MARV_DEVICE_STATUS_DATA, MarvDevice, MarvDeviceError, MarvDeviceState, MavSysStatusSensor,
 };
 
-/// Time since boot after which the HEARTBEAT no longer says BOOT, whatever the rows say.
 pub const BOOT_WINDOW_MS: u64 = 3_000;
 
-/// Value of `last_sample_age_ms` when the device has never delivered a sample.
 pub const AGE_NEVER: u16 = u16::MAX;
 
-/// Largest age reported for a device that has delivered a sample (one below [`AGE_NEVER`]).
 pub const AGE_MAX: u16 = u16::MAX - 1;
 
-/// Bit 0 of the `flags` of a `MARV_DEVICE_STATUS` row: the sample source is HIL.
 pub const FLAG_HIL: u8 = 1;
 
-/// Bit 1 of the `flags` of a `MARV_DEVICE_STATUS` row: a self-test is running.
 pub const FLAG_SELF_TEST: u8 = 2;
 
-/// One device as the status mapping sees it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DeviceRow {
-    /// The device the row is about.
     pub device: MarvDevice,
-    /// The device answered its identity this boot.
     pub present: bool,
-    /// The state of its health machine.
     pub state: State,
-    /// The supervisor has flagged its task as stuck.
     pub stuck: bool,
-    /// The receiver's port is locked. Read for the receiver (RC) only, whose health is this fact.
     pub locked: bool,
 }
 
-/// The three SYS_STATUS sensor masks.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SensorMasks {
-    /// `onboard_control_sensors_present`.
     pub present: u32,
-    /// `onboard_control_sensors_enabled`.
     pub enabled: u32,
-    /// `onboard_control_sensors_health`.
     pub health: u32,
 }
 
-/// The SYS_STATUS bits of a device (the SD card is LOGGING, as in ArduPilot); 0 for the devices that
-/// have none (PSRAM, LED, ESC).
 pub fn sensor_bits(device: MarvDevice) -> u32 {
     match device {
         MarvDevice::MARV_DEVICE_IMU1 => {
@@ -101,7 +61,6 @@ fn is_enabled(row: &DeviceRow) -> bool {
     )
 }
 
-/// Ok and not stuck; for the receiver, locked.
 fn is_healthy(row: &DeviceRow) -> bool {
     match row.device {
         MarvDevice::MARV_DEVICE_RC => row.locked,
@@ -126,12 +85,10 @@ fn masks_with(rows: &[DeviceRow], healthy: fn(&DeviceRow) -> bool) -> SensorMask
     masks
 }
 
-/// The SYS_STATUS masks for the given rows: `present` = answered its identity this boot, `enabled` = Starting, Ok, Degraded or Recovering, `health` = Ok and not stuck (the receiver: locked).
 pub fn sensor_masks(rows: &[DeviceRow]) -> SensorMasks {
     masks_with(rows, is_healthy)
 }
 
-/// The HEARTBEAT `system_status`.
 pub fn system_status(rows: &[DeviceRow], now_ms: u64, calibrating: bool) -> MavState {
     let starting = rows.iter().any(|row| row.state == State::Starting);
     if starting && now_ms < BOOT_WINDOW_MS {
@@ -143,26 +100,16 @@ pub fn system_status(rows: &[DeviceRow], now_ms: u64, calibrating: bool) -> MavS
     }
 }
 
-/// What one `MARV_DEVICE_STATUS` row is built from.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StatusInput {
-    /// The device the row is about.
     pub device: MarvDevice,
-    /// The state of its health machine.
     pub state: State,
-    /// Its counters and last error.
     pub counters: Counters,
-    /// The supervisor has flagged its task as stuck (reported as Failed with error STUCK).
     pub stuck: bool,
-    /// Samples delivered since boot.
     pub samples: u32,
-    /// Age of the last sample in ms; `None` = never.
     pub last_sample_age_ms: Option<u32>,
-    /// The sample source is HIL (flag bit 0).
     pub hil: bool,
-    /// A self-test is running (flag bit 1).
     pub self_test: bool,
-    /// Time since boot in ms.
     pub time_boot_ms: u32,
 }
 
@@ -200,7 +147,6 @@ fn age_field(age: Option<u32>) -> u16 {
     }
 }
 
-/// Builds the `MARV_DEVICE_STATUS` row.
 pub fn device_status(input: &StatusInput) -> MARV_DEVICE_STATUS_DATA {
     let (state, last_error) = if input.stuck {
         (State::Failed, ErrorKind::Stuck)
@@ -268,7 +214,6 @@ mod tests {
         ErrorKind::Stuck,
     ];
 
-    /// The bits of the MAVLink standard, as literals (not read from the dialect).
     fn literal_bits(device: MarvDevice) -> u32 {
         match device {
             MarvDevice::MARV_DEVICE_IMU1 => 0x01 | 0x02,
@@ -345,7 +290,6 @@ mod tests {
         }
     }
 
-    /// A table of every device in a fixed mixed baseline.
     fn baseline() -> [DeviceRow; 11] {
         let mut rows = ALL_DEVICES.map(|d| row(d, true, State::Ok, false, true));
         for (i, r) in rows.iter_mut().enumerate() {
@@ -357,7 +301,6 @@ mod tests {
         rows
     }
 
-    /// Checks I4.1 and the present/enabled rules exhaustively against `f`; returns the number of violations and the number of cases checked.
     fn check_exhaustive(f: fn(&[DeviceRow]) -> SensorMasks) -> (usize, usize) {
         let base = baseline();
         let mut violations = 0;

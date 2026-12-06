@@ -1,29 +1,14 @@
-//! The relay of the flight log ring into the main log ring.
-//!
-//! [`relay`] is the pure body of core 0's collector tick: it walks the readable records of the flight ring,
-//! takes each length from [`dflog::TYPES`] by type id and copies the record into the destination ring.
-//! A record the destination has no room for is dropped (counted there) but still consumed from the source,
-//! so a stalled card never backs up into the flight core; with no destination everything is consumed.
-//! Bytes that are not a record header (`A3 95 <type>`) are skipped one at a time ([`Relayed::skipped`]);
-//! a record cut short by the readable end is skipped with the rest. Only bytes readable at the call start are walked.
-
 use crate::dflog::{self, HEAD1, HEAD2, HEADER_LEN};
 use crate::xcore::{LogConsumer, LogProducer};
 
-/// What one call of [`relay`] did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Relayed {
-    /// Records copied into the destination.
     pub copied: u32,
-    /// Records the destination had no room for: dropped (counted by the destination), consumed.
     pub dropped: u32,
-    /// Records consumed with no destination.
     pub discarded: u32,
-    /// Bytes skipped because they were not a record header, or a record cut short.
     pub skipped: u32,
 }
 
-/// Moves the records readable in `src` into `dst`; see the module documentation.
 pub fn relay<const S: usize, const D: usize>(
     src: &mut LogConsumer<'_, S>,
     dst: Option<&mut LogProducer<'_, D>>,
@@ -31,7 +16,6 @@ pub fn relay<const S: usize, const D: usize>(
     relay_with(src, dst.map(|ring| |record: &[u8]| ring.push(record)))
 }
 
-/// [`relay`] into any destination: `push` takes one whole record and says whether it fitted (`false`: dropped, and the destination counts it).
 pub fn relay_with<const S: usize, F: FnMut(&[u8]) -> bool>(
     src: &mut LogConsumer<'_, S>,
     mut push: Option<F>,
@@ -86,7 +70,6 @@ mod tests {
     use crate::xcore::LogRing;
     use std::vec::Vec;
 
-    /// A record of type `id` whose `TimeUS` is `t` and whose other bytes are `t as u8`.
     fn record(id: u8, t: u64) -> Vec<u8> {
         let len = dflog::TYPES
             .iter()
@@ -106,7 +89,6 @@ mod tests {
         all
     }
 
-    /// The mix used by the tests: ESC (40), RCS (28), FDS (19).
     fn mix(n: u64) -> Vec<Vec<u8>> {
         (0..n)
             .map(|t| {
@@ -219,7 +201,6 @@ mod tests {
         assert_eq!(drain(&mut dc), good);
     }
 
-    /// The board's collector relays into an `ExtLogRing` (PSRAM): same records, same order, the destination counts what does not fit, and the source is consumed all the same.
     #[test]
     #[allow(unsafe_code, reason = "`PsramReady::new`: a host test has no PSRAM to wait for")]
     fn relay_with_an_external_ring_destination_copies_whole_records_and_counts_drops() {

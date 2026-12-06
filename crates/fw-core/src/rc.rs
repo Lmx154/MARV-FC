@@ -1,59 +1,30 @@
-//! The radio receiver's row (RC): whether the radio link is up, from what the receiver port
-//! reports. Report only: no health machine, no recovery (the port recovers by itself).
-//!
-//! - CRSF lock with a stick report younger than [`FRESH_US`]: Ok, link up.
-//! - MAVLink lock with a RADIO_STATUS younger than [`FRESH_US`] whose `rssi` is above 0: Ok, link up.
-//!   The receiver keeps sending RADIO_STATUS with `rssi` 0 while the transmitter is off, so the
-//!   lock alone does not mean the link is up.
-//! - Either lock otherwise: Degraded, last error Timeout, link down.
-//! - Searching: Starting until the first lock since boot, then Degraded; link down.
-//!
-//! "Link up" is the row's health (SYS_STATUS RC_RECEIVER): it is what the firmware puts into
-//! [`DeviceRow::locked`](crate::sys_status::DeviceRow::locked).
-
 use crate::health::{ErrorKind, State};
 
-/// A stick report (CRSF) or RADIO_STATUS (MAVLink) older than this does not count, in us.
 pub const FRESH_US: u64 = 1_000_000;
 
-/// The port's state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PortMode {
-    /// Not locked, alternating between the two bauds.
     Searching,
-    /// Locked on CRSF.
     Crsf,
-    /// Locked on MAVLink.
     Mavlink,
 }
 
-/// What the port reported, as the row needs it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RcInput {
-    /// The port's state now.
     pub mode: PortMode,
-    /// The port has locked at least once since boot.
     pub ever_locked: bool,
-    /// Now, on the clock of the timestamps below, in us.
     pub now_us: u64,
-    /// When the latest stick report was read, in us.
     pub last_sticks_us: Option<u64>,
-    /// The latest RADIO_STATUS: its `rssi` and when it was read, in us.
     pub radio_status: Option<(u8, u64)>,
 }
 
-/// The row's state, whether the radio link is up (the health bit), and its last error.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RcVerdict {
-    /// The row's state.
     pub state: State,
-    /// The radio link is up.
     pub link_up: bool,
-    /// The row's last error.
     pub last_error: ErrorKind,
 }
 
-/// The rule of the module documentation.
 pub fn verdict(input: &RcInput) -> RcVerdict {
     let fresh = |t_us: u64| input.now_us.saturating_sub(t_us) < FRESH_US;
     let locked = |up: bool| RcVerdict {
@@ -84,7 +55,6 @@ pub fn verdict(input: &RcInput) -> RcVerdict {
     }
 }
 
-/// The next MARV_DEVICE_STATUS row on the radio: `changed` (a row whose state differs from the state last sent) goes out of turn, but never twice in a row; otherwise the row at `cursor` goes in turn.
 pub fn pick_row(
     changed: Option<usize>,
     cursor: usize,
@@ -100,7 +70,6 @@ pub fn pick_row(
     }
 }
 
-/// The sticks that may feed MANUAL_CONTROL: the latest stick report (its channels in us and when it was read) only when it came from CRSF and is younger than [`FRESH_US`] (strictly).
 pub fn crsf_sticks(
     latest: Option<([u16; 16], u64)>,
     from_crsf: bool,
@@ -110,29 +79,19 @@ pub fn crsf_sticks(
     (from_crsf && now_us.saturating_sub(at_us) < FRESH_US).then_some(channels)
 }
 
-/// The values of a CRSF GPS frame (type 0x02), in the units of its `Gps` struct in `crsf-codec`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CrsfGps {
-    /// Degrees times 1e7.
     pub latitude_e7: i32,
-    /// Degrees times 1e7.
     pub longitude_e7: i32,
-    /// 0.1 km/h.
     pub groundspeed_dkmh: u16,
-    /// 0.01 degree.
     pub heading_cdeg: u16,
-    /// Metres above mean sea level, within [`CRSF_MIN_ALTITUDE_M`] to [`CRSF_MAX_ALTITUDE_M`].
     pub altitude_m: i32,
-    /// Satellites used.
     pub satellites: u8,
 }
 
-/// Lowest altitude sent, in m: Betaflight's wire value 0 (`betaflight-telemetry-crsf.c`, `crsfFrameGps`: `constrain(altCm / 100 + 1000, 0, 5000)`).
 pub const CRSF_MIN_ALTITUDE_M: i32 = -1000;
-/// Highest altitude sent, in m: Betaflight's wire value 5000.
 pub const CRSF_MAX_ALTITUDE_M: i32 = 4000;
 
-/// The GNSS sample's values as a CRSF GPS frame's: speed mm/s to 0.1 km/h rounded half up (`(mm_s * 36 + 500) / 1000`, Betaflight's `(cm_s * 36 + 50) / 100` from a finer unit, clamped to `u16`), altitude mm to whole metres (floor) clamped to -1000..=4000 m as Betaflight does.
 pub fn crsf_gps(
     lat_e7: Option<i32>,
     lon_e7: Option<i32>,
@@ -155,7 +114,6 @@ pub fn crsf_gps(
     }
 }
 
-/// Whether the GNSS row's latest sample (read at `sample_t_us`) is newer than the one last sent as a GPS frame (`last_sent_us`; `None` before the first): then this call of the telemetry hook sends the GPS frame (fix or no fix), otherwise the battery frame.
 pub fn gps_frame_due(sample_t_us: Option<u64>, last_sent_us: Option<u64>) -> bool {
     match (sample_t_us, last_sent_us) {
         (Some(t), Some(sent)) => t > sent,
@@ -164,66 +122,43 @@ pub fn gps_frame_due(sample_t_us: Option<u64>, last_sent_us: Option<u64>) -> boo
     }
 }
 
-/// Roll, pitch, yaw in -1..1 (right, forward, clockwise positive); throttle in
-/// 0..1 (0 at the bottom). Normalised on core 0.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Sticks {
-    /// Roll.
     pub roll: f32,
-    /// Pitch.
     pub pitch: f32,
-    /// Throttle.
     pub throttle: f32,
-    /// Yaw.
     pub yaw: f32,
 }
 
-/// The three-position mode switch on channel 6, decoded in thirds of the normalised channel (`fw_settings::rc::mode_switch`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Switch3 {
-    /// Lowest third; also an absent channel 6 or an invalid RC6_MIN/RC6_MAX.
     Low,
-    /// Middle third.
     Middle,
-    /// Highest third.
     High,
 }
 
-/// Where a stick report came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RcSource {
-    /// A CRSF stick frame.
     Crsf,
-    /// A receiver report: an RC_CHANNELS_OVERRIDE that passed [`receiver_report`].
     Receiver,
 }
 
-/// The receiver's own MAVLink sender ids (ExpressLRS defaults): system 255, component 68.
 pub const RECEIVER_SYSTEM_ID: u8 = 255;
-/// See [`RECEIVER_SYSTEM_ID`].
 pub const RECEIVER_COMPONENT_ID: u8 = 68;
 
-/// An RC_CHANNELS_OVERRIDE (already addressed to this vehicle or to all, the port's target rule) is a receiver report only from (`RECEIVER_SYSTEM_ID`, `RECEIVER_COMPONENT_ID`) and with none of channels 1 to 8 at 0 or 65535 (MAVLink's "release" and "ignore").
 pub fn receiver_report(system_id: u8, component_id: u8, channels_us: &[u16; 16]) -> bool {
     system_id == RECEIVER_SYSTEM_ID
         && component_id == RECEIVER_COMPONENT_ID
         && channels_us.iter().take(8).all(|&c| c != 0 && c != u16::MAX)
 }
 
-/// One stick report as normalised sticks, with the board time it was read, us.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RcSample {
-    /// The normalised sticks.
     pub sticks: Sticks,
-    /// Channel 5 in the arm position, same report.
     pub arm: bool,
-    /// Channel 6, the mode switch, same report.
     pub switch6: Switch3,
-    /// Where the report came from.
     pub source: RcSource,
-    /// Channel 8, the mission switch, ON (the arm switch's rule), same report.
     pub mission: bool,
-    /// Board time the report was read, us.
     pub t_us: u64,
 }
 
@@ -238,7 +173,6 @@ mod tests {
     const FRESH: u64 = NOW - (FRESH_US - 1);
     const STALE: u64 = NOW - FRESH_US;
 
-    /// (mode, ever locked, last stick report, latest RADIO_STATUS) -> (state, link up, last error)
     type Row = (
         PortMode,
         bool,
@@ -479,7 +413,6 @@ mod tests {
         assert!(!gps_frame_due(None, Some(1)), "no sample");
     }
 
-    /// Only the receiver's own ids with live channels 1 to 8 make a receiver report.
     #[test]
     fn n19_receiver_report_filter() {
         let live = [1500u16; 16];

@@ -1,43 +1,24 @@
-//! The SD card's volume: block 0 must be an MBR whose partition 1 is a
-//! FAT32 partition, type 0x0B (CHS) or 0x0C (LBA). Anything else (no 0x55AA, type 0x07 exFAT/NTFS,
-//! 0xEE GPT, an empty entry, a FAT boot sector with no partition table) is the wrong format.
-
-/// Offset of partition entry 1 in block 0.
 const ENTRY1: usize = 0x1be;
-/// Offset of the partition type in an entry.
 const TYPE: usize = 4;
-/// Offset of the first block (LBA, little-endian u32) in an entry.
 const FIRST: usize = 8;
-/// Offset of the block count (little-endian u32) in an entry.
 const COUNT: usize = 12;
-/// Offset of the boot signature 0x55 0xAA.
 const SIGNATURE: usize = 510;
 
-/// MBR partition 1 when it is a FAT32 partition inside the card.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Partition {
-    /// 0x0B or 0x0C.
     pub kind: u8,
-    /// The partition's first block.
     pub first_block: u32,
-    /// The partition's length in blocks.
     pub blocks: u32,
 }
 
-/// Why block 0 does not describe a FAT32 volume.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WrongFormat {
-    /// No 0x55AA at byte 510: no MBR at all.
     NoSignature,
-    /// Partition 1's type is not 0x0B or 0x0C (0x07 exFAT/NTFS, 0xEE GPT, 0 empty, ...).
     Type(u8),
-    /// Partition 1 starts at block 0 or has no blocks.
     Empty,
-    /// Partition 1 reaches past the end of the card.
     BeyondCard,
 }
 
-/// Partition 1 of `block0` (the card's first 512 bytes) on a card of `capacity_blocks` blocks.
 pub fn partition1(block0: &[u8; 512], capacity_blocks: u64) -> Result<Partition, WrongFormat> {
     let byte = |at: usize| block0.get(at).copied().unwrap_or(0);
     let word = |at: usize| u32::from_le_bytes([byte(at), byte(at + 1), byte(at + 2), byte(at + 3)]);
@@ -67,10 +48,8 @@ pub fn partition1(block0: &[u8; 512], capacity_blocks: u64) -> Result<Partition,
 mod tests {
     use super::*;
 
-    /// A real card: SanDisk 64 GB, 124 735 488 blocks.
     const CARD: u64 = 124_735_488;
 
-    /// Block 0 with partition 1 = (`kind`, `first`, `blocks`) and the signature.
     fn mbr(kind: u8, first: u32, blocks: u32) -> [u8; 512] {
         let mut b = [0u8; 512];
         b[ENTRY1 + 1..ENTRY1 + 4].copy_from_slice(&[0xfe, 0xff, 0xff]);

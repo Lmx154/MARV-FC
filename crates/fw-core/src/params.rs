@@ -1,52 +1,29 @@
-//! The parameter table, its metadata and the `ParamStore` implementation.
-//!
-//! One static [`ParamDef`] per parameter; [`Params`] holds the values and decides whether a write
-//! is accepted. Everything is polled: after writes the firmware takes [`Params::dirty`], the two
-//! per-device masks and the last [`Notice`]; nothing is called back. The table itself (the real
-//! parameters) is the device modules'; this module only checks and stores it.
-
 use mavlink_device::{ParamError, ParamName, ParamStore, ParamValue};
 
-/// Most entries a table can have (the capacity of the flash record).
 pub const MAX_ENTRIES: usize = 169;
 
-/// Highest device id a definition may carry; the per-device masks are `u32` (bit = device id).
 pub const MAX_DEVICE: u8 = 31;
 
-/// How an accepted write takes effect.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Apply {
-    /// Through the device's `configure`: the device's whole candidate configuration is validated before the value is stored, and the device's APPLY request is raised.
     Configure,
-    /// Only after a reboot.
     Reboot,
-    /// Read by the running code on its next use (calibration offsets, for example).
     Live,
 }
 
-/// One parameter's static definition.
 #[derive(Clone, Copy, Debug)]
 pub struct ParamDef {
-    /// `<PREFIX>_<NAME>`, at most 16 characters of `A-Z`, `0-9`, `_`.
     pub name: &'static str,
-    /// The `MARV_DEVICE` id the parameter belongs to (1 IMU1, 2 IMU2, 3 BARO, 4 MAG, 5 GNSS, 6 BATT, 7 RC); 0 is the system, no device.
     pub device: u8,
-    /// The value after "all to defaults" and the value the flash record omits.
     pub default: ParamValue,
-    /// Smallest accepted value; the same type as `default`.
     pub min: ParamValue,
-    /// Largest accepted value; the same type as `default`.
     pub max: ParamValue,
-    /// Writes are refused.
     pub read_only: bool,
-    /// A calibration result: "calibration to defaults" resets it.
     pub calibration: bool,
-    /// How an accepted write takes effect.
     pub apply: Apply,
 }
 
 impl ParamDef {
-    /// An `I32` definition, writable, not a calibration.
     pub const fn i32(
         name: &'static str,
         device: u8,
@@ -67,7 +44,6 @@ impl ParamDef {
         }
     }
 
-    /// An `F32` definition, writable, not a calibration.
     pub const fn f32(
         name: &'static str,
         device: u8,
@@ -88,68 +64,46 @@ impl ParamDef {
         }
     }
 
-    /// The same definition, read only.
     pub const fn with_read_only(mut self) -> Self {
         self.read_only = true;
         self
     }
 
-    /// The same definition, marked as a calibration result.
     pub const fn with_calibration(mut self) -> Self {
         self.calibration = true;
         self
     }
 }
 
-/// What is wrong with a table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TableErrorKind {
-    /// The name is not a valid [`ParamName`].
     InvalidName,
-    /// An earlier entry has the same name.
     DuplicateName,
-    /// `default`, `min` and `max` are not all of one type.
     MixedTypes,
-    /// An `F32` bound (or default) is NaN or infinite.
     NonFiniteBound,
-    /// `min` is above `max`.
     MinAboveMax,
-    /// `default` is outside `[min, max]`.
     DefaultOutOfRange,
-    /// The device id is above [`MAX_DEVICE`].
     DeviceTooHigh,
-    /// More than [`MAX_ENTRIES`] entries; the error's index is the first one over.
     TooManyEntries,
-    /// More entries than the store's const-generic capacity; the index is the first one over.
     StorageTooSmall,
 }
 
-/// A table that [`Params::new`] refused, and the entry at fault.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TableError {
-    /// Position of the entry in the table.
     pub index: u16,
-    /// What is wrong with it.
     pub kind: TableErrorKind,
 }
 
-/// Why a write was refused, as a notice for the ground station.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NoticeKind {
-    /// The parameter is read only.
     ReadOnly,
-    /// The value has the other type.
     WrongType,
-    /// Outside `[min, max]`, or not finite.
     OutOfRange,
-    /// The device's validator refused the candidate configuration, with its text.
     Rejected(&'static str),
-    /// An accepted `Reboot`-class change.
     AppliesAfterReboot,
 }
 
 impl NoticeKind {
-    /// The text for a STATUSTEXT.
     pub const fn text(self) -> &'static str {
         match self {
             Self::ReadOnly => "read only",
@@ -161,29 +115,20 @@ impl NoticeKind {
     }
 }
 
-/// The last thing worth a STATUSTEXT: which parameter and why.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Notice {
-    /// Index of the parameter.
     pub index: u16,
-    /// Name of the parameter.
     pub name: ParamName,
-    /// What happened.
     pub kind: NoticeKind,
 }
 
-/// Why [`Params::load`] did not apply a value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoadError {
-    /// No parameter has this name.
     UnknownName,
-    /// The value has the other type.
     WrongType,
-    /// The value is outside `[min, max]` or not finite.
     OutOfRange,
 }
 
-/// A device's whole configuration as it would be after a write: every parameter reads as stored, except the one being written, which reads as the proposed value.
 #[derive(Clone, Copy, Debug)]
 pub struct Candidate<'a> {
     defs: &'a [ParamDef],
@@ -193,7 +138,6 @@ pub struct Candidate<'a> {
 }
 
 impl Candidate<'_> {
-    /// The value of parameter `name` in the candidate; `None` if there is no such parameter.
     pub fn get(&self, name: &str) -> Option<ParamValue> {
         let i = self
             .defs
@@ -206,7 +150,6 @@ impl Candidate<'_> {
         }
     }
 
-    /// [`Self::get`] when the parameter exists and is an `I32`.
     pub fn i32(&self, name: &str) -> Option<i32> {
         match self.get(name)? {
             ParamValue::I32(v) => Some(v),
@@ -214,7 +157,6 @@ impl Candidate<'_> {
         }
     }
 
-    /// [`Self::get`] when the parameter exists and is an `F32`.
     pub fn f32(&self, name: &str) -> Option<f32> {
         match self.get(name)? {
             ParamValue::F32(v) => Some(v),
@@ -223,10 +165,8 @@ impl Candidate<'_> {
     }
 }
 
-/// A device's pure validator: `Ok` to accept the candidate configuration, or the reason to refuse.
 pub type Validator = fn(&Candidate<'_>) -> Result<(), &'static str>;
 
-/// Bit-for-bit equality (`-0.0` differs from `0.0`; the same NaN equals itself).
 fn bits_eq(a: ParamValue, b: ParamValue) -> bool {
     match (a, b) {
         (ParamValue::I32(x), ParamValue::I32(y)) => x == y,
@@ -235,7 +175,6 @@ fn bits_eq(a: ParamValue, b: ParamValue) -> bool {
     }
 }
 
-/// `None` if `v` has another type than the definition; otherwise whether it is finite and in range.
 fn in_range(def: &ParamDef, v: ParamValue) -> Option<bool> {
     match (v, def.min, def.max) {
         (ParamValue::I32(x), ParamValue::I32(lo), ParamValue::I32(hi)) => Some(x >= lo && x <= hi),
@@ -290,7 +229,6 @@ fn check_entry(defs: &[ParamDef], i: usize, def: &ParamDef) -> Result<(), TableE
     Ok(())
 }
 
-/// The parameter store: a validated static table, `N` value slots, and the polled state (dirty flag, per-device masks, last notice).
 pub struct Params<const N: usize> {
     defs: &'static [ParamDef],
     values: [ParamValue; N],
@@ -302,7 +240,6 @@ pub struct Params<const N: usize> {
 }
 
 impl<const N: usize> Params<N> {
-    /// Validates `defs` and builds a store holding every default.
     pub fn new(defs: &'static [ParamDef]) -> Result<Self, TableError> {
         let fail = |i: usize, kind| TableError {
             index: u16::try_from(i).unwrap_or(u16::MAX),
@@ -332,7 +269,6 @@ impl<const N: usize> Params<N> {
         })
     }
 
-    /// Installs the validator run before a `Configure`-class write of any parameter of `device`.
     pub fn set_validator(&mut self, device: u8, validator: Validator) -> bool {
         match self.validators.get_mut(usize::from(device)) {
             Some(slot) => {
@@ -343,7 +279,6 @@ impl<const N: usize> Params<N> {
         }
     }
 
-    /// The stored value of the parameter called `name`, for a device's start.
     pub fn get_named(&self, name: &str) -> Option<ParamValue> {
         let i = self
             .defs
@@ -352,34 +287,26 @@ impl<const N: usize> Params<N> {
         self.values.get(i).copied()
     }
 
-    /// Whether an accepted change (or a reset that changed a value) is not yet saved.
     pub fn dirty(&self) -> bool {
         self.dirty
     }
 
-    /// Marks the store saved.
     pub fn clear_dirty(&mut self) {
         self.dirty = false;
     }
 
-    /// Devices (bit = device id) with an accepted `Configure`-class change since the last call; clears the mask.
     pub fn take_configure_mask(&mut self) -> u32 {
         core::mem::take(&mut self.configure_mask)
     }
 
-    /// Devices (bit = device id) with an accepted `Live`-class change since the last call;
-    /// clears the mask.
     pub fn take_live_mask(&mut self) -> u32 {
         core::mem::take(&mut self.live_mask)
     }
 
-    /// The last notice (one slot: a newer one replaces an older one); clears it.
     pub fn take_notice(&mut self) -> Option<Notice> {
         self.notice.take()
     }
 
-    /// The values that differ bit-for-bit from their default, in table order: what the flash
-    /// record stores.
     pub fn non_default(&self) -> impl Iterator<Item = (ParamName, ParamValue)> + '_ {
         self.defs
             .iter()
@@ -388,7 +315,6 @@ impl<const N: usize> Params<N> {
             .filter_map(|(def, value)| Some((ParamName::new(def.name).ok()?, *value)))
     }
 
-    /// Boot-time load of one stored value: applied if the name exists, the type matches and the value is in range.
     pub fn load(&mut self, name: &ParamName, value: ParamValue) -> Result<bool, LoadError> {
         let i = self
             .defs
@@ -409,12 +335,10 @@ impl<const N: usize> Params<N> {
         }
     }
 
-    /// MAV_CMD_PREFLIGHT_STORAGE "all to defaults".
     pub fn reset_all(&mut self) -> u16 {
         self.reset(false)
     }
 
-    /// "Calibration to defaults": as [`Self::reset_all`], for the `calibration` parameters only.
     pub fn reset_calibration(&mut self) -> u16 {
         self.reset(true)
     }
@@ -593,7 +517,6 @@ mod tests {
         assert_eq!(p.take_live_mask(), 0);
     }
 
-
     fn table_err<const N: usize>(defs: &'static [ParamDef]) -> TableError {
         Params::<N>::new(defs).err().unwrap()
     }
@@ -753,7 +676,6 @@ mod tests {
         assert!(!p.set_validator(32, v_imu1));
     }
 
-
     fn refused(p: &mut Params<16>, i: u16, v: ParamValue, err: ParamError, kind: NoticeKind) {
         let before = p.get(i);
         let _ = p.take_notice();
@@ -872,7 +794,6 @@ mod tests {
         assert_eq!(p.take_notice(), None);
     }
 
-
     #[test]
     fn echo_equals_stored_on_every_accepted_path() {
         let mut p = store();
@@ -941,7 +862,6 @@ mod tests {
         );
         assert_quiet(&mut p);
     }
-
 
     #[test]
     fn configure_set_raises_exactly_that_device() {
@@ -1019,7 +939,6 @@ mod tests {
         assert_eq!(NoticeKind::Rejected("why").text(), "why");
     }
 
-
     #[test]
     fn validator_sees_the_whole_candidate() {
         let mut p = store();
@@ -1083,7 +1002,6 @@ mod tests {
         );
         assert_eq!(p.get(ODR1), Some(ParamValue::I32(1000)));
     }
-
 
     #[test]
     fn non_default_yields_exactly_the_changed_values() {
@@ -1163,7 +1081,6 @@ mod tests {
         assert_quiet(&mut p);
     }
 
-
     fn changed_store() -> Params<16> {
         let mut p = store();
         p.set(BAUD, ParamValue::I32(57_600)).unwrap();
@@ -1217,7 +1134,6 @@ mod tests {
         p.reset_calibration();
         assert!(p.dirty());
     }
-
 
     struct Rng(u64);
     impl Rng {

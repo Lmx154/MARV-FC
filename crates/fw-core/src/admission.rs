@@ -1,93 +1,42 @@
-//! The rule for accepting an action.
-//!
-//! Two pure parts, no I/O, no clock of its own, no statics:
-//!
-//! - [`classify`]: a command and its seven parameters become a recognised [`Classified`] action or a
-//!   [`Refusal`] (UNSUPPORTED, or DENIED with a short text for a STATUSTEXT).
-//! - [`ActionBook`]: the admission order and the books of the one long
-//!   action that may run at a time, firmware-wide. The firmware passes `armed`, `hil`, the link id and
-//!   `now_ms` as plain values, executes the action itself, and reports progress and the result back.
-//!
-//! The calibrations are `MAV_CMD_PREFLIGHT_CALIBRATION` (241): param1 = 1 the gyroscope, param5 = 4 the
-//! accelerometer (each ends FAILED after [`CALIBRATION_MAX_MS`]), param2 = 1 the compass (the user rotates
-//! the vehicle for 30 s; it ends FAILED after [`MAG_CALIBRATION_MAX_MS`]); each only with every other
-//! parameter zero. The all-zero 241 cancels the running calibration.
-//!
-//! `MAV_CMD_DO_MOTOR_TEST` (209) is not a long action: [`MotorTest`] admits it (ACCEPTED at once, no
-//! IN_PROGRESS, nothing in the book) and numbers the [`TestCmd`] the firmware hands to the flight core.
-//!
-//! The ACKs of a long action: the answer to the command is IN_PROGRESS (0 %); later
-//! [`ActionBook::next_ack`] hands out IN_PROGRESS with the percentage at 2 Hz, then the one final ACK,
-//! both only for the link the command came from.
-
 use mavlink_device::marv::{MarvDevice, MavCmd, MavResult};
 use mavlink_device::{CommandOutcome, CommandRequest, LateAck, Peer};
 
 use crate::esc::{TEST_BURST_MAX_US, TEST_CAP, TestCmd, line_of_element};
 
-/// Maximum duration of a gyroscope or accelerometer calibration, in milliseconds.
 pub const CALIBRATION_MAX_MS: u64 = 15_000;
-/// Maximum duration of the compass calibration, in milliseconds (the user rotates the vehicle for 30 s).
 pub const MAG_CALIBRATION_MAX_MS: u64 = 40_000;
-/// Maximum duration of a storage action, in milliseconds.
 pub const STORAGE_MAX_MS: u64 = 3_000;
-/// Maximum duration of a device action (restart, self-test), in milliseconds.
 pub const DEVICE_MAX_MS: u64 = 5_000;
-/// Maximum duration of a reboot request, in milliseconds.
 pub const REBOOT_MAX_MS: u64 = 3_000;
-/// Minimum time between two progress ACKs, in milliseconds (2 Hz).
 pub const PROGRESS_PERIOD_MS: u64 = 500;
 
-/// The DENIED text for a command that exists but is not built yet.
 const NOT_YET: &str = "not supported yet";
 
-/// A long action the firmware may be asked to run.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Action {
-    /// Gyroscope calibration (`PREFLIGHT_CALIBRATION` param1 = 1).
     GyroCalibration,
-    /// One-position accelerometer calibration (`PREFLIGHT_CALIBRATION` param5 = 4).
     AccelCalibration,
-    /// Compass (magnetometer) calibration (`PREFLIGHT_CALIBRATION` param2 = 1); at most
-    /// [`MAG_CALIBRATION_MAX_MS`].
     MagCalibration,
-    /// Reload the parameters from flash (`PREFLIGHT_STORAGE` param1 = 0).
     StorageReload,
-    /// Save the parameters now (`PREFLIGHT_STORAGE` param1 = 1).
     StorageSave,
-    /// All parameters to their defaults (`PREFLIGHT_STORAGE` param1 = 2 or 4).
     StorageDefaultsAll,
-    /// The calibration parameters to their defaults (`PREFLIGHT_STORAGE` param1 = 3).
     StorageDefaultsCalibration,
-    /// Reboot (`PREFLIGHT_REBOOT_SHUTDOWN` param1 = 1).
     Reboot,
-    /// Restart one device (`MAV_CMD_MARV_DEVICE` action 1).
     DeviceRestart(MarvDevice),
-    /// Self-test one device (`MAV_CMD_MARV_DEVICE` action 2).
     DeviceSelfTest(MarvDevice),
-    /// The motor learner's live map into its parameters, then the flash save (`MAV_CMD_USER_1` param1 = 2; admitted
-    /// with [`ActionBook::admit_action`]).
     LearnSave,
-    /// The motor learner's parameters to their defaults, then the flash save (`MAV_CMD_USER_1` param1 = 3; admitted
-    /// with [`ActionBook::admit_action`]).
     LearnClear,
 }
 
-/// The kind of an [`Action`], which decides its maximum duration and the HIL rule.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActionClass {
-    /// A sensor calibration: refused in HIL, ends the HEARTBEAT in CALIBRATING.
     Calibration,
-    /// A parameter storage action.
     Storage,
-    /// A reboot.
     Reboot,
-    /// A device restart or self-test.
     Device,
 }
 
 impl Action {
-    /// The class of the action.
     pub const fn class(self) -> ActionClass {
         match self {
             Self::GyroCalibration | Self::AccelCalibration | Self::MagCalibration => {
@@ -104,7 +53,6 @@ impl Action {
         }
     }
 
-    /// The time after which a running action ends FAILED by itself, in milliseconds: the compass calibration has [`MAG_CALIBRATION_MAX_MS`], the other calibrations [`CALIBRATION_MAX_MS`].
     pub const fn max_duration_ms(self) -> u64 {
         match self.class() {
             ActionClass::Calibration => match self {
@@ -118,25 +66,18 @@ impl Action {
     }
 }
 
-/// What a command means, when the first build recognises it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Classified {
-    /// A long action; at most one runs at a time.
     Long(Action),
-    /// The all-zero `PREFLIGHT_CALIBRATION`: cancel the running calibration (PX4's convention).
     CancelCalibration,
 }
 
-/// Why a command is refused before admission looks at the state of the vehicle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refusal {
-    /// A command this firmware does not know at all.
     Unsupported,
-    /// A known command with parameters it does not accept; the text goes to a STATUSTEXT.
     Denied(&'static str),
 }
 
-/// `v` as an integer, only if it is finite and exactly that integer (1.5, NaN, 1e9 select nothing).
 fn int(v: f32) -> Option<i32> {
     if !v.is_finite() || v.abs() >= 1.0e9 {
         return None;
@@ -145,7 +86,6 @@ fn int(v: f32) -> Option<i32> {
     (n as f32 == v).then_some(n)
 }
 
-/// True when parameter number `idx` (0 based) equals `val` and every other parameter is zero.
 fn only(params: &[f32; 7], idx: usize, val: f32) -> bool {
     params
         .iter()
@@ -207,7 +147,6 @@ fn classify_device(params: &[f32; 7]) -> Result<Classified, Refusal> {
     }
 }
 
-/// Classify a command and its seven parameters.
 pub fn classify(command: MavCmd, params: &[f32; 7]) -> Result<Classified, Refusal> {
     match command {
         MavCmd::MAV_CMD_PREFLIGHT_CALIBRATION => classify_calibration(params),
@@ -224,25 +163,17 @@ pub fn classify(command: MavCmd, params: &[f32; 7]) -> Result<Classified, Refusa
     }
 }
 
-/// What the firmware must do besides sending the answer of a decision.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Effect {
-    /// Nothing.
     None,
-    /// Start this action now (it is the running action in the books).
     Start(Action),
-    /// Stop the running calibration; its final ACK (CANCELLED) is already in the books.
     CancelCalibration,
 }
 
-/// The decision of [`ActionBook::admit`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Decision {
-    /// The answer to the command: what [`Telemetry::command`](mavlink_device::Telemetry::command) returns.
     pub outcome: CommandOutcome,
-    /// What the firmware does besides.
     pub effect: Effect,
-    /// A short reason for a STATUSTEXT, for a DENIED answer.
     pub text: Option<&'static str>,
 }
 
@@ -272,7 +203,6 @@ impl From<Refusal> for Decision {
     }
 }
 
-/// The running action and what is still owed for it.
 #[derive(Clone, Copy, Debug)]
 struct Running {
     action: Action,
@@ -283,24 +213,18 @@ struct Running {
     started_ms: u64,
     percent: u8,
     next_progress_ms: u64,
-    /// `Some` once the action has ended: the final ACK is owed until it is handed out.
     result: Option<CommandOutcome>,
-    /// The origin link is lost: no ACK is owed, the books are freed when the action ends.
     orphan: bool,
-    /// The admission's number ([`ActionBook::saver_job`]): a result for another number is stale ([`ActionBook::finish_job`]).
     generation: u32,
 }
 
-/// The books of the one long action that may run at a time, firmware-wide.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ActionBook {
     slot: Option<Running>,
-    /// The number of the last admission (wrapping).
     generation: u32,
 }
 
 impl ActionBook {
-    /// Empty books: nothing runs.
     pub const fn new() -> Self {
         Self {
             slot: None,
@@ -308,7 +232,6 @@ impl ActionBook {
         }
     }
 
-    /// The action that is running (not yet ended), if any.
     pub fn running(&self) -> Option<Action> {
         self.slot
             .as_ref()
@@ -316,13 +239,11 @@ impl ActionBook {
             .map(|r| r.action)
     }
 
-    /// True when an action is in the books (running, or ended with its final ACK still owed): the state in which [`ActionBook::admit`] answers TEMPORARILY_REJECTED.
     pub fn busy(&mut self, now_ms: u64) -> bool {
         self.expire(now_ms);
         self.slot.is_some()
     }
 
-    /// End by itself, FAILED, an action past its maximum duration. Returns the action that ended now.
     fn expire(&mut self, now_ms: u64) -> Option<Action> {
         let run = self.slot.as_mut()?;
         let elapsed = now_ms.saturating_sub(run.started_ms);
@@ -336,7 +257,6 @@ impl ActionBook {
         ended
     }
 
-    /// Free the books of an ended action whose origin link is lost.
     fn reap(&mut self) {
         if self
             .slot
@@ -347,12 +267,10 @@ impl ActionBook {
         }
     }
 
-    /// Apply the maximum durations at `now_ms`.
     pub fn tick(&mut self, now_ms: u64) -> Option<Action> {
         self.expire(now_ms)
     }
 
-    /// Decide what happens to a command that arrived on link `link`.
     pub fn admit(
         &mut self,
         req: &CommandRequest,
@@ -373,10 +291,6 @@ impl ActionBook {
         self.admit_action(action, req, link, armed, now_ms)
     }
 
-    /// Admit `action`, already recognised from `req` (the station's learn save and clear, which [`classify`] does not
-    /// know; [`ActionBook::admit`] after its own checks): the same command, sender and parameters as the action in the
-    /// books is a retransmission (IN_PROGRESS with its percentage, nothing starts); any other request while the books
-    /// are busy, or while `armed`, is TEMPORARILY_REJECTED; else the action starts (IN_PROGRESS 0 %).
     pub fn admit_action(
         &mut self,
         action: Action,
@@ -425,9 +339,6 @@ impl ActionBook {
         }
     }
 
-    /// The action the flash saver task runs on a wake at `now_ms`: the running action (its time limit applied first)
-    /// when it is a save, a reload, a learn save or a learn clear, with its admission's number for [`ActionBook::finish_job`];
-    /// `None` for a stale or expired wake.
     pub fn saver_job(&mut self, now_ms: u64) -> Option<(Action, u32)> {
         self.expire(now_ms);
         self.slot
@@ -456,8 +367,6 @@ impl ActionBook {
         }
     }
 
-    /// The firmware reports the progress of the running action, in percent (above 100 is cut to 100).
-    /// Ignored when nothing runs.
     pub fn set_progress(&mut self, now_ms: u64, percent: u8) {
         self.expire(now_ms);
         if let Some(run) = self.slot.as_mut().filter(|r| r.result.is_none()) {
@@ -465,19 +374,14 @@ impl ActionBook {
         }
     }
 
-    /// The firmware reports the end of the running action with its final result.
     pub fn finish(&mut self, now_ms: u64, result: MavResult) -> bool {
         self.finish_outcome(now_ms, CommandOutcome::new(result))
     }
 
-    /// [`ActionBook::finish`] with the whole final answer: its `result_param2` goes out in the final ACK.
     pub fn finish_outcome(&mut self, now_ms: u64, outcome: CommandOutcome) -> bool {
         self.finish_if(now_ms, None, outcome)
     }
 
-    /// The flash saver's end of the job [`ActionBook::saver_job`] gave it: ignored (false) unless the action in the books is
-    /// still that admission (`generation`), so a result that outlived its entry (time limit, ACK delivered, another action
-    /// admitted) cannot end the next one.
     pub fn finish_job(&mut self, now_ms: u64, generation: u32, outcome: CommandOutcome) -> bool {
         self.finish_if(now_ms, Some(generation), outcome)
     }
@@ -498,7 +402,6 @@ impl ActionBook {
         }
     }
 
-    /// The next due COMMAND_ACK for link `link`, for the firmware's `Telemetry::acks` of that link: the final ACK of the ended action (handed out once, then the books are free), or an IN_PROGRESS with the percentage at most every [`PROGRESS_PERIOD_MS`]; `None` otherwise, and always `None` for a link that is not the origin of the action.
     pub fn next_ack(&mut self, link: u8, now_ms: u64) -> Option<LateAck> {
         self.expire(now_ms);
         let run = self.slot.as_mut()?;
@@ -525,7 +428,6 @@ impl ActionBook {
         None
     }
 
-    /// Link `link` can no longer carry its ACKs (it is gone for good): if it is the origin of the action, the ACKs owed are dropped (the books are freed at once if the action has ended; a running action keeps running and its books are freed when it ends).
     pub fn link_lost(&mut self, link: u8) {
         if let Some(run) = self.slot.as_mut().filter(|r| r.link == link) {
             run.orphan = true;
@@ -534,12 +436,8 @@ impl ActionBook {
     }
 }
 
-
-/// The highest throttle of a motor test, in percent (param3).
 pub const MOTOR_TEST_PERCENT_MAX: f32 = 5.0;
-/// The longest spin of a motor test, in seconds (param4).
 pub const MOTOR_TEST_SECONDS_MAX: f32 = 3.0;
-/// Throttle levels per percent: 2000 levels are 100 % (`dshot_spin` `step_level`, `dshot/hil/src/bin/dshot_spin.rs` 202-206, "each at least 1"; 5 % is level 100).
 const LEVELS_PER_PERCENT: f32 = 20.0;
 
 const _: () = assert!(
@@ -559,24 +457,16 @@ const MT_COUNT: &str = "motor test: count must be 0 or 1";
 const MT_ORDER: &str = "motor test: order must be 0 or 2";
 const MT_PARAM7: &str = "motor test: param7 must be 0";
 
-/// What a `MAV_CMD_DO_MOTOR_TEST` asks for, parameters checked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MotorTestRequest {
-    /// Stop now (param3 = 0).
     Stop,
-    /// Spin the motor `motor` (1..=4, the board label M1..M4) at throttle `level` (of 2000) for
-    /// `duration_us`.
     Spin {
-        /// M1..M4.
         motor: u8,
-        /// 1..=[`TEST_CAP`].
         level: u16,
-        /// 1..=3 000 000 us.
         duration_us: u64,
     },
 }
 
-/// The motor-test table: param1 a whole number 1-4, param2 0, param3 0 (stop) or above 0 up to 5.0, param4 above 0 up to 3.0 when param3 > 0 (ignored for a stop), param5 0 or 1, param6 0 or 2, param7 0.
 pub fn classify_motor_test(params: &[f32; 7]) -> Result<(u8, MotorTestRequest), &'static str> {
     let [p1, p2, p3, p4, p5, p6, p7] = *params;
     let motor = match int(p1) {
@@ -617,22 +507,15 @@ pub fn classify_motor_test(params: &[f32; 7]) -> Result<(u8, MotorTestRequest), 
     ))
 }
 
-/// The decision of [`MotorTest::admit`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MotorTestDecision {
-    /// The answer to the command: ACCEPTED at once, TEMPORARILY_REJECTED or DENIED.
     pub outcome: CommandOutcome,
-    /// For DENIED: the STATUSTEXT, "motor test: <reason>".
     pub text: Option<&'static str>,
-    /// For ACCEPTED: the whole command to write to the flight core's cell (a new `seq`).
     pub cmd: Option<TestCmd>,
-    /// The motor (1..=4) of an accepted command.
     pub motor: u8,
-    /// For an accepted spin: its level (of 2000), else 0.
     pub level: u16,
 }
 
-/// Core 0's record of the motor test: the `seq` of the last command it gave the flight core, and until when the last accepted spin runs.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MotorTest {
     seq: u32,
@@ -640,7 +523,6 @@ pub struct MotorTest {
 }
 
 impl MotorTest {
-    /// Nothing sent yet: the first command gets `seq` 1.
     pub const fn new() -> Self {
         Self {
             seq: 0,
@@ -648,12 +530,10 @@ impl MotorTest {
         }
     }
 
-    /// True while a spin accepted here is not over: its `until_us` is not reached and no stop was accepted since.
     pub fn spin_active(&self, now_us: u64) -> bool {
         self.spin_until_us.is_some_and(|until| now_us < until)
     }
 
-    /// The next `seq`: counts from 1 and skips 0 on wrap (the flight core treats 0 as done, and ignores a change of fields under the same `seq`).
     fn next_seq(&mut self) -> u32 {
         self.seq = match self.seq.wrapping_add(1) {
             0 => 1,
@@ -662,7 +542,6 @@ impl MotorTest {
         self.seq
     }
 
-    /// Decide a `MAV_CMD_DO_MOTOR_TEST` with `params` at board time `now_us`.
     pub fn admit(
         &mut self,
         params: &[f32; 7],
@@ -1134,20 +1013,17 @@ mod tests {
         assert_eq!(Action::LearnSave.class(), ActionClass::Storage);
         assert_eq!(Action::LearnClear.max_duration_ms(), STORAGE_MAX_MS);
         let save = req(LRN, LRN_SAVE, GCS);
-        // Armed, the books free: refused, nothing in the books.
         let mut b = ActionBook::new();
         let d = b.admit_action(Action::LearnSave, &save, 1, true, 0);
         assert_eq!(d.outcome.result, MavResult::MAV_RESULT_TEMPORARILY_REJECTED);
         assert_eq!(d.effect, Effect::None);
         assert_eq!(b.running(), None);
         assert!(!b.busy(0));
-        // Busy with another action: refused, the other keeps running.
         admit(&mut b, &req(STO, SAVE, GCS), false, false, 10);
         let d = b.admit_action(Action::LearnClear, &req(LRN, LRN_CLEAR, GCS), 1, false, 20);
         assert_eq!(d.outcome.result, MavResult::MAV_RESULT_TEMPORARILY_REJECTED);
         assert_eq!(d.effect, Effect::None);
         assert_eq!(b.running(), Some(Action::StorageSave));
-        // Admitted: IN_PROGRESS 0 %, it starts; every other request is refused while it runs.
         let mut b = ActionBook::new();
         let d = b.admit_action(Action::LearnSave, &save, 1, false, 100);
         assert_eq!(d.outcome, CommandOutcome::in_progress(0));
@@ -1160,14 +1036,12 @@ mod tests {
         assert_eq!(d.outcome.result, MavResult::MAV_RESULT_TEMPORARILY_REJECTED);
         let d = b.admit_action(Action::LearnSave, &req(LRN, LRN_SAVE, OTHER), 1, false, 110);
         assert_eq!(d.outcome.result, MavResult::MAV_RESULT_TEMPORARILY_REJECTED);
-        // A retransmission (same command, sender, parameters) is IN_PROGRESS, armed or not, on either link.
         for (armed, link) in [(false, 1), (true, 1), (true, 0)] {
             let d = b.admit_action(Action::LearnSave, &save, link, armed, 120);
             assert_eq!(d.outcome, CommandOutcome::in_progress(0));
             assert_eq!(d.effect, Effect::None);
         }
         assert_eq!(b.running(), Some(Action::LearnSave));
-        // Its time limit is the storage class's.
         assert_eq!(b.tick(100 + STORAGE_MAX_MS - 1), None);
         assert_eq!(b.tick(100 + STORAGE_MAX_MS), Some(Action::LearnSave));
         assert_eq!(
@@ -1199,7 +1073,6 @@ mod tests {
             assert_eq!(b.next_ack(1, 1_201), None);
             assert!(!b.busy(1_201));
         }
-        // After the time limit the late ACK is the limit's FAILED with code 0, not the late report.
         let mut b = ActionBook::new();
         b.admit_action(Action::LearnClear, &req(LRN, LRN_CLEAR, GCS), 0, false, 0);
         let late = CommandOutcome { result: MavResult::MAV_RESULT_ACCEPTED, progress: 0, result_param2: 3 };
@@ -1208,7 +1081,6 @@ mod tests {
             b.next_ack(0, STORAGE_MAX_MS).map(|a| a.outcome),
             Some(CommandOutcome::new(MavResult::MAV_RESULT_FAILED))
         );
-        // `finish` is `finish_outcome` with code 0.
         let mut b = ActionBook::new();
         b.admit(&req(STO, SAVE, GCS), 0, false, false, 0);
         assert!(b.finish(10, MavResult::MAV_RESULT_ACCEPTED));
@@ -1218,42 +1090,34 @@ mod tests {
         );
     }
 
-    /// I4 review: a saver result that outlived its entry (time limit, final ACK delivered, a new action admitted) must not
-    /// end the new entry; on caf7a84 `finish_outcome` ended whichever action was in the books.
     #[test]
     fn stale_saver_result_does_not_finish_the_next_action() {
         let mut b = ActionBook::new();
         admit(&mut b, &req(STO, SAVE, GCS), false, false, 1_000);
         let (action, old) = b.saver_job(1_010).expect("the save is the job");
         assert_eq!(action, Action::StorageSave);
-        // The save runs past its limit: the books end it FAILED and the final ACK goes out.
         assert_eq!(b.tick(1_000 + STORAGE_MAX_MS), Some(Action::StorageSave));
         assert_eq!(
             b.next_ack(0, 1_000 + STORAGE_MAX_MS).map(|a| a.outcome.result),
             Some(MavResult::MAV_RESULT_FAILED)
         );
-        // A new save is admitted and its saver job taken.
         let t = 1_000 + STORAGE_MAX_MS + 5;
         let d = admit(&mut b, &req(STO, SAVE, OTHER), false, false, t);
         assert_eq!(d.effect, Effect::Start(Action::StorageSave));
         let (_, new) = b.saver_job(t).expect("the new save is the job");
         assert_ne!(new, old);
-        // The old save's late result: ignored, the new save still runs.
         assert!(!b.finish_job(t + 1, old, CommandOutcome::new(MavResult::MAV_RESULT_ACCEPTED)));
         assert_eq!(b.running(), Some(Action::StorageSave));
         assert_eq!(b.next_ack(0, t + 1), None, "no final ACK for the new save");
-        // Its own result ends it.
         let fin = CommandOutcome::new(MavResult::MAV_RESULT_FAILED);
         assert!(b.finish_job(t + 2, new, fin));
         assert_eq!(b.next_ack(0, t + 2).map(|a| (a.target, a.outcome)), Some((OTHER, fin)));
     }
 
-    /// S3: the flash saver acts only on the running action of the books; a stale or expired wake finds nothing.
     #[test]
     fn s3_saver_job_ignores_stale_and_expired_wakes() {
         let mut b = ActionBook::new();
         assert_eq!(b.saver_job(0).map(|j| j.0), None);
-        // Each of the four saver actions is the job while it runs.
         let jobs = [
             (Action::StorageSave, req(STO, SAVE, GCS)),
             (Action::StorageReload, req(STO, [0.0; 7], GCS)),
@@ -1266,13 +1130,11 @@ mod tests {
             assert_eq!(d.effect, Effect::Start(action));
             assert_eq!(b.saver_job(510).map(|j| j.0), Some(action));
             assert_eq!(b.saver_job(510).map(|j| j.0), Some(action), "a second wake while it runs sees the same job");
-            // Ended, final ACK still owed: a stale wake does nothing.
             assert!(b.finish(520, MavResult::MAV_RESULT_ACCEPTED));
             assert_eq!(b.saver_job(530).map(|j| j.0), None);
             assert!(b.next_ack(0, 530).is_some());
             assert_eq!(b.saver_job(540).map(|j| j.0), None);
         }
-        // Expired before the wake: the wake does nothing and the books hold the limit's FAILED.
         let mut b = ActionBook::new();
         admit(&mut b, &req(STO, SAVE, GCS), false, false, 1_000);
         assert_eq!(b.saver_job(1_000 + STORAGE_MAX_MS - 1).map(|j| j.0), Some(Action::StorageSave));
@@ -1282,7 +1144,6 @@ mod tests {
             b.next_ack(0, 1_000 + STORAGE_MAX_MS).map(|a| a.outcome.result),
             Some(MavResult::MAV_RESULT_FAILED)
         );
-        // A wake left over from a save that has ended, while another action runs: nothing for the saver.
         for (cmd, params) in [
             (CAL, GYRO),
             (STO, p(&[(0, 2.0)])),
@@ -1299,13 +1160,11 @@ mod tests {
             assert_eq!(b.saver_job(30).map(|j| j.0), None, "{cmd:?}");
             assert!(b.running().is_some());
         }
-        // A running action whose link was lost still runs: the saver still does it.
         let mut b = ActionBook::new();
         admit(&mut b, &req(STO, SAVE, GCS), false, false, 0);
         b.link_lost(0);
         assert_eq!(b.saver_job(10).map(|j| j.0), Some(Action::StorageSave));
     }
-
 
     struct Rng(u64);
     impl Rng {
@@ -1340,9 +1199,7 @@ mod tests {
             now: u64,
         ) -> Decision;
         fn progress(&mut self, now: u64, pct: u8);
-        /// The saver's end of the admission numbered `generation`.
         fn finish(&mut self, now: u64, generation: u32, outcome: CommandOutcome) -> bool;
-        /// The number of the action in the books, if one runs.
         fn job(&self) -> Option<u32>;
         fn poll(&mut self, link: u8, now: u64) -> Option<LateAck>;
     }
@@ -1384,19 +1241,13 @@ mod tests {
 
     #[derive(Clone, Copy, PartialEq)]
     enum Break {
-        /// The final ACK is offered again on the next poll of the link, until the end of the run.
         RepeatFinal,
-        /// The final ACK is offered to whichever link asks.
         AnyLink,
-        /// A progress ACK is offered on every poll.
         NoPacing,
-        /// The final ACK loses its `result_param2`.
         LoseParam2,
-        /// A finish ends whichever action is in the books, whatever its number (caf7a84's `finish_outcome`).
         StaleFinish,
     }
 
-    /// Test-only variant of the books that breaks I5.3 or the pacing, to prove the checker sees it.
     struct Broken {
         inner: ActionBook,
         mode: Break,
@@ -1479,11 +1330,9 @@ mod tests {
         command: MavCmd,
         sender: Peer,
         final_seen: bool,
-        /// The final answer the firmware reported (`finish` returned true); `None`: the time limit, a cancel, or not yet.
         reported: Option<CommandOutcome>,
     }
 
-    /// One random sequence; Err names the first violation, Ok carries the number of admitted actions.
     fn run_sequence(src: &mut dyn Source, seed: u64) -> Result<u32, String> {
         let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
         let senders = [GCS, OTHER];
@@ -1497,11 +1346,8 @@ mod tests {
             (DEV, dev(4.0, 2.0)),
             (MavCmd::MAV_CMD_NAV_TAKEOFF, [0.0; 7]),
         ];
-        // The learn save and clear (`admit_action`) and the final codes come from a second generator, so the draws of
-        // `rng` are those of the sequences before they were added.
         let mut extra = Rng(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1);
         let learn: [(MavCmd, [f32; 7]); 2] = [(LRN, LRN_SAVE), (LRN, LRN_CLEAR)];
-        // Stale finishes (a result for the previous admission) from a third generator, for the same reason.
         let mut stale = Rng(seed.wrapping_mul(0x94D0_49BB_1331_11EB) | 1);
         let (mut cur_gen, mut prev_gen): (Option<u32>, Option<u32>) = (None, None);
         let mut now = rng.below(100_000);
@@ -1697,8 +1543,6 @@ mod tests {
         );
     }
 
-
-    /// A spin of motor `m` at `pct` percent for `secs` seconds, the rest of the table at its zeros.
     fn spin(m: f32, pct: f32, secs: f32) -> [f32; 7] {
         p(&[(0, m), (2, pct), (3, secs)])
     }

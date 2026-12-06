@@ -2,31 +2,31 @@
 claim = "The call is the interrupt handler of the interrupt its executor was started on, the only place that executor's on_interrupt is called."
 
 [MARV-S-002]
-claim = "The pointer is 4-aligned and lies inside the 64-byte canary, which has just been started and which nothing else accesses."
+claim = "The pointer is 4-aligned because the canary is a PsramBuf, and its offset is inside the 64-byte canary; the caller has just started the memory, so it is mapped, and nothing else accesses the canary."
 
 [MARV-S-003]
-claim = "Core 0 owns QMI chip select 1 and GPIO0, and while the driver works core 1 is not started, nothing else executes from flash or touches the XIP window, and no DMA channel reads it."
+claim = "The two peripherals, QMI CS1 and GPIO0, were consumed before the call, so they are owned; core 1 has not been started, so nothing else executes from flash or touches the XIP window while the driver works; and no DMA channel reads it."
 
 [MARV-S-004]
-claim = "The PSRAM chip has started and the canary read back correctly, and the call is on core 0, the only caller."
+claim = "The PSRAM chip has started and the canary read back correctly, and the call is on core 0, the only caller, the initialisation function."
 
 [MARV-S-005]
-claim = "Each exclusive reference to the static is made exactly once, because the initialisation runs once, nothing else names the static, and no ring is bound to it yet."
+claim = "Each exclusive reference to a static is made exactly once, here: the initialisation runs once because it consumes the QMI CS1 singleton, nothing else names these statics, and no ring is bound yet, so no other reference exists."
 
 [MARV-S-006]
 claim = "The read is a volatile byte read of the first canary byte, which is mapped memory, in a build that is only checked and never run."
 
 [MARV-S-007]
-claim = "The adapter owns the three peripherals for the whole run and builds a bus from them only while no other bus or pin object made from them exists."
+claim = "The adapter owns the three peripherals for the whole run and builds a bus from them only while no other bus or pin object made from them exists: in new, and in restart after the old bus was dropped and the bus clear's pins went out of scope."
 
 [MARV-S-008]
-claim = "The register comes from the PAC, and the DMA block has an atomic SET alias at offset 0x2000 and a CLR alias at 0x3000, so the aliased address is a register."
+claim = "The register comes from the PAC, and the DMA block has an atomic SET alias at offset 0x2000 and a CLR alias at 0x3000 (RP2350 datasheet, atomic register access), so the aliased address is a register too."
 
 [MARV-S-009]
-claim = "The bus was dropped before the call and the pins are released again before the call returns, before the next bus is built."
+claim = "The bus was dropped before the call and the pins are released again when the function returns, before the next bus is built; this is the caller's contract."
 
 [MARV-S-010]
-claim = "The instruction masks this core's interrupts, which nothing between it and the matching unmask waits for."
+claim = "The instruction masks this core's interrupts until the matching unmask, and nothing in between waits for one."
 
 [MARV-S-011]
 claim = "The instruction unmasks the interrupts this core masked earlier in the same function."
@@ -47,73 +47,82 @@ claim = "The access is to the executing core's own VTOR, and the table it is set
 claim = "The write is through a valid, aligned reference to a local."
 
 [MARV-S-017]
-claim = "The pointer is a word-aligned address inside the statics just below the stack, which exist and are only read here."
+claim = "The pointer is 1024 bytes below the 8-aligned end of the statics, a word inside the statics just below the stack, which exist and are only read here, never written."
 
 [MARV-S-018]
 claim = "The source is the words of core 0's vector table in flash, bounded by the linker script and at most the size of core 1's table, and nothing else touches core 1's table before core 1 starts."
 
 [MARV-S-019]
-claim = "The address is a word-aligned address in core 0's stack below the stack pointer, which nothing uses at that time because no interrupt is enabled and the only running code is a function whose frame is above it."
+claim = "The address is a word-aligned address in [_stack_end, hi), core 0's stack below the stack pointer, which nothing uses yet: no interrupt is enabled and the only running code is a function whose frame is above it."
 
 [MARV-S-020]
-claim = "The address is a word-aligned address in core 0's stack at least 256 bytes below the stack pointer, where no frame is live: an interrupt's frames there are dead once its handler returns, before the next write."
+claim = "The address is a word-aligned address in [_stack_end, hi), core 0's stack at least 256 bytes below the stack pointer, where no frame is live: an interrupt's frames there are dead once its handler returns, before the next write."
 
 [MARV-S-021]
-claim = "The reads are word reads of a stack's own memory with word-aligned bounds, and a read that races a write of that stack returns a value that only feeds a count."
+claim = "The reads are word reads of a stack's own memory, whose bounds are word aligned (core 1's is a static it runs on); a read that races a write of that stack returns a value that only feeds a count."
 
 [MARV-S-022]
-claim = "The buffer's bytes are reached only through the one ring it is bound to, under the ring protocol, which gives each byte to one side at a time, so sharing the buffer between threads is sound."
+claim = "The buffer has no operations of its own and its bytes are reached only through the one ring it is bound to, because bind takes the buffer by exclusive static reference, so nothing else holds it; the ring accesses them under the ring protocol, which gives each byte to one side at a time, and a shared reference to the buffer alone can do nothing with the bytes, so sharing it between threads is sound."
 
 [MARV-S-023]
-claim = "The PSRAM is initialised and its canary verified by a write and read-back, and the call is on core 0."
+claim = "The PSRAM is initialised and verified, by the initialisation followed by a canary write and read-back, and the call is on core 0; a ring bound without that reads and writes memory that is not there."
 
 [MARV-S-024]
-claim = "The write lies inside a buffer of at least its length that is valid for the write, and nothing else accesses that buffer during it."
+claim = "The buffer is an exclusive static reference, so nothing else accesses its N bytes, and the base pointer is valid for N writes of u8."
 
 [MARV-S-025]
-claim = "The ring is bound, so the base points at the buffer's bytes, and the two slices lie inside the buffer, do not overlap, and lie in the free area, which only the grant, as the borrower of the unique producer, accesses until it is committed."
+claim = "The ring is bound, because a producer exists only after the bind, so the base points at the N bytes of the buffer that bind took by exclusive static reference, which nothing else accesses. The start is below N and the first length is at most N minus the start, so the first slice lies inside the buffer; the second starts at its beginning and has at most the start bytes, so the two slices do not overlap each other, and both lie in the free area, which only the grant, as the borrower of the unique producer, accesses until commit publishes it."
 
 [MARV-S-026]
-claim = "The ring is bound, so the base points at the buffer's bytes, and the two slices lie inside the buffer, do not overlap, and cover only committed bytes the producer wrote and does not write until the consumer releases them."
+claim = "The ring is bound, because a consumer exists only after the bind, so the base points at the N bytes of the bound buffer. The length is at most the committed bytes [tail, head), which the acquire load of head made visible and which the producer does not write until consume releases them; consume needs an exclusive borrow of the consumer, so it cannot run while the slices live. Only bytes the producer wrote are read, never the buffer's undefined contents. The start is below N and the first length is at most N minus the start; the second slice starts at the beginning of the buffer and has at most the start bytes, so the two slices lie inside the buffer and do not overlap."
 
 [MARV-S-027]
 claim = "The call is in a host test, where the ring buffer is ordinary memory and no external memory exists to wait for."
 
 [MARV-S-028]
-claim = "The read lies inside a buffer of at least its length that stays valid for the whole test, and no handle writes to it during the read."
+claim = "The read lies inside a leaked buffer of at least its length that stays valid for the whole test, and no handle writes to it during the read."
 
 [MARV-S-029]
-claim = "The cell's data is stored only by its one writer, and readers copy it into uninitialised storage that is used as a value only when the sequence shows no write overlapped the copy."
+claim = "The cell's data is stored only by the one writer, which is unique because take_writer hands it out once and write takes an exclusive borrow of it; readers copy the data into a MaybeUninit that becomes a value only when the sequence shows that no write overlapped the copy; and the value type is Send, because a reader on another core receives a copy of a value written on the writer's core."
 
 [MARV-S-030]
-claim = "The pointer is valid and aligned for the life of the cell, and the copy is read as a possibly-uninitialised value of the same layout, so bytes torn by a concurrent write are never used as a value."
+claim = "The pointer to the data is valid and aligned for the life of the cell; the copy is read as a MaybeUninit of the same layout as the value, so bytes torn by a concurrent write are never used as a value; and the volatile read is one access the compiler can neither drop nor merge."
 
 [MARV-S-031]
-claim = "The sequence was even before the copy and unchanged after it, so no write overlapped the copy and it holds the bytes of one complete value."
+claim = "The sequence was even before the copy and unchanged after it, with the acquire fence ordering the copy before the second load, so no write overlapped the copy and it holds the bytes of one complete, initialised value stored by new or by the writer's write."
 
 [MARV-S-032]
-claim = "The pointer is valid and aligned for the life of the cell, the handle is the cell's only writer, and the odd sequence written before the store makes readers discard a copy that overlaps it."
+claim = "The pointer to the data is valid and aligned for the life of the cell; the handle is the cell's only writer, because take_writer hands out one and write takes an exclusive borrow; readers may copy concurrently, and the odd sequence stored before the release fence makes them discard such a copy."
 
 [MARV-S-033]
-claim = "Each slot is owned by exactly one of the writer handle, the reader handle and the middle word, changes owner only through an acquire-release swap of the middle word, and the handles are unique, so no slot is accessed from two cores at once."
+claim = "Each slot is owned by exactly one of the writer handle, the reader handle and the middle word, and changes owner only through an acquire-release swap of the middle word; each handle is unique, because it is taken once and its methods take an exclusive borrow, so no slot is ever accessed by two cores at once; and the value type is Send, because values written on one core are read on the other."
 
 [MARV-S-034]
-claim = "The handle owns its slot until its next swap of the middle word, so nothing else accesses the slot meanwhile, and the pointer is valid and aligned."
+claim = "The slot is owned by this writer, because slots change owner only through the swap of the middle word and the writer handle is unique, so nothing else accesses it until the swap after the write hands it over; the pointer is valid and aligned."
 
 [MARV-S-035]
-claim = "The storage bytes are accessed under the ring protocol: the producer writes only the free area, the consumer reads only the committed area, the areas are disjoint, each index is stored by one side, and release stores with acquire loads order every access to a byte before the byte changes owner."
+claim = "The bytes of the storage are accessed under the ring protocol: the producer writes only the free area [head, tail + N) and the consumer reads only the committed area [tail, head); the two areas are disjoint; each index is stored by one side only, because each handle is unique, taken once, and the methods that move an index take an exclusive borrow; and release stores of an index with acquire loads of it on the other side order every access to a byte before the byte changes owner. All other fields are atomics or a Seqlock, which is Sync itself."
 
 [MARV-S-036]
-claim = "The start is below the storage length and the first slice lies inside the storage, the second starts at its beginning with no more bytes than the start, so the slices do not overlap, and both lie in the free area, which only the grant, as the borrower of the unique producer, accesses until it is committed."
+claim = "The start is below N and the first length is at most N minus the start, so the first slice lies inside the storage; the second starts at its beginning and has at most the start bytes, so the two slices do not overlap each other; and both lie in the free area, which only the grant, as the borrower of the unique producer, accesses until commit publishes it."
 
 [MARV-S-037]
-claim = "The length is at most the committed bytes, made visible by an acquire load of the head and not written by the producer until the consumer releases them, and the two slices lie inside the storage and do not overlap."
+claim = "The length is at most the committed bytes [tail, head), which the acquire load of head made visible and which the producer does not write until consume releases them; consume needs an exclusive borrow of the consumer, so it cannot run while the slices live. The start is below N and the first length is at most N minus the start; the second slice starts at the beginning of the storage and has at most the start bytes, so the two slices lie inside the storage and do not overlap."
 
 [MARV-S-038]
 claim = "The pointer is valid and aligned, and any bit pattern is a valid value of the type, so a torn copy is still a value."
 
 [MARV-S-039]
-claim = "The data pointer comes from a reference to the test hook that outlives the waker and every clone of it."
+claim = "The data pointer comes from a reference to the test hook that the test built the waker from, which outlives the waker and every clone of it."
 
 [MARV-S-040]
-claim = "The vtable keeps the RawWaker contract: clone returns the same data and vtable, the other functions free nothing, and the hook outlives the waker."
+claim = "The vtable keeps the RawWaker contract: clone returns the same data and vtable, wake, wake_by_ref and drop free nothing, and the hook outlives the waker."
+
+[MARV-S-041]
+claim = "The pointer points at the N bytes of the buffer, which nothing else uses yet."
+
+[MARV-S-042]
+claim = "The pointer is the bound buffer's first byte, with N bytes behind it, and no handle exists yet to access them."
+
+[MARV-S-043]
+claim = "The slot is owned by this reader, because slots change owner only through the swap of the middle word and the reader handle is unique; the writer never writes it while the reader holds it, and the reader's read follows its own swap, which acquires everything the writer stored before its releasing swap; the pointer is valid and aligned."

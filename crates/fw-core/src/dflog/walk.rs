@@ -1,27 +1,7 @@
-//! A reader for our own `.BIN` files: counts, times and damage.
-//! For a host test of the writer and an on-board check of a file read back.
-//!
-//! [`Walker`] is fed byte slices of any size, in order (a record may span two slices) and keeps a
-//! [`Summary`]: per record type the count and the first and last `TimeUS`; the bytes skipped as
-//! bad; whether the stream began with the FMT of FMT; how many FMT records match the table
-//! [`TYPES`](super::TYPES) byte for byte and how many do not; and the bytes of an incomplete last
-//! record. State of a fixed size, no allocation.
-//!
-//! Resynchronisation is ArduPilot's: a record starts with `A3 95 <type>` where `<type>` is a
-//! type of our table; any byte that cannot continue such a prefix is skipped and counted as bad,
-//! one at a time, so a damaged or unknown record costs its bytes (all of them, unless a
-//! following byte pair looks like a header) and the next good header is found. A record is
-//! counted when its whole length (from the table) has arrived; its content is not checked
-//! beyond the header, except FMT records. A file cut by a power loss ends in the middle of a
-//! record: the bytes of that last, incomplete record are reported as [`Summary::tail_bytes`]
-//! and not as bad bytes.
-
 use super::{FMT, HEAD1, HEAD2, HEADER_LEN, ID_FMT, TYPES, fmt_record};
 
-/// Number of record types in the table, and the length of [`Summary::types`].
 pub const NUM_TYPES: usize = TYPES.len();
 
-/// The longest record of the table (the FMT, 89 bytes).
 const MAX_RECORD: usize = {
     let mut max = 0;
     let mut rest = TYPES.as_slice();
@@ -34,69 +14,35 @@ const MAX_RECORD: usize = {
     max
 };
 
-/// What was seen of one record type.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TypeStats {
-    /// Records of this type.
     pub count: u32,
-    /// `TimeUS` of the first record of this type (0 if none, and for FMT, which has none).
     pub first_time_us: u64,
-    /// `TimeUS` of the last record of this type (0 if none, and for FMT).
     pub last_time_us: u64,
 }
 
-/// The result of a walk so far.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Summary {
-    /// Bytes fed.
     pub bytes: u64,
-    /// Whole records counted, of all types.
     pub records: u32,
-    /// Per type, in the order of [`TYPES`](super::TYPES) (FMT first).
     pub types: [TypeStats; NUM_TYPES],
-    /// Bytes skipped while looking for a header (saturating).
     pub bad_bytes: u32,
-    /// Bytes of an incomplete record at the end of what was fed (0 to 88): the tail of a cut file.
     pub tail_bytes: usize,
-    /// The very first bytes were the FMT of FMT, as the table writes it.
     pub began_with_fmt: bool,
-    /// FMT records identical to the table's, byte for byte (the FMT of FMT included).
     pub fmt_matched: u32,
-    /// FMT records that differ from the table's, or describe a type it does not have.
     pub fmt_mismatched: u32,
 }
 
-/// An incremental parser; see the module documentation.
-///
-/// ```
-/// use fw_core::dflog::{write_header, HEADER_SEQUENCE_LEN};
-/// use fw_core::dflog::walk::Walker;
-///
-/// let mut header = [0u8; HEADER_SEQUENCE_LEN];
-/// assert_eq!(write_header(&mut header), HEADER_SEQUENCE_LEN);
-/// let mut walker = Walker::new();
-/// for piece in header.chunks(7) {
-///     walker.feed(piece);
-/// }
-/// let summary = walker.summary();
-/// assert!(summary.began_with_fmt);
-/// assert_eq!((summary.fmt_matched, summary.fmt_mismatched), (32, 0));
-/// assert_eq!((summary.bad_bytes, summary.tail_bytes), (0, 0));
-/// ```
 #[derive(Clone, Debug)]
 pub struct Walker {
-    /// The record being assembled: `have` bytes of it are valid.
     buf: [u8; MAX_RECORD],
     have: usize,
-    /// Length of the record being assembled, 0 until its three header bytes are in.
     need: usize,
-    /// `None` until the first record is complete or the first byte is skipped.
     began_with_fmt: Option<bool>,
     summary: Summary,
 }
 
 impl Walker {
-    /// A walker at the start of a stream.
     pub const fn new() -> Self {
         Self {
             buf: [0; MAX_RECORD],
@@ -120,7 +66,6 @@ impl Walker {
         }
     }
 
-    /// The result so far; `tail_bytes` is the incomplete record at the end of what was fed.
     pub fn summary(&self) -> Summary {
         Summary {
             tail_bytes: self.have,
@@ -129,7 +74,6 @@ impl Walker {
         }
     }
 
-    /// Feeds the next bytes of the stream; any length, empty included.
     pub fn feed(&mut self, mut data: &[u8]) {
         self.summary.bytes = self.summary.bytes.saturating_add(data.len() as u64);
         while let Some((&first, after_first)) = data.split_first() {
@@ -153,7 +97,6 @@ impl Walker {
         }
     }
 
-    /// The next byte of a header (the first three of a record).
     fn header_byte(&mut self, byte: u8) {
         if let Some(slot) = self.buf.get_mut(self.have) {
             *slot = byte;
@@ -171,7 +114,6 @@ impl Walker {
         }
     }
 
-    /// Whether the bytes held are the start of a record: `A3`, `95`, a known type.
     fn prefix_ok(&self) -> bool {
         let want = [HEAD1, HEAD2];
         self.buf
@@ -185,7 +127,6 @@ impl Walker {
                     .is_some_and(|&id| TYPES.iter().any(|def| def.type_id == id)))
     }
 
-    /// Drops the first byte held as bad and keeps the rest (which may start a header).
     fn skip_first(&mut self) {
         self.summary.bad_bytes = self.summary.bad_bytes.saturating_add(1);
         if self.began_with_fmt.is_none() {
@@ -197,7 +138,6 @@ impl Walker {
         self.have -= 1;
     }
 
-    /// A whole record is in `buf`.
     fn complete(&mut self) {
         let id = self.buf.get(2).copied().unwrap_or(0);
         let index = TYPES.iter().position(|def| def.type_id == id);
@@ -233,7 +173,6 @@ impl Walker {
         self.need = 0;
     }
 
-    /// The FMT record in `buf` against the one the table writes for the type it describes.
     fn fmt_matches(&self) -> bool {
         let Some(described) = self.buf.get(HEADER_LEN).copied() else {
             return false;
@@ -260,10 +199,8 @@ mod tests {
     use std::vec;
     use std::vec::Vec;
 
-    /// A stream and what is known of it by construction.
     struct Sample {
         bytes: Vec<u8>,
-        /// Offset and type of every record, in order.
         records: Vec<(usize, u8)>,
         expected: [TypeStats; NUM_TYPES],
     }
@@ -290,7 +227,6 @@ mod tests {
         }
     }
 
-    /// The example's file: header, 25 PARM, 3 MSG, 10 s of data at the design's rates.
     fn sample() -> Sample {
         let mut s = Sample {
             bytes: Vec::new(),
@@ -598,5 +534,19 @@ mod tests {
         want[0] = 32;
         assert_eq!(counts, want);
         assert_eq!(got.records, 63);
+    }
+
+    #[test]
+    fn a_header_fed_in_pieces_of_seven_bytes_reads_clean() {
+        let mut header = [0u8; HEADER_SEQUENCE_LEN];
+        assert_eq!(write_header(&mut header), HEADER_SEQUENCE_LEN);
+        let mut walker = Walker::new();
+        for piece in header.chunks(7) {
+            walker.feed(piece);
+        }
+        let summary = walker.summary();
+        assert!(summary.began_with_fmt);
+        assert_eq!((summary.fmt_matched, summary.fmt_mismatched), (32, 0));
+        assert_eq!((summary.bad_bytes, summary.tail_bytes), (0, 0));
     }
 }

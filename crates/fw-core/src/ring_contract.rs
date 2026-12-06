@@ -1,12 +1,3 @@
-//! Test-only: ONE set of behavioural tests for the byte-ring protocol, instantiated for the SRAM
-//! ring ([`crate::xcore::LogRing`]) and the external-memory ring ([`crate::extring::ExtLogRing`]
-//! bound to a [`crate::extring::PsramBuf`]), so the protocol written twice cannot drift apart
-//! unnoticed.
-//!
-//! `ring_contract_tests!(name, setup)` expands to a module `name` of tests; `setup!(ring, N)` is a
-//! macro that declares `ring`, a ready ring of `N` bytes whose `take_producer` and
-//! `take_consumer` return the handles (the external ring is bound there). The tests use only the
-//! API the two rings share.
 #![allow(unsafe_code, reason = "test-only: binds the external ring to a host buffer")]
 
 use std::collections::VecDeque;
@@ -14,7 +5,6 @@ use std::vec::Vec;
 
 use crate::xcore::LogStats;
 
-/// Small deterministic generator (xorshift64*), so that a failure repeats.
 pub(crate) struct Rng(pub(crate) u64);
 
 impl Rng {
@@ -30,8 +20,6 @@ impl Rng {
     }
 }
 
-/// A reference ring: bytes in a `VecDeque`, a drop count and the free-byte samples of the
-/// current statistics window.
 pub(crate) struct Model {
     bytes: VecDeque<u8>,
     dropped: u32,
@@ -67,7 +55,6 @@ impl Model {
     }
 }
 
-/// The ring's committed bytes, as one `Vec`.
 macro_rules! read_all {
     ($consumer:expr) => {{
         let (a, b) = $consumer.peek();
@@ -316,7 +303,6 @@ macro_rules! ring_contract_tests {
             );
         }
 
-        /// `ops` random operations against the model; every byte read equals the model's, in order, `dropped` equals the model's count at every step, and the statistics windows equal the model's.
         fn model_run<const N: usize>(ops: u32, seed: u64) -> (u64, u64) {
             $setup!(ring, N);
             let mut producer = ring.take_producer().unwrap();
@@ -475,8 +461,6 @@ macro_rules! ring_contract_tests {
         const PUSHES: u32 = 400_000;
         const DEADLINE: Duration = Duration::from_secs(30);
 
-        /// A record of `len` bytes (6 to `MAX_RECORD`): the length as `u16`, the sequence number as
-        /// `u32`, then the bytes `seq + i`.
         fn record_byte(len: usize, seq: u32, i: usize) -> u8 {
             match i {
                 0 => len as u8,
@@ -581,15 +565,12 @@ macro_rules! ring_contract_tests {
     };
 }
 
-/// `setup!(ring, N)` for the SRAM ring.
 macro_rules! setup_xcore {
     ($ring:ident, $n:tt) => {
         let $ring = crate::xcore::LogRing::<$n>::new();
     };
 }
 
-/// `setup!(ring, N)` for the external ring: bound to a leaked heap buffer (a `'static`, like the
-/// board's).
 macro_rules! setup_extring {
     ($ring:ident, $n:tt) => {
         let $ring = crate::extring::ExtLogRing::<$n>::new();

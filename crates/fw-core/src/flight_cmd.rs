@@ -1,45 +1,23 @@
-//! The station's five flight commands: the COMMAND_LONG decode table, and
-//! the single-slot hand-off of one command from core 0 to the flight step and of its answer back.
-//! the single-slot hand-off of one command from core 0 to the flight step and of its answer back.
-//!
-//! The hand-off ([`Mailbox`]) is two 32-bit words, each a 24-bit sequence number and an 8-bit payload; sequence 0 means
-//! empty. Core 0 posts a request with `compare_exchange(0, word)`; the flight step takes it with `swap(0)`, so a request
-//! is consumed at most once. The answer carries the request's sequence number, so a late answer to an older command is
-//! never taken for a newer one. Core 0 withdraws an untaken request with `compare_exchange(word, 0)`.
-//! Nothing here allocates, takes a critical section or loops on the flight step's side; `thumbv8m.main` has the 32-bit
-//! compare-and-swap.
-
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use mavlink_device::marv::MavCmd;
 
-/// One of the five flight commands, its parameters checked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FlightCommand {
-    /// 300 `MAV_CMD_MISSION_START`, parameters ignored.
     Start,
-    /// 193 `MAV_CMD_DO_PAUSE_CONTINUE`, param1 0.
     Pause,
-    /// 176 `MAV_CMD_DO_SET_MODE`, param1 1, param2 3 (HOLD).
     Abort,
-    /// 176 `MAV_CMD_DO_SET_MODE`, param1 1, param2 6 (LAND).
     Land,
-    /// 20 `MAV_CMD_NAV_RETURN_TO_LAUNCH`.
     Return,
 }
 
-/// What [`decode`] made of a COMMAND_LONG.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Decoded {
-    /// Not one of the five.
     Other,
-    /// One of the five with parameters the table does not give: DENIED, reason code 0.
     BadParams,
-    /// A flight command for the state machine.
     Command(FlightCommand),
 }
 
-/// The decode table. Only Pause's param1 and DO_SET_MODE's param1 and param2 are checked; Start's and Return's are not.
 pub fn decode(command: MavCmd, params: &[f32; 7]) -> Decoded {
     match command {
         MavCmd::MAV_CMD_MISSION_START => Decoded::Command(FlightCommand::Start),
@@ -52,10 +30,8 @@ pub fn decode(command: MavCmd, params: &[f32; 7]) -> Decoded {
     }
 }
 
-/// The ground station's (system, component): system 255, component 190.
 pub const STATION: (u8, u8) = (255, 190);
 
-/// The station's own latest HEARTBEAT time, from `kept` (the value so far) and the RC port's latest ground-station HEARTBEAT (`last_gcs_us`, `sender`; any sender of a HEARTBEAT of type GCS sets both): that time when the sender is exactly [`STATION`], else `kept` (another sender never moves it and never clears it).
 pub fn station_heartbeat_us(kept: Option<u64>, last_gcs_us: Option<u64>, sender: Option<(u8, u8)>) -> Option<u64> {
     match (last_gcs_us, sender) {
         (Some(t), Some(s)) if s == STATION => Some(t),
@@ -63,10 +39,8 @@ pub fn station_heartbeat_us(kept: Option<u64>, last_gcs_us: Option<u64>, sender:
     }
 }
 
-/// How many distinct ground-station HEARTBEAT senders [`SendersSeen`] reports.
 pub const SENDERS_SEEN_MAX: usize = 8;
 
-/// The distinct senders of ground-station HEARTBEATs seen since boot, for the log only (nothing reads it to decide).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SendersSeen {
     seen: [(u8, u8); SENDERS_SEEN_MAX],
@@ -74,12 +48,10 @@ pub struct SendersSeen {
 }
 
 impl SendersSeen {
-    /// None seen.
     pub const fn new() -> Self {
         Self { seen: [(0, 0); SENDERS_SEEN_MAX], n: 0 }
     }
 
-    /// True the first time `sender` is given, while fewer than [`SENDERS_SEEN_MAX`] are kept; false after that.
     pub fn first(&mut self, sender: (u8, u8)) -> bool {
         let kept = self.seen.get(..self.n).unwrap_or_default();
         if kept.contains(&sender) {
@@ -96,10 +68,8 @@ impl SendersSeen {
     }
 }
 
-/// The request payload's radio-link bit (clear: USB).
 const RADIO: u8 = 0x10;
 
-/// The request payload: the command (1 to 5) and the link it came on.
 pub fn request_byte(command: FlightCommand, radio: bool) -> u8 {
     let c = match command {
         FlightCommand::Start => 1,
@@ -111,7 +81,6 @@ pub fn request_byte(command: FlightCommand, radio: bool) -> u8 {
     c | if radio { RADIO } else { 0 }
 }
 
-/// The inverse of [`request_byte`]: the command and whether it came on the radio link; `None` for any other byte.
 pub fn request_of(byte: u8) -> Option<(FlightCommand, bool)> {
     let c = match byte & !RADIO {
         1 => FlightCommand::Start,
@@ -124,25 +93,18 @@ pub fn request_of(byte: u8) -> Option<(FlightCommand, bool)> {
     Some((c, byte & RADIO != 0))
 }
 
-/// The answer payload of an ACCEPTED command; any other value is DENIED with that value as the reason code.
 pub const ACCEPTED: u8 = 0xFF;
 
-/// The sequence numbers' range: 24 bits, 0 excluded.
 const SEQ_MASK: u32 = 0x00FF_FFFF;
 
 fn word(seq: u32, payload: u8) -> u32 {
     (seq << 8) | u32::from(payload)
 }
 
-/// The single-slot hand-off, in a `static`.
 pub struct Mailbox {
-    /// Core 0 -> flight step: the request word; 0 when empty.
     req: AtomicU32,
-    /// Flight step -> core 0: the latest answer word; 0 before the first.
     ans: AtomicU32,
-    /// Core 0 only: the sequence number of the command outstanding (claimed, not yet ended); 0 when none.
     claim: AtomicU32,
-    /// Core 0 only: the last sequence number given out.
     last: AtomicU32,
 }
 
@@ -153,7 +115,6 @@ impl Default for Mailbox {
 }
 
 impl Mailbox {
-    /// Empty.
     pub const fn new() -> Self {
         Self {
             req: AtomicU32::new(0),
@@ -163,7 +124,6 @@ impl Mailbox {
         }
     }
 
-    /// Core 0: claims the mailbox and posts `payload` with a new sequence number, returned; `None` when another command is outstanding (claimed and not yet [`Mailbox::end`]ed).
     pub fn post(&self, payload: u8) -> Option<u32> {
         let mut seq = (self.last.load(Ordering::Relaxed).wrapping_add(1)) & SEQ_MASK;
         if seq == 0 {
@@ -178,26 +138,22 @@ impl Mailbox {
         Some(seq)
     }
 
-    /// Core 0: the answer to `seq`, if the flight step has given it.
     pub fn poll(&self, seq: u32) -> Option<u8> {
         let a = self.ans.load(Ordering::Acquire);
         (seq != 0 && a >> 8 == seq).then_some(a as u8)
     }
 
-    /// Core 0: withdraws the request `seq` (`payload` as posted).
     pub fn withdraw(&self, seq: u32, payload: u8) -> bool {
         self.req
             .compare_exchange(word(seq, payload), 0, Ordering::AcqRel, Ordering::Relaxed)
             .is_ok()
     }
 
-    /// Core 0: ends command `seq` (answered, or withdrawn, or given up), so the next can be posted.
     pub fn end(&self, seq: u32, payload: u8) {
         let _ = self.withdraw(seq, payload);
         let _ = self.claim.compare_exchange(seq, 0, Ordering::Release, Ordering::Relaxed);
     }
 
-    /// Flight step: takes the waiting request, at most once: (sequence number, payload).
     pub fn take(&self) -> Option<(u32, u8)> {
         if self.req.load(Ordering::Relaxed) == 0 {
             return None;
@@ -206,22 +162,17 @@ impl Mailbox {
         (w != 0).then_some((w >> 8, w as u8))
     }
 
-    /// Flight step: the answer to request `seq`.
     pub fn answer(&self, seq: u32, payload: u8) {
         self.ans.store(word(seq & SEQ_MASK, payload), Ordering::Release);
     }
 }
 
-/// How a command [`Pending::check`] ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Exchange {
-    /// The flight step answered: [`ACCEPTED`] or a reason code.
     Answered(u8),
-    /// Not taken within the bound: withdrawn untaken, never applied.
     Timeout,
 }
 
-/// Core 0: a command posted and not yet ended. Core 0 checks it from its normal task (no wait anywhere).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Pending {
     seq: u32,
@@ -231,13 +182,11 @@ pub struct Pending {
 }
 
 impl Pending {
-    /// Posts `payload` at `now_us`; `None` when another command is outstanding (nothing posted).
     pub fn post(mailbox: &Mailbox, payload: u8, now_us: u64) -> Option<Pending> {
         let seq = mailbox.post(payload)?;
         Some(Pending { seq, payload, posted_us: now_us, taken: false })
     }
 
-    /// The answer, if it has come, or the timeout: the flight step has `bound_us` from the post to take the request (then it is withdrawn untaken).
     pub fn check(&mut self, mailbox: &Mailbox, now_us: u64, bound_us: u64) -> Option<Exchange> {
         if let Some(a) = mailbox.poll(self.seq) {
             mailbox.end(self.seq, self.payload);
@@ -253,7 +202,6 @@ impl Pending {
         None
     }
 
-    /// Ends the command unanswered (its link went down): withdrawn if not taken yet.
     pub fn abandon(self, mailbox: &Mailbox) {
         mailbox.end(self.seq, self.payload);
     }

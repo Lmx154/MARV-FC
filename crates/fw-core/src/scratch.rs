@@ -1,27 +1,9 @@
-//! The codec for the record kept in the watchdog scratch registers (layout version 2).
-//!
-//! Four 32-bit words survive a watchdog reset. Layout:
-//!
-//! | Word | Content                                                                              |
-//! |------|--------------------------------------------------------------------------------------|
-//! | S0   | magic `0x4D525702`; the low byte is the layout version (2); `0x4D525701` is refused  |
-//! | S1   | reason (bits 0 to 7: 1 stall core 0, 2 stall flight, 3 requested) \| task id << 8 \| stall age in units of 10 ms << 16 (saturating at 255); bits 24 to 31 zero |
-//! | S2   | uptime in ms                                                                         |
-//! | S3   | `!(S0 ^ S1 ^ S2)`                                                                    |
-//!
-//! Power-on garbage is refused: anything that is not exactly an encoded record decodes to `None`.
-
-/// S0 of a layout-version-2 record.
 pub const MAGIC: u32 = 0x4D52_5702;
 
-/// Why the watchdog reset the board.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reason {
-    /// Core 0's executor stalled (code 1).
     StallCore0,
-    /// The flight core stalled (code 2).
     StallFlight,
-    /// The reset was requested by the firmware (code 3).
     Requested,
 }
 
@@ -44,21 +26,15 @@ impl Reason {
     }
 }
 
-/// The content of a scratch record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Record {
-    /// Why the reset happened.
     pub reason: Reason,
-    /// The task that stalled (0 when not applicable).
     pub task_id: u8,
-    /// The stall age in units of 10 ms, saturated at 255.
     pub age_10ms: u8,
-    /// Uptime in ms when the record was written.
     pub uptime_ms: u32,
 }
 
 impl Record {
-    /// The stall age in ms (a multiple of 10, at most 2550).
     pub const fn age_ms(&self) -> u32 {
         self.age_10ms as u32 * 10
     }
@@ -68,8 +44,6 @@ const fn check_word(s0: u32, s1: u32, s2: u32) -> u32 {
     !(s0 ^ s1 ^ s2)
 }
 
-/// Encodes a record into the four scratch words S0..S3. The age is divided by 10 and saturates
-/// at 255 units (2550 ms).
 pub const fn encode(reason: Reason, task_id: u8, age_ms: u32, uptime_ms: u32) -> [u32; 4] {
     let units = age_ms / 10;
     let units = if units > 255 { 255 } else { units };
@@ -77,7 +51,6 @@ pub const fn encode(reason: Reason, task_id: u8, age_ms: u32, uptime_ms: u32) ->
     [MAGIC, s1, uptime_ms, check_word(MAGIC, s1, uptime_ms)]
 }
 
-/// Decodes the four scratch words; `None` for anything that is not an encoded record: a wrong magic (including version 1), a wrong check word, an unknown reason, a non-zero top byte of S1.
 pub const fn decode(words: [u32; 4]) -> Option<Record> {
     let [s0, s1, s2, s3] = words;
     if s0 != MAGIC || s3 != check_word(s0, s1, s2) || s1 >> 24 != 0 {

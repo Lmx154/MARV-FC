@@ -1,14 +1,7 @@
-//! The I2C transfer deadline and the rule for a bus after a timed-out transfer, as ArduPilot's
-//! `AP_HAL_ChibiOS/I2CDevice.cpp` (`I2CDevice::_transfer`): every transfer runs under a deadline
-//! of twice its time on the wire, at least 4 ms; a transfer that misses it leaves the bus
-//! refused until the bus is cleared and rebuilt.
-
 use core::sync::atomic::{AtomicBool, Ordering};
 
-/// ArduPilot's floor: the `timeout_ms = 4` default of `I2CDeviceManager::get_device_ptr`.
 pub const FLOOR_MS: u32 = 4;
 
-/// The deadline in ms of one transfer of `bytes` data bytes (sent plus received) at `bus_hz`: ArduPilot's `1 + 2 * (((8 * 1000000 / busclock) * (send_len + recv_len)) / 1000)`, at least [`FLOOR_MS`].
 pub fn timeout_ms(bytes: usize, bus_hz: u32) -> u32 {
     let us_per_byte = 8_000_000u32.checked_div(bus_hz).unwrap_or(u32::MAX);
     let bytes = u32::try_from(bytes).unwrap_or(u32::MAX);
@@ -16,31 +9,26 @@ pub fn timeout_ms(bytes: usize, bus_hz: u32) -> u32 {
     wire_ms.saturating_mul(2).saturating_add(1).max(FLOOR_MS)
 }
 
-/// Whether a bus may be used: yes from its (re)build until one of its transfers timed out, then no until it is rebuilt (the timed-out transfer was abandoned, so the controller's state is unknown).
 #[derive(Debug, Default)]
 pub struct Gate {
     dirty: AtomicBool,
 }
 
 impl Gate {
-    /// A gate for a bus not yet built: clean.
     pub const fn new() -> Self {
         Self {
             dirty: AtomicBool::new(false),
         }
     }
 
-    /// True from a timed-out transfer until [`rebuilt`](Self::rebuilt).
     pub fn dirty(&self) -> bool {
         self.dirty.load(Ordering::Relaxed)
     }
 
-    /// A transfer on the bus timed out and was abandoned.
     pub fn timed_out(&self) {
         self.dirty.store(true, Ordering::Relaxed);
     }
 
-    /// The bus was cleared and rebuilt.
     pub fn rebuilt(&self) {
         self.dirty.store(false, Ordering::Relaxed);
     }

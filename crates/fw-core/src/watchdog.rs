@@ -1,75 +1,36 @@
-//! The watchdog's pure decisions: the
-//! monitor's feed rule ([`Monitor`]), the task-id table ([`task`], [`task_name`]) and the boot
-//! report ([`boot_report`]).
-//!
-//! The monitor checks every [`CHECK_MS`]: it feeds only while core 0's beat and the flight core's
-//! `PONG` both changed less than [`STALL_MS`] ago. At [`STALL_MS`] of stall it asks for the
-//! scratch record once and stops feeding, so the hardware resets the board about
-//! [`PERIOD_MS`] after the last feed. A stall that ends before the reset clears the record, unless
-//! a reset is pending (the record is then the REQUESTED one); one that reached [`TEXT_MS`] earns
-//! one text. The check after a flash save (`SAVE_EPOCH` changed)
-//! never starts a stall.
-
 use core::fmt;
 
 use crate::scratch::{Reason, Record};
 
-/// The hardware watchdog's period (ms).
 pub const PERIOD_MS: u32 = 1600;
-/// The monitor's check interval (ms).
 pub const CHECK_MS: u32 = 100;
-/// A heartbeat that has not changed for this long (ms) is a stall: record, stop feeding.
 pub const STALL_MS: u32 = 200;
-/// A stall this long (ms) earns one text if the core resumes before the reset.
 pub const TEXT_MS: u32 = 500;
-/// The earliest reset after the reboot's final ACK was handed to the link (ms).
 pub const REBOOT_AFTER_ACK_MS: u32 = 100;
-/// The reset after the reboot action ended when no ACK has been handed by then (ms).
 pub const REBOOT_NO_ACK_MS: u32 = 1000;
 
-/// The ids written to `RUNNING0` (core 0's thread-mode tasks) and `RUNNING1` (the flight core's tasks) and kept in the scratch record.
 pub mod task {
-    /// Nothing has run yet.
     pub const NONE: u8 = 0;
-    /// Core 0's `main` task (start-up checks).
     pub const MAIN: u8 = 1;
-    /// The USB device task.
     pub const USB: u8 = 2;
-    /// The MAVLink node on USB (`usb_link`).
     pub const LINK: u8 = 3;
-    /// The supervisor (10 ms tick).
     pub const SUPERVISOR: u8 = 4;
-    /// Core 0's beat (`beat0`).
     pub const BEAT: u8 = 5;
-    /// A command's action (inside the link task), which includes a settings save or reload.
     pub const ACTION: u8 = 6;
-    /// The barometer's device task.
     pub const BARO: u8 = 8;
-    /// The magnetometer's device task.
     pub const MAG: u8 = 10;
-    /// The battery monitor's device task.
     pub const BATT: u8 = 11;
-    /// The GNSS receiver's device task.
     pub const GNSS: u8 = 12;
-    /// The radio receiver's port and the radio's MAVLink node (`rc_link`).
     pub const RC: u8 = 13;
-    /// The SD card's device task (`sd`).
     pub const SD: u8 = 14;
-    /// The log collector (`log_collect`, the SD log's one producer).
     pub const LOG: u8 = 15;
-    /// A check feature's own task.
     pub const TEST: u8 = 9;
-    /// The flight core's liveness task (`fbeat`).
     pub const FBEAT: u8 = 16;
-    /// IMU1's device task (flight core).
     pub const IMU1: u8 = 17;
-    /// IMU2's device task (flight core).
     pub const IMU2: u8 = 18;
-    /// The status LED's task (`led`).
     pub const LED: u8 = 19;
 }
 
-/// The name of a task id ("?" for an unknown id).
 pub const fn task_name(id: u8) -> &'static str {
     match id {
         task::NONE => "NONE",
@@ -95,17 +56,13 @@ pub const fn task_name(id: u8) -> &'static str {
     }
 }
 
-/// Which core stalled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Core {
-    /// Core 0's thread-mode executor (its beat stopped).
     Core0,
-    /// The flight core (its `PONG` stopped).
     Flight,
 }
 
 impl Core {
-    /// The scratch record's reason for a stall of this core.
     pub const fn reason(self) -> Reason {
         match self {
             Self::Core0 => Reason::StallCore0,
@@ -121,48 +78,30 @@ impl Core {
     }
 }
 
-/// What the monitor reads at one check.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Inputs {
-    /// The monitor's clock (ms, wrapping).
     pub now_ms: u32,
-    /// `BEAT0`.
     pub beat0: u32,
-    /// `PONG`.
     pub pong: u32,
-    /// `SAVE_EPOCH`.
     pub save_epoch: u32,
-    /// The time (ms, same clock) a requested reset is due; `None` when none was requested.
     pub reboot_at_ms: Option<u32>,
 }
 
-/// A stall that ended before the reset.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Ended {
-    /// The core that stalled.
     pub core: Core,
-    /// The largest age the monitor saw (ms): the stall lasted at least this long.
     pub age_ms: u32,
-    /// It reached [`TEXT_MS`]: one text.
     pub text: bool,
 }
 
-/// What the monitor does after one check.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Step {
-    /// Feed the watchdog.
     pub feed: bool,
-    /// A stall began at this check: the core and its age (ms).
     pub began: Option<(Core, u32)>,
-    /// Write the scratch record for the stall that began (not while a reboot is pending).
     pub record: bool,
-    /// The stall is over: clear the record's magic (never while a reset is pending).
     pub clear: bool,
-    /// The stall that ended at this check.
     pub ended: Option<Ended>,
-    /// Carry out the requested reset now.
     pub reset: bool,
-    /// This check saw `SAVE_EPOCH` changed: it may not start a stall.
     pub save_check: bool,
 }
 
@@ -174,7 +113,6 @@ struct Stall {
     flagged: bool,
 }
 
-/// The monitor's state between checks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Monitor {
     beat0: u32,
@@ -190,7 +128,6 @@ const fn since(now: u32, then: u32) -> u32 {
 }
 
 impl Monitor {
-    /// A monitor started at `i.now_ms`: both heartbeats count as fresh from then.
     pub const fn new(i: Inputs) -> Self {
         Self {
             beat0: i.beat0,
@@ -202,7 +139,6 @@ impl Monitor {
         }
     }
 
-    /// One check.
     pub fn step(&mut self, i: Inputs) -> Step {
         if i.beat0 != self.beat0 {
             self.beat0 = i.beat0;
@@ -267,46 +203,31 @@ impl Monitor {
     }
 }
 
-/// The HAL's reset reason, when the watchdog caused the reset.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResetKind {
-    /// The watchdog was not fed in time.
     TimedOut,
-    /// The reset was forced (`trigger_reset`).
     Forced,
 }
 
-/// How loud a boot report is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Severity {
-    /// MAV_SEVERITY_CRITICAL.
     Critical,
-    /// MAV_SEVERITY_WARNING.
     Warning,
-    /// MAV_SEVERITY_INFO.
     Info,
 }
 
-/// The boot report's case; its text is its `Display`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Report {
-    /// Time-out with a stall record: "WDG reset: <TASK> stalled (core 0)" or "(flight core)".
     Stall {
-        /// The core that stalled.
         core: Core,
-        /// The task that ran last on it.
         task_id: u8,
     },
-    /// Time-out without a stall record (interrupts off, a panic, a critical-section hang).
     NoRecord,
-    /// Forced with the REQUESTED record.
     Requested,
-    /// Forced without the REQUESTED record.
     ForcedNoRecord,
 }
 
 impl Report {
-    /// The text's severity.
     pub const fn severity(self) -> Severity {
         match self {
             Self::Stall { .. } | Self::NoRecord => Severity::Critical,
@@ -332,7 +253,6 @@ impl fmt::Display for Report {
     }
 }
 
-/// The boot report from the HAL's reset reason and the decoded scratch record.
 pub const fn boot_report(reset: Option<ResetKind>, record: Option<Record>) -> Option<Report> {
     let reason = match record {
         Some(r) => Some((r.reason, r.task_id)),
@@ -354,12 +274,9 @@ pub const fn boot_report(reset: Option<ResetKind>, record: Option<Record>) -> Op
     }
 }
 
-/// The text of a stall that ended before the reset: "core 0 stalled 0.6 s (BARO)".
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StallText {
-    /// The stall.
     pub ended: Ended,
-    /// The task that ran last on the stalled core when the stall began.
     pub task_id: u8,
 }
 
@@ -412,7 +329,6 @@ mod tests {
             }
         }
 
-        /// Advances `ms`; each heartbeat moves only when told to, independently of the other.
         fn advance(&mut self, ms: u32, beat0_moves: bool, pong_moves: bool) -> Step {
             self.now = self.now.wrapping_add(ms);
             if beat0_moves {
@@ -430,7 +346,6 @@ mod tests {
             })
         }
 
-        /// Advances 100 ms; each heartbeat moves when its core runs.
         fn check(&mut self, core0_runs: bool, flight_runs: bool) -> Step {
             self.now = self.now.wrapping_add(CHECK_MS);
             if core0_runs {
@@ -608,7 +523,6 @@ mod tests {
         assert!(st.feed && !st.clear && st.ended.is_some());
     }
 
-    /// One heartbeat stops while the other keeps changing: the first check with an age of 200 ms or more stops the feed and asks for one record naming the core whose heartbeat stopped.
     fn one_heartbeat_stops(stopped: Core) {
         let (task_id, want_reason, want_text) = match stopped {
             Core::Core0 => (

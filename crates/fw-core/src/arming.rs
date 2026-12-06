@@ -1,45 +1,31 @@
-//! The pre-arm rule: the reasons core 0 does not permit
-//! arming. Core 0's supervisor tick stores `Handshake::set_permit(reasons(..).is_empty())`; the
-//! gate arms only with the permit set. The RC hook names the first reason in the refusal text.
-
 use crate::health::State;
 use crate::led::ROLL_CALL_END_MS;
 
-/// The reasons arming is not permitted, a bitset; empty = permitted.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Reasons(u8);
 
 impl Reasons {
-    /// P1: the boot's roll call has not ended.
     pub const BOOTING: Reasons = Reasons(1);
-    /// P2: IMU1's row is not OK.
     pub const IMU1: Reasons = Reasons(1 << 1);
-    /// P3: the ESC row is not OK.
     pub const ESC: Reasons = Reasons(1 << 2);
-    /// P4: a calibration runs, the action book is busy or a motor-test spin is active.
     pub const BUSY: Reasons = Reasons(1 << 3);
 
-    /// The bits, for a static.
     pub const fn bits(self) -> u8 {
         self.0
     }
 
-    /// From [`Reasons::bits`].
     pub const fn from_bits(bits: u8) -> Self {
         Self(bits)
     }
 
-    /// No reason: arming is permitted.
     pub const fn is_empty(self) -> bool {
         self.0 == 0
     }
 
-    /// Whether every bit of `other` is set.
     pub const fn contains(self, other: Reasons) -> bool {
         self.0 & other.0 == other.0
     }
 
-    /// The WARNING STATUSTEXT of a refused arm: the first reason in the order P1..P4, or "busy" when there is none (the permit was clear because a command was being admitted).
     pub const fn refusal(self) -> &'static str {
         if self.contains(Self::BOOTING) {
             "Arming refused: booting"
@@ -53,7 +39,6 @@ impl Reasons {
     }
 }
 
-/// The reasons at `uptime_ms` (the clock the status LED reads): P1 uptime below [`ROLL_CALL_END_MS`]; P2 IMU1's row state not OK; P3 the ESC row state not OK; P4 `calibrating`, `book_busy` or `test_spin`.
 pub fn reasons(
     uptime_ms: u64,
     imu1: State,
@@ -90,7 +75,6 @@ mod tests {
         State::Absent,
     ];
 
-    /// Empty only when P1 to P4 hold; each reason gives its text.
     #[test]
     fn reasons_empty_only_when_all_four_hold() {
         let ready = |uptime_ms| reasons(uptime_ms, State::Ok, State::Ok, false, false, false);

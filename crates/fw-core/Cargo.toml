@@ -17,3 +17,6 @@ mavlink-device = { git = "https://github.com/Lmx154/mavlink-device.git", rev = "
 
 [lints]
 workspace = true
+
+[package.metadata.marv]
+comment-free = true
