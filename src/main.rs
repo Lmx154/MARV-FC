@@ -37,8 +37,6 @@ mod inject;
 mod learn;
 mod led;
 mod logdl;
-#[cfg(feature = "lock-timing")]
-mod lock_timing;
 mod logger;
 mod mag;
 mod mission;
@@ -995,8 +993,6 @@ async fn supervise() -> ! {
         }
         if tick.is_multiple_of(1000) && tick > 0 {
             psram::periodic();
-            #[cfg(feature = "lock-timing")]
-            lock_timing::stat();
             if !cfg!(feature = "quiet-stat") {
                 defmt::info!(
                     "[STAT] uptime {=u64} s, PONG age max {=u64} us, PING {=u32} PONG {=u32}, usb wrote {=u32} B {=u32} frames, read {=u32} B, link {=str}; log download: {=u32} transfers, {=u32} B sent, SD step max {=u32} us, piece or flush late max {=u32} us; psram {=str}, canary checks {=u32} failed {=u32}, remaps {=u32}, context violations {=u32}",
@@ -1227,8 +1223,6 @@ async fn main(spawner: Spawner) {
     interrupt::DMA_IRQ_0.disable();
 
     store::init();
-    #[cfg(feature = "lock-timing")]
-    lock_timing::boot_check();
     settings::init(p.FLASH);
     #[cfg(feature = "guard-negative")]
     settings::guard_negative();

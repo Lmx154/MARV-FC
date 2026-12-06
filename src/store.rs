@@ -44,17 +44,6 @@ pub fn init() {
 
 /// Runs `f` on the store (a short critical section; `f` must not call `with` again).
 pub fn with<R>(f: impl FnOnce(&mut Params<COUNT>) -> R) -> Option<R> {
-    #[cfg(feature = "lock-timing")]
-    {
-        crate::lock_timing::cold();
-        PARAMS.lock(|cell| {
-            let begun = crate::lock_timing::cycles();
-            let r = cell.borrow_mut().as_mut().map(f);
-            crate::lock_timing::note_hold(crate::lock_timing::cycles().wrapping_sub(begun));
-            r
-        })
-    }
-    #[cfg(not(feature = "lock-timing"))]
     PARAMS.lock(|cell| cell.borrow_mut().as_mut().map(f))
 }
 

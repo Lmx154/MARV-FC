@@ -203,8 +203,6 @@ rodata-negative = []
 # The board check of the RAM-code design (src/xip_park.rs): 30 s after start a 1 s window of both cores' XIP accesses (more than 100 000: the counter runs),
 # then core 0 parks 1.0 s in SRAM with interrupts off and the XIP accesses counted meanwhile (core 1's) must be 0 with both IMUs sampling; with ram-negative at least 1000.
 xip-park = []
-# Placement I5 (src/lock_timing.rs): core 0's store::with hold (TABLE evicted from the XIP cache first) and core 1's spinlock-31 acquire wait, in [STAT] lock.
-lock-timing = []
 # Props-off bench of the in-air restart (docs/build-and-test.md): every arm-switch STOP, on the ground too, lets an arm ON within 5 s restart the motors at once with any throttle (the free-fall test forced true),
 # to measure spin-up from ESC telemetry. PROPS OFF; never for flight.
 restart-bench = ["fw-flight/restart-bench"]
