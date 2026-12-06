@@ -117,7 +117,7 @@ fn main() {
                 lat_e7: 411_234_567 + s as i32 * 10,
                 lng_e7: -86_543_210,
                 alt_cm: 65_230,
-                speed_m_s: 0.1 * s as f32,
+                speed_mps: 0.1 * s as f32,
                 course_deg: 90.0,
             };
             push(&mut file, |b| encode_gps(b, t, &g));

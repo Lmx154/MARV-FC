@@ -1,15 +1,15 @@
 use crate::gnc::{Estimator, NavState, Sensors, Valid};
 use crate::quat::{cross, down_in_body, mul, normalise, pt1};
 use crate::tuning::Tuning;
-use fw_core::calib::GRAVITY_MSS;
+use fw_core::calib::GRAVITY_MPS2;
 
-pub const KP_ARMED: f32 = 0.25;
-pub const KP_DISARMED: f32 = 2.5;
+pub const KP_ARMED_PER_S: f32 = 0.25;
+pub const KP_DISARMED_PER_S: f32 = 2.5;
 pub const ACCEL_MIN_G: f32 = 0.9;
 pub const ACCEL_MAX_G: f32 = 1.1;
 pub const DT_MAX_US: u64 = 5_000;
 
-const _: () = assert!(KP_DISARMED == 10.0 * KP_ARMED);
+const _: () = assert!(KP_DISARMED_PER_S == 10.0 * KP_ARMED_PER_S);
 const _: () = assert!(ACCEL_MIN_G < ACCEL_MAX_G);
 
 #[derive(Clone, Copy, Debug)]
@@ -19,7 +19,7 @@ pub struct Mahony {
     t_prev_us: Option<u64>,
     tilt: bool,
     armed: bool,
-    accel_lpf_ms2: [f32; 3],
+    accel_lpf_mps2: [f32; 3],
     gyro_lpf_hz: f32,
     accel_lpf_hz: f32,
 }
@@ -32,7 +32,7 @@ impl Mahony {
             t_prev_us: None,
             tilt: false,
             armed: false,
-            accel_lpf_ms2: [0.0; 3],
+            accel_lpf_mps2: [0.0; 3],
             gyro_lpf_hz: tuning.ins_gyro_lpf_hz,
             accel_lpf_hz: tuning.ins_accel_lpf_hz,
         }
@@ -44,7 +44,7 @@ impl Estimator for Mahony {
         let imu = &sensors.imu1;
         let t_us = imu.t_us;
         let omega = imu.reading.gyro_rads;
-        let f = imu.reading.accel_ms2;
+        let f = imu.reading.accel_mps2;
         let dt = match self.t_prev_us {
             Some(prev) => t_us.saturating_sub(prev).min(DT_MAX_US) as f32 * 1e-6,
             None => 0.0,
@@ -61,20 +61,20 @@ impl Estimator for Mahony {
                     pt1(r2, w2, dt, hz),
                 ];
                 let hz = self.accel_lpf_hz;
-                for (a, x) in self.accel_lpf_ms2.iter_mut().zip(f) {
+                for (a, x) in self.accel_lpf_mps2.iter_mut().zip(f) {
                     *a = pt1(*a, x, dt, hz);
                 }
             }
             None => {
                 self.rates_rads = omega;
-                self.accel_lpf_ms2 = f;
+                self.accel_lpf_mps2 = f;
             }
         }
         self.t_prev_us = Some(t_us);
 
-        let fl = self.accel_lpf_ms2;
+        let fl = self.accel_lpf_mps2;
         let norm = libm::sqrtf(fl.iter().map(|v| v * v).sum());
-        let accepted = (ACCEL_MIN_G * GRAVITY_MSS..=ACCEL_MAX_G * GRAVITY_MSS).contains(&norm);
+        let accepted = (ACCEL_MIN_G * GRAVITY_MPS2..=ACCEL_MAX_G * GRAVITY_MPS2).contains(&norm);
         let d_meas = fl.map(|v| -v / norm);
 
         if !self.tilt {
@@ -89,7 +89,7 @@ impl Estimator for Mahony {
             } else {
                 [0.0; 3]
             };
-            let kp = if self.armed { KP_ARMED } else { KP_DISARMED };
+            let kp = if self.armed { KP_ARMED_PER_S } else { KP_DISARMED_PER_S };
             let [wx, wy, wz] = omega;
             let [ex, ey, ez] = e;
             let q_dot = mul(self.q, [0.0, wx + kp * ex, wy + kp * ey, wz + kp * ez]);
@@ -106,9 +106,9 @@ impl Estimator for Mahony {
 
         NavState {
             t_us,
-            attitude: self.q,
+            attitude_quat: self.q,
             rates_rads: self.rates_rads,
-            velocity_ms: [0.0; 3],
+            velocity_mps: [0.0; 3],
             position_m: [0.0; 3],
             valid: Valid {
                 tilt: self.tilt,
@@ -137,7 +137,7 @@ mod tests {
             imu1: ImuSample {
                 reading: ImuReading {
                     gyro_rads,
-                    accel_ms2,
+                    accel_mps2: accel_ms2,
                     temperature_c: 0.0,
                 },
                 t_us,
@@ -166,7 +166,7 @@ mod tests {
     }
 
     fn check(nav: &NavState, t_us: u64) {
-        let q = nav.attitude;
+        let q = nav.attitude_quat;
         let n: f32 = q.iter().map(|v| v * v).sum::<f32>().sqrt();
         assert!((n - 1.0).abs() < 1e-6, "|q| = {n} at {t_us}");
         assert!(q[0] >= 0.0, "w < 0 at {t_us}");
@@ -184,13 +184,13 @@ mod tests {
     #[test]
     fn mahony_converges_to_gravity_with_a_unit_quaternion() {
         let phi = 20.0f32.to_radians();
-        let f = [0.0, -GRAVITY_MSS * phi.sin(), -GRAVITY_MSS * phi.cos()];
+        let f = [0.0, -GRAVITY_MPS2 * phi.sin(), -GRAVITY_MPS2 * phi.cos()];
         let mut m = Mahony::new(&Tuning::DEFAULT);
         let mut t = 0;
         for _ in 0..1600 {
             let nav = m.update(&sensors(t, [0.0; 3], f));
             check(&nav, t);
-            let r = roll(nav.attitude);
+            let r = roll(nav.attitude_quat);
             assert!(
                 (r - phi).abs() < 0.1f32.to_radians(),
                 "roll {} deg at {t}",
@@ -198,7 +198,7 @@ mod tests {
             );
             t += PERIOD_US;
         }
-        let held = m.update(&sensors(t, [0.0; 3], f)).attitude;
+        let held = m.update(&sensors(t, [0.0; 3], f)).attitude_quat;
         t += PERIOD_US;
         let f2 = [f[0], -f[1], f[2]];
         let tol_rad = 0.1f32.to_radians();
@@ -207,7 +207,7 @@ mod tests {
             let mut te = 0;
             let mut before = [0.0; 4];
             for _ in 0..1600 {
-                before = e.update(&sensors(te, [0.0; 3], f)).attitude;
+                before = e.update(&sensors(te, [0.0; 3], f)).attitude_quat;
                 te += PERIOD_US;
             }
             let mut worst = 0.0f32;
@@ -216,11 +216,11 @@ mod tests {
                 let nav = e.update(&sensors(te, [0.0; 3], dir.map(|v| scale * v)));
                 check(&nav, te);
                 assert!(
-                    nav.attitude.iter().all(|v| v.is_finite()),
+                    nav.attitude_quat.iter().all(|v| v.is_finite()),
                     "{name}: {:?}",
-                    nav.attitude
+                    nav.attitude_quat
                 );
-                end = nav.attitude;
+                end = nav.attitude_quat;
                 worst = worst.max(angle(end, before));
                 te += PERIOD_US;
             }
@@ -242,14 +242,14 @@ mod tests {
             nav = m.update(&sensors(t, [1.0, 0.0, 0.0], [0.0; 3]));
             check(&nav, t);
         }
-        let gained = roll(nav.attitude) - before;
+        let gained = roll(nav.attitude_quat) - before;
         assert!((gained - 0.1).abs() < 0.001, "gained {gained} rad");
         for _ in 0..2400 {
             t += PERIOD_US;
             nav = m.update(&sensors(t, [0.0; 3], f));
             check(&nav, t);
         }
-        let r = roll(nav.attitude);
+        let r = roll(nav.attitude_quat);
         assert!(
             (r - phi).abs() < 0.1f32.to_radians(),
             "roll {} deg",
@@ -299,8 +299,8 @@ mod tests {
             let nav = m.update(&sensors(t_us, gyro, accel));
             seen_armed |= armed;
             if seen_armed {
-                let r = f64::from(roll(nav.attitude).to_degrees());
-                let p = f64::from(pitch(nav.attitude).to_degrees());
+                let r = f64::from(roll(nav.attitude_quat).to_degrees());
+                let p = f64::from(pitch(nav.attitude_quat).to_degrees());
                 worst_roll = worst_roll.max((r - ref_roll).abs());
                 worst_pitch = worst_pitch.max((p - ref_pitch).abs());
             }
@@ -317,7 +317,7 @@ mod tests {
         let mut t = 0;
         let mut q = [1.0, 0.0, 0.0, 0.0];
         for _ in 0..steps {
-            q = m.update(&sensors(t, [0.0; 3], f)).attitude;
+            q = m.update(&sensors(t, [0.0; 3], f)).attitude_quat;
             t += PERIOD_US;
         }
         (q, t)
@@ -325,7 +325,7 @@ mod tests {
 
     fn tilted(deg: f32) -> [f32; 3] {
         let phi = deg.to_radians();
-        [0.0, -GRAVITY_MSS * phi.sin(), -GRAVITY_MSS * phi.cos()]
+        [0.0, -GRAVITY_MPS2 * phi.sin(), -GRAVITY_MPS2 * phi.cos()]
     }
 
     #[test]
@@ -336,7 +336,7 @@ mod tests {
             let (before, mut t) = settled_at(&mut m, tilted(20.0), 100);
             let mut after = before;
             for _ in 0..100 {
-                after = m.update(&sensors(t, [0.0; 3], tilted(25.0))).attitude;
+                after = m.update(&sensors(t, [0.0; 3], tilted(25.0))).attitude_quat;
                 t += PERIOD_US;
             }
             angle(after, before)
@@ -347,7 +347,7 @@ mod tests {
 
     #[test]
     fn the_tilt_starts_at_the_first_accepted_downward_sample_and_is_never_cleared() {
-        let level = |scale: f32| [0.0, 0.0, -scale * GRAVITY_MSS];
+        let level = |scale: f32| [0.0, 0.0, -scale * GRAVITY_MPS2];
         for (f, starts, name) in [
             (level(0.85), false, "0.85 g"),
             (level(0.95), true, "0.95 g"),
@@ -360,7 +360,7 @@ mod tests {
             let nav = Mahony::new(&Tuning::DEFAULT).update(&sensors(0, [0.0; 3], f));
             assert_eq!(nav.valid.tilt, starts, "{name}");
             if !starts {
-                assert_eq!(nav.attitude, [1.0, 0.0, 0.0, 0.0], "{name}");
+                assert_eq!(nav.attitude_quat, [1.0, 0.0, 0.0, 0.0], "{name}");
             }
         }
         let mut m = Mahony::new(&Tuning::DEFAULT);
@@ -375,8 +375,8 @@ mod tests {
     fn the_first_accepted_sample_is_the_shortest_rotation_to_down_with_no_yaw() {
         let n = 0.94f32.sqrt();
         let d = [0.3 / n, -0.2 / n, 0.9 / n];
-        let f = d.map(|v| -GRAVITY_MSS * v);
-        let q = Mahony::new(&Tuning::DEFAULT).update(&sensors(0, [0.0; 3], f)).attitude;
+        let f = d.map(|v| -GRAVITY_MPS2 * v);
+        let q = Mahony::new(&Tuning::DEFAULT).update(&sensors(0, [0.0; 3], f)).attitude_quat;
         assert_eq!(q[3], 0.0);
         assert!(q[0] > 0.0);
         let down = down_in_body(q);
@@ -391,7 +391,7 @@ mod tests {
         let mut m = Mahony::new(&Tuning::DEFAULT);
         let (before, t) = settled_at(&mut m, f, 1600);
         let spike = [0.0, -2.0 * f[1], 2.0 * f[2]];
-        let after = m.update(&sensors(t, [0.0; 3], spike)).attitude;
+        let after = m.update(&sensors(t, [0.0; 3], spike)).attitude_quat;
         assert!(angle(after, before) > 1e-5, "{}", angle(after, before));
     }
 
@@ -401,14 +401,14 @@ mod tests {
         let mut m = Mahony::new(&Tuning::DEFAULT);
         let (before, t) = settled_at(&mut m, f, 1600);
         let nav = m.update(&sensors(t + 10 * DT_MAX_US, [1.0, 0.0, 0.0], f));
-        let gained = roll(nav.attitude) - roll(before);
+        let gained = roll(nav.attitude_quat) - roll(before);
         let capped = DT_MAX_US as f32 * 1e-6;
         assert!((gained - capped).abs() < 1e-4, "gained {gained} rad, capped {capped}");
     }
 
     #[test]
     fn rates_start_at_the_gyro_and_follow_it_as_a_pt1() {
-        let f = [0.0, 0.0, -GRAVITY_MSS];
+        let f = [0.0, 0.0, -GRAVITY_MPS2];
         let gyro = [1.0, 2.0, 3.0];
         let mut m = Mahony::new(&Tuning::DEFAULT);
         assert_eq!(m.update(&sensors(0, gyro, f)).rates_rads, gyro);

@@ -50,7 +50,7 @@ fn fnv(h: &mut u64, bytes: &[u8]) {
 
 #[cfg(not(feature = "restart-bench"))]
 fn digest_step(h: &mut u64, o: &StepOut) {
-    fnv(h, std::format!("{o:?}").replace(", accel_ne_mss: [0.0, 0.0] }", " }").replace(", accel_d_mss: 0.0 }", " }").as_bytes());
+    fnv(h, std::format!("{o:?}").replace(", accel_ne_mps2: [0.0, 0.0] }", " }").replace(", accel_d_mps2: 0.0 }", " }").as_bytes());
     let mut b = [0u8; 256];
     let n = encode_step(o, &mut b);
     fnv(h, &b[..n]);
@@ -101,15 +101,15 @@ fn walk_with(seed: u64, steps: usize, source: fw_core::rc::RcSource, setup: impl
         }
         let mut n = nav_at(pos[2], valid);
         n.position_m = pos;
-        n.velocity_ms = vel;
+        n.velocity_mps = vel;
         n.rates_rads = [0.2 * (rng.unit() - 0.5), 0.2 * (rng.unit() - 0.5), 0.1 * (rng.unit() - 0.5)];
         cell.set(n);
         let rc = (quiet == 0 && !rng.chance(100)).then(|| RcSample {
             sticks: Sticks {
-                roll: rng.unit() - 0.5,
-                pitch: rng.unit() - 0.5,
-                throttle: if f.gate.armed() { 0.3 + 0.6 * rng.unit() } else { 0.0 },
-                yaw: rng.unit() - 0.5,
+                roll_norm: rng.unit() - 0.5,
+                pitch_norm: rng.unit() - 0.5,
+                throttle_norm: if f.gate.armed() { 0.3 + 0.6 * rng.unit() } else { 0.0 },
+                yaw_norm: rng.unit() - 0.5,
             },
             arm,
             switch6,
@@ -126,7 +126,7 @@ fn walk_with(seed: u64, steps: usize, source: fw_core::rc::RcSource, setup: impl
             prefix = Some(h);
         }
         let mut i = input(t, rc);
-        i.sensors.imu1.reading.accel_ms2 = [0.0, 0.0, -GRAVITY_MSS];
+        i.sensors.imu1.reading.accel_mps2 = [0.0, 0.0, -GRAVITY_MPS2];
         let o = f.step(&i);
         digest_step(&mut h, &o);
         counts[0] += u32::from(o.armed);
@@ -139,23 +139,23 @@ fn walk_with(seed: u64, steps: usize, source: fw_core::rc::RcSource, setup: impl
 
 #[cfg(not(feature = "restart-bench"))]
 const WALK_PREFIX: [(u64, u64); 3] = [
-    (0x5eed_0b01, 0x0ce8_885c_20c6_9bc2),
-    (0x5eed_0b02, 0xb549_0ab1_54da_8aea),
-    (0x5eed_0b03, 0xc9fa_8427_65d2_198c),
+    (0x5eed_0b01, 0xc0cd_b466_2156_8c80),
+    (0x5eed_0b02, 0x3ba1_2717_64bd_d6f2),
+    (0x5eed_0b03, 0xd4bd_d1ca_5887_af1e),
 ];
 
 #[cfg(not(feature = "restart-bench"))]
 const WALK_GOLDEN_HEADING_OFF: [(u64, u64); 3] = [
-    (0x5eed_0b01, 0x0fd4_2016_f8e8_281a),
-    (0x5eed_0b02, 0xb381_933b_acbd_267c),
-    (0x5eed_0b03, 0xf870_4fc9_e3aa_65ba),
+    (0x5eed_0b01, 0xa7fe_fa82_3d7b_dbc0),
+    (0x5eed_0b02, 0xad27_9829_1121_0bc0),
+    (0x5eed_0b03, 0x62a1_e226_6cd1_6a20),
 ];
 
 #[cfg(not(feature = "restart-bench"))]
 const WALK_GOLDEN: [(u64, u64); 3] = [
-    (0x5eed_0b01, 0x7b75_8043_b255_95a7),
-    (0x5eed_0b02, 0xc7ee_2daa_e36c_c0ae),
-    (0x5eed_0b03, 0xf575_4610_cff9_73e8),
+    (0x5eed_0b01, 0xb721_7c3c_21ac_dead),
+    (0x5eed_0b02, 0xdfc8_8c5e_fdfd_5de8),
+    (0x5eed_0b03, 0xa8f1_520d_ddee_4b3a),
 ];
 
 #[cfg(not(feature = "restart-bench"))]
@@ -237,7 +237,7 @@ fn source_for(mavlink: bool) -> fw_core::rc::RcSource {
 
 impl Fly {
     fn new(mavlink: bool, heading_ok: bool, valid: Valid) -> Fly {
-        Fly::with_speed(mavlink, heading_ok, valid, Tuning::DEFAULT.pilot_speed_xy_ms)
+        Fly::with_speed(mavlink, heading_ok, valid, Tuning::DEFAULT.pilot_speed_xy_mps)
     }
 
     fn with_speed(mavlink: bool, heading_ok: bool, valid: Valid, speed: f32) -> Fly {
@@ -245,7 +245,7 @@ impl Fly {
     }
 
     fn crsf(heading_ok: bool, valid: Valid) -> Fly {
-        Fly::build(heading_ok, valid, Tuning::DEFAULT.pilot_speed_xy_ms, fw_core::rc::RcSource::Crsf)
+        Fly::build(heading_ok, valid, Tuning::DEFAULT.pilot_speed_xy_mps, fw_core::rc::RcSource::Crsf)
     }
 
     fn build(heading_ok: bool, valid: Valid, speed: f32, source: fw_core::rc::RcSource) -> Fly {
@@ -275,7 +275,7 @@ impl Fly {
         self.f.step(&input(
             t,
             Some(RcSample {
-                sticks: Sticks { roll, pitch, throttle, yaw },
+                sticks: Sticks { roll_norm: roll, pitch_norm: pitch, throttle_norm: throttle, yaw_norm: yaw },
                 arm,
                 switch6,
                 source: self.source,
@@ -313,11 +313,11 @@ impl Fly {
 
 fn is_centred(o: &StepOut) -> bool {
     match o.setpoint {
-        Setpoint::Position { velocity_ms, heading_rate_rads, .. } => {
-            velocity_ms[0] == 0.0 && velocity_ms[1] == 0.0 && velocity_ms[2] == 0.0 && heading_rate_rads == 0.0
+        Setpoint::Position { velocity_mps, heading_rate_rads, .. } => {
+            velocity_mps[0] == 0.0 && velocity_mps[1] == 0.0 && velocity_mps[2] == 0.0 && heading_rate_rads == 0.0
         }
-        Setpoint::Altitude { attitude, heading_rate_rads, velocity_d_ms, .. } => {
-            attitude == [1.0, 0.0, 0.0, 0.0] && heading_rate_rads == 0.0 && velocity_d_ms == 0.0
+        Setpoint::Altitude { attitude_quat, heading_rate_rads, velocity_d_mps, .. } => {
+            attitude_quat == [1.0, 0.0, 0.0, 0.0] && heading_rate_rads == 0.0 && velocity_d_mps == 0.0
         }
         _ => false,
     }
@@ -325,10 +325,10 @@ fn is_centred(o: &StepOut) -> bool {
 
 fn is_braking(o: &StepOut, fly: &Fly) -> bool {
     match o.setpoint {
-        Setpoint::Position { position_m, velocity_ms, heading_rate_rads, .. } => {
+        Setpoint::Position { position_m, velocity_mps, heading_rate_rads, .. } => {
             position_m[0] == o.nav.position_m[0]
                 && position_m[1] == o.nav.position_m[1]
-                && Some(velocity_ms) == fly.f.land_rate_ms.map(|r| [0.0, 0.0, r])
+                && Some(velocity_mps) == fly.f.land_rate_mps.map(|r| [0.0, 0.0, r])
                 && heading_rate_rads == 0.0
         }
         _ => false,
@@ -488,8 +488,8 @@ fn wr1_touchdown_land_descends_the_latch_clears_and_the_gate_disarms_within_one_
     let dt = DT_US as f32 * 1e-6;
     for k in 0..40_000u32 {
         let mut n = fly.cell.get();
-        let d = (n.position_m[2] + LAND_SPEED_MS * dt).min(0.0);
-        n.velocity_ms[2] = if d < 0.0 { LAND_SPEED_MS } else { 0.0 };
+        let d = (n.position_m[2] + LAND_SPEED_MPS * dt).min(0.0);
+        n.velocity_mps[2] = if d < 0.0 { LAND_SPEED_MPS } else { 0.0 };
         n.position_m[2] = d;
         fly.cell.set(n);
         let air = fly.f.airborne;
@@ -499,7 +499,7 @@ fn wr1_touchdown_land_descends_the_latch_clears_and_the_gate_disarms_within_one_
         }
         if k == 800 {
             let rate = (target_d(&o) - d0) / (400.0 * dt);
-            assert!((rate - LAND_SPEED_MS).abs() < 0.01, "descent {rate} m/s");
+            assert!((rate - LAND_SPEED_MPS).abs() < 0.01, "descent {rate} m/s");
             rate_checked = true;
         }
         let low = on_floor(&o);
@@ -534,12 +534,12 @@ fn blind_is_level_with_the_collective_0_3_m_s2_below_hover() {
     }
     let o = fly.lose();
     assert_eq!(fly.state(), State::Blind);
-    let want = MASS * (GRAVITY_MSS - BLIND_BELOW_HOVER_MSS);
+    let want = MASS * (GRAVITY_MPS2 - BLIND_BELOW_HOVER_MPS2);
     for o in [o, fly.quiet(), fly.quiet()] {
         assert_eq!(o.mode, Mode::Angle);
         match o.setpoint {
-            Setpoint::Attitude { attitude, heading_rate_rads, thrust_n } => {
-                assert_eq!((attitude, heading_rate_rads), ([1.0, 0.0, 0.0, 0.0], 0.0));
+            Setpoint::Attitude { attitude_quat, heading_rate_rads, thrust_n } => {
+                assert_eq!((attitude_quat, heading_rate_rads), ([1.0, 0.0, 0.0, 0.0], 0.0));
                 assert!((thrust_n - want).abs() < 1e-3 * want, "{thrust_n} vs {want}");
             }
             other => panic!("{other:?}"),
@@ -563,9 +563,9 @@ fn takeover_descent_flies_the_land_law_and_hand_over_stays_possible() {
     let d0 = target_d(&o);
     assert_eq!(o.mode, Mode::Position);
     match o.setpoint {
-        Setpoint::Position { velocity_ms, heading_rate_rads, .. } => {
-            assert_eq!(fly.f.land_rate_ms, Some(0.0));
-            assert_eq!((velocity_ms, heading_rate_rads), ([0.0, 0.0, 0.0], 0.0), "the LAND law, no real stick");
+        Setpoint::Position { velocity_mps, heading_rate_rads, .. } => {
+            assert_eq!(fly.f.land_rate_mps, Some(0.0));
+            assert_eq!((velocity_mps, heading_rate_rads), ([0.0, 0.0, 0.0], 0.0), "the LAND law, no real stick");
         }
         other => panic!("{other:?}"),
     }
@@ -578,7 +578,7 @@ fn takeover_descent_flies_the_land_law_and_hand_over_stays_possible() {
     }
     let o = fly.rc(true, FULL, Switch3::Low);
     let rate = (target_d(&o) - d1) / (401.0 * DT_US as f32 * 1e-6);
-    assert!((rate - LAND_SPEED_MS).abs() < 0.01, "{rate}");
+    assert!((rate - LAND_SPEED_MPS).abs() < 0.01, "{rate}");
     assert_eq!(fly.state(), State::Takeover);
     let o = fly.rc(true, FULL, Switch3::High);
     assert_eq!(fly.state(), State::Pilot, "hand-over");
@@ -636,7 +636,7 @@ fn i12_no_uncovered_setpoint_and_no_coverage_disarm_in_any_hands_off_state() {
 impl Fly {
     fn drift(&self, v_n: f32) {
         let mut n = self.cell.get();
-        n.velocity_ms[0] = v_n;
+        n.velocity_mps[0] = v_n;
         n.position_m[0] += v_n * DT_US as f32 * 1e-6;
         self.cell.set(n);
     }
@@ -659,7 +659,7 @@ fn h12_a_vehicle_that_drifts_away_in_hold_lands_braking_in_the_step_its_distance
         let o = fly.quiet();
         let p = fly.cell.get().position_m;
         let d = libm::sqrtf((p[0] - target[0]) * (p[0] - target[0]) + (p[1] - target[1]) * (p[1] - target[1]));
-        if d > hands_off::track_fault_m(Tuning::DEFAULT.pilot_speed_xy_ms) {
+        if d > hands_off::track_fault_m(Tuning::DEFAULT.pilot_speed_xy_mps) {
             assert!(fly.track_fault() && fly.state() == State::Land && o.mode == Mode::Position, "step {k}");
             assert!(is_braking(&o, &fly), "step {k}: {:?}", o.setpoint);
             over = true;
@@ -671,7 +671,7 @@ fn h12_a_vehicle_that_drifts_away_in_hold_lands_braking_in_the_step_its_distance
     assert!(over, "the distance passed X");
     let mut n = fly.cell.get();
     n.position_m[0] = target[0];
-    n.velocity_ms = [0.0; 3];
+    n.velocity_mps = [0.0; 3];
     fly.cell.set(n);
     for _ in 0..2_000 {
         let o = fly.quiet();
@@ -686,7 +686,7 @@ fn h12_hold_entry_capture_and_recapture_compare_only_with_a_target_of_that_step(
     let mut fly = Fly::new(true, true, POSITION);
     let mut n = fly.cell.get();
     n.position_m[0] = 57.0;
-    n.velocity_ms[0] = 2.0;
+    n.velocity_mps[0] = 2.0;
     fly.cell.set(n);
     for _ in 0..10 {
         fly.rc(true, [0.0, 1.0, 0.5, 0.0], Switch3::High);
@@ -696,7 +696,7 @@ fn h12_hold_entry_capture_and_recapture_compare_only_with_a_target_of_that_step(
     assert_eq!(fly.state(), State::Hold);
     let mut captured = false;
     for k in 0..4_000 {
-        let v = (fly.cell.get().velocity_ms[0] - DT_US as f32 * 1e-6).max(0.0);
+        let v = (fly.cell.get().velocity_mps[0] - DT_US as f32 * 1e-6).max(0.0);
         fly.drift(v);
         let o = fly.quiet();
         assert_eq!((fly.state(), o.mode), (State::Hold, Mode::Position), "step {k}");
@@ -717,7 +717,7 @@ fn h12_hold_entry_capture_and_recapture_compare_only_with_a_target_of_that_step(
     let mut n = fly.cell.get();
     let stale = fly.f.shaper.target_ne.expect("captured");
     n.position_m[0] -= 6.0;
-    assert!(stale[0] - n.position_m[0] > hands_off::track_fault_m(Tuning::DEFAULT.pilot_speed_xy_ms) && n.position_m[0] > hands_off::track_fault_m(Tuning::DEFAULT.pilot_speed_xy_ms));
+    assert!(stale[0] - n.position_m[0] > hands_off::track_fault_m(Tuning::DEFAULT.pilot_speed_xy_mps) && n.position_m[0] > hands_off::track_fault_m(Tuning::DEFAULT.pilot_speed_xy_mps));
     fly.cell.set(n);
     for k in 0..400 {
         let o = fly.quiet();
@@ -825,14 +825,14 @@ fn h13_the_controller_s_limit_is_v_ho_in_the_hands_off_states_and_x_follows_the_
 #[test]
 fn h13_brake_forever_a_vehicle_that_never_slows_below_0_8_m_s_trips_at_x_plus_b() {
     let mut fly = Fly::new(true, true, POSITION);
-    let v = Tuning::DEFAULT.pilot_hold_speed_ms;
+    let v = Tuning::DEFAULT.pilot_hold_speed_mps;
     fly.drift(v);
     let entry = fly.cell.get().position_m;
     fly.lose();
     assert_eq!(fly.state(), State::Hold);
-    let b = v * v / (2.0 * Tuning::GUIDANCE_ACC_MS2);
+    let b = v * v / (2.0 * Tuning::GUIDANCE_ACC_MPS2);
     assert_eq!(fly.f.hands_off.anchor(), Some(([entry[0], entry[1]], b)));
-    let bound = hands_off::track_fault_m(Tuning::DEFAULT.pilot_speed_xy_ms) + b;
+    let bound = hands_off::track_fault_m(Tuning::DEFAULT.pilot_speed_xy_mps) + b;
     for k in 0..20_000 {
         fly.drift(v);
         let over = fly.distance_from([entry[0], entry[1]]) > bound;
@@ -857,7 +857,7 @@ fn h13_a_creep_with_tier_dips_and_re_captures_keeps_the_anchor_and_trips_on_a_di
     let anchor = fly.f.hands_off.anchor();
     assert_eq!(anchor.map(|(_, b)| b), Some(0.0));
     let a = anchor.expect("the anchor").0;
-    let x = hands_off::track_fault_m(Tuning::DEFAULT.pilot_speed_xy_ms);
+    let x = hands_off::track_fault_m(Tuning::DEFAULT.pilot_speed_xy_mps);
     let dip = Valid { heading: false, ..POSITION };
     let mut captures = std::collections::BTreeSet::new();
     for k in 0..20_000u32 {
@@ -921,9 +921,9 @@ impl Fly {
         self.drift(v_n);
         let land = self.state() == State::Land;
         let mut n = self.cell.get();
-        n.velocity_ms[2] = if land { LAND_SPEED_MS } else { 0.0 };
+        n.velocity_mps[2] = if land { LAND_SPEED_MPS } else { 0.0 };
         if land {
-            n.position_m[2] += LAND_SPEED_MS * DT_US as f32 * 1e-6;
+            n.position_m[2] += LAND_SPEED_MPS * DT_US as f32 * 1e-6;
         }
         self.cell.set(n);
     }
@@ -938,12 +938,12 @@ enum Law {
 
 fn law_of(fly: &Fly, o: &StepOut) -> Law {
     match o.setpoint {
-        Setpoint::Position { velocity_ms, .. } if Some(velocity_ms[2]) == fly.f.land_rate_ms => match fly.f.shaper.target_ne {
+        Setpoint::Position { velocity_mps, .. } if Some(velocity_mps[2]) == fly.f.land_rate_mps => match fly.f.shaper.target_ne {
             None if is_braking(o, fly) => Law::Brake,
             Some(_) => Law::Hold,
             None => panic!("{:?}", o.setpoint),
         },
-        Setpoint::Altitude { attitude, velocity_d_ms, .. } if attitude == [1.0, 0.0, 0.0, 0.0] && Some(velocity_d_ms) == fly.f.land_rate_ms => {
+        Setpoint::Altitude { attitude_quat, velocity_d_mps, .. } if attitude_quat == [1.0, 0.0, 0.0, 0.0] && Some(velocity_d_mps) == fly.f.land_rate_mps => {
             Law::Level
         }
         other => panic!("{other:?}"),
@@ -990,7 +990,7 @@ fn h14_land_law_table_over_16_rows_on_the_real_step() {
 #[test]
 fn h14_the_braking_setpoint_is_this_step_s_position_with_no_feed_forward_never_captured() {
     let mut fly = Fly::tripped();
-    for v in [3.0, Tuning::DEFAULT.pilot_hold_speed_ms - 0.01, 0.3, 0.0] {
+    for v in [3.0, Tuning::DEFAULT.pilot_hold_speed_mps - 0.01, 0.3, 0.0] {
         for k in 0..800 {
             fly.drift_landing(v);
             let o = fly.quiet();
@@ -1004,7 +1004,7 @@ fn h14_the_braking_setpoint_is_this_step_s_position_with_no_feed_forward_never_c
     fly.quiet();
     assert_eq!(fly.state(), State::Land);
     let captured = fly.f.shaper.target_ne.expect("the hold point");
-    let x = hands_off::track_fault_m(Tuning::DEFAULT.pilot_speed_xy_ms);
+    let x = hands_off::track_fault_m(Tuning::DEFAULT.pilot_speed_xy_mps);
     for k in 0..20_000 {
         fly.drift_landing(1.0);
         let over = fly.distance_from(a) > x;
@@ -1045,7 +1045,7 @@ fn h14_a_level_land_does_not_read_the_anchor_and_the_flags_back_give_braking() {
 fn accel_ne(q: [f32; 4]) -> [f32; 2] {
     let [w, x, y, z] = q;
     let col = [2.0 * (x * z + w * y), 2.0 * (y * z - w * x), w * w - x * x - y * y + z * z];
-    [-GRAVITY_MSS * col[0] / col[2], -GRAVITY_MSS * col[1] / col[2]]
+    [-GRAVITY_MPS2 * col[0] / col[2], -GRAVITY_MPS2 * col[1] / col[2]]
 }
 
 fn brake_run() -> (std::vec::Vec<f32>, f32) {
@@ -1064,15 +1064,15 @@ fn brake_run() -> (std::vec::Vec<f32>, f32) {
     let mut speeds = std::vec::Vec::new();
     for _ in 0..(18_000_000 / DT_US) {
         let a = match o.setpoint {
-            Setpoint::Position { .. } => accel_ne(o.attitude_sp),
-            Setpoint::Altitude { attitude, .. } => accel_ne(attitude),
+            Setpoint::Position { .. } => accel_ne(o.attitude_sp_quat),
+            Setpoint::Altitude { attitude_quat, .. } => accel_ne(attitude_quat),
             ref other => panic!("{other:?}"),
         };
         let mut n = fly.cell.get();
-        let [vn, ve, _] = n.velocity_ms;
+        let [vn, ve, _] = n.velocity_mps;
         let (vn, ve) = (vn + (a[0] + k * (wind - vn)) * dt, ve + (a[1] - k * ve) * dt);
-        n.velocity_ms = [vn, ve, LAND_SPEED_MS];
-        n.position_m = [n.position_m[0] + vn * dt, n.position_m[1] + ve * dt, n.position_m[2] + LAND_SPEED_MS * dt];
+        n.velocity_mps = [vn, ve, LAND_SPEED_MPS];
+        n.position_m = [n.position_m[0] + vn * dt, n.position_m[1] + ve * dt, n.position_m[2] + LAND_SPEED_MPS * dt];
         fly.cell.set(n);
         o = fly.quiet();
         assert_eq!(fly.state(), State::Land);
@@ -1095,19 +1095,19 @@ fn h14_after_a_trip_in_wind_land_brakes_and_the_speed_stays_near_zero() {
     assert!(drift <= hands_off::D_MAX_M, "{drift} m");
 }
 
-const AT_REST: [f32; 3] = [0.0, 0.0, -GRAVITY_MSS];
+const AT_REST: [f32; 3] = [0.0, 0.0, -GRAVITY_MPS2];
 
 impl Fly {
     fn quiet_f(&mut self, f: [f32; 3]) -> StepOut {
         self.t += DT_US;
         let mut i = input(self.t, None);
-        i.sensors.imu1.reading.accel_ms2 = f;
+        i.sensors.imu1.reading.accel_mps2 = f;
         self.f.step(&i)
     }
 }
 
 fn ground_n() -> f32 {
-    Tuning::DEFAULT.ground_thrust_g * MASS * GRAVITY_MSS
+    Tuning::DEFAULT.ground_thrust_g * MASS * GRAVITY_MPS2
 }
 
 fn on_floor(o: &StepOut) -> bool {
@@ -1125,9 +1125,9 @@ fn e3_a_touchdown_with_a_flickering_height_disarms_within_1_0_s_plus_one_step() 
     let (mut flicker_end, mut last_flicker) = (None, None::<u64>);
     for k in 0..60_000u32 {
         let mut n = fly.cell.get();
-        let d = (n.position_m[2] + LAND_SPEED_MS * dt).min(0.0);
+        let d = (n.position_m[2] + LAND_SPEED_MPS * dt).min(0.0);
         ground |= d >= 0.0;
-        n.velocity_ms[2] = if d < 0.0 { LAND_SPEED_MS } else { 0.0 };
+        n.velocity_mps[2] = if d < 0.0 { LAND_SPEED_MPS } else { 0.0 };
         let flicker = ground && *flicker_end.get_or_insert(k + 16_000) > k;
         n.position_m[2] = if flicker && k % 80 == 0 { 1.5 } else { d };
         fly.cell.set(n);
@@ -1177,14 +1177,14 @@ fn land_with_estimate(est: impl Fn(u32) -> f32, jump: impl Fn(u32) -> bool) -> (
     let (mut d, mut contact, mut since) = (-10.0f32, None::<(u64, u32)>, 0u32);
     let (mut reached, mut low_prev, mut restarts, mut stray) = (false, false, 0u32, 0u32);
     for k in 0..60_000u32 {
-        d = (d + LAND_SPEED_MS * dt).min(0.0);
+        d = (d + LAND_SPEED_MPS * dt).min(0.0);
         let mut n = fly.cell.get();
         if d < 0.0 {
-            (n.position_m[2], n.velocity_ms[2]) = (d, LAND_SPEED_MS);
+            (n.position_m[2], n.velocity_mps[2]) = (d, LAND_SPEED_MPS);
         } else {
             let (_, k0) = *contact.get_or_insert((fly.t + DT_US, k));
             since = k - k0;
-            (n.position_m[2], n.velocity_ms[2]) = (est(since), 0.0);
+            (n.position_m[2], n.velocity_mps[2]) = (est(since), 0.0);
         }
         fly.cell.set(n);
         let o = fly.quiet_f(AT_REST);
@@ -1278,17 +1278,17 @@ fn e3_in_the_air_below_the_ground_threshold_the_acceleration_condition_is_false_
         assert_eq!(fly.state(), State::Land);
         fly.f.timer_off = true;
         let dt = DT_US as f32 * 1e-6;
-        let mut thrust = MASS * GRAVITY_MSS;
+        let mut thrust = MASS * GRAVITY_MPS2;
         for _ in 0..800 {
             let mut n = fly.cell.get();
-            n.velocity_ms[2] = LAND_SPEED_MS;
-            n.position_m[2] += LAND_SPEED_MS * dt;
+            n.velocity_mps[2] = LAND_SPEED_MPS;
+            n.position_m[2] += LAND_SPEED_MPS * dt;
             fly.cell.set(n);
             thrust = fly.quiet_f(AT_REST).demand.map_or(0.0, |d| d.thrust_n);
         }
-        assert!(thrust > ground_n() && fly.f.accel_ef_mss.iter().all(|a| a.abs() < 0.1), "{thrust} {:?}", fly.f.accel_ef_mss);
+        assert!(thrust > ground_n() && fly.f.accel_ef_mps2.iter().all(|a| a.abs() < 0.1), "{thrust} {:?}", fly.f.accel_ef_mps2);
         let mut n = fly.cell.get();
-        n.velocity_ms[2] = 0.0;
+        n.velocity_mps[2] = 0.0;
         fly.cell.set(n);
         let (mut low_steps, mut max_still, mut disarmed) = (0u32, 0u64, false);
         for _ in 0..8_000 {
@@ -1328,14 +1328,14 @@ fn td_counts_in_every_state_and_clears_the_latch_only_in_the_descent() {
         for k in 0..4_000 {
             fly.t += DT_US;
             let mut i = input(fly.t, (name != "hold").then(|| RcSample {
-                sticks: Sticks { roll: 0.0, pitch: 0.0, throttle: 0.5, yaw: 0.0 },
+                sticks: Sticks { roll_norm: 0.0, pitch_norm: 0.0, throttle_norm: 0.5, yaw_norm: 0.0 },
                 arm: true,
                 switch6: if name == "takeover" { Switch3::Low } else { Switch3::High },
                 source: fly.source,
                 mission: false,
                 t_us: fly.t,
             }));
-            i.sensors.imu1.reading.accel_ms2 = AT_REST;
+            i.sensors.imu1.reading.accel_mps2 = AT_REST;
             let o = fly.f.step(&i);
             assert!(o.armed && fly.f.airborne, "{name} step {k}");
             low_steps += u32::from(o.demand.is_ok_and(|d| d.thrust_n < ground_n()));
@@ -1352,12 +1352,12 @@ fn td_counts_in_every_state_and_clears_the_latch_only_in_the_descent() {
     let mut since = None;
     for k in 0..40_000 {
         let mut n = fly.cell.get();
-        n.position_m[2] = (n.position_m[2] + LAND_SPEED_MS * dt).min(0.0);
-        n.velocity_ms[2] = if n.position_m[2] < 0.0 { LAND_SPEED_MS } else { 0.0 };
+        n.position_m[2] = (n.position_m[2] + LAND_SPEED_MPS * dt).min(0.0);
+        n.velocity_mps[2] = if n.position_m[2] < 0.0 { LAND_SPEED_MPS } else { 0.0 };
         fly.cell.set(n);
         fly.t += DT_US;
-        let mut i = input(fly.t, Some(RcSample { sticks: Sticks { roll: 1.0, pitch: 1.0, throttle: 1.0, yaw: 1.0 }, arm: true, switch6: Switch3::Low, source: fly.source, mission: false, t_us: fly.t }));
-        i.sensors.imu1.reading.accel_ms2 = AT_REST;
+        let mut i = input(fly.t, Some(RcSample { sticks: Sticks { roll_norm: 1.0, pitch_norm: 1.0, throttle_norm: 1.0, yaw_norm: 1.0 }, arm: true, switch6: Switch3::Low, source: fly.source, mission: false, t_us: fly.t }));
+        i.sensors.imu1.reading.accel_mps2 = AT_REST;
         let o = fly.f.step(&i);
         if !o.armed {
             let since: u64 = since.expect("below the threshold");
@@ -1388,7 +1388,7 @@ fn euler_q(r: f32, p: f32, y: f32) -> [f32; 4] {
 }
 
 fn at_rest_tilted(r: f32, p: f32) -> [f32; 3] {
-    let g = GRAVITY_MSS;
+    let g = GRAVITY_MPS2;
     [g * libm::sinf(p), -g * libm::sinf(r) * libm::cosf(p), -g * libm::cosf(r) * libm::cosf(p)]
 }
 
@@ -1406,11 +1406,11 @@ fn e3_at_rest_on_a_slope_disarms_within_1_0_s_plus_one_step() {
     let mut since = None;
     for k in 0..40_000u32 {
         let mut n = fly.cell.get();
-        n.position_m[2] = (n.position_m[2] + LAND_SPEED_MS * dt).min(0.0);
+        n.position_m[2] = (n.position_m[2] + LAND_SPEED_MPS * dt).min(0.0);
         let ground = n.position_m[2] >= 0.0;
-        n.velocity_ms[2] = if ground { 0.0 } else { LAND_SPEED_MS };
+        n.velocity_mps[2] = if ground { 0.0 } else { LAND_SPEED_MPS };
         if ground {
-            n.attitude = q;
+            n.attitude_quat = q;
         }
         fly.cell.set(n);
         let o = fly.quiet_f(if ground { f_slope } else { AT_REST });
@@ -1438,19 +1438,19 @@ fn e3_in_the_air_tilted_20_deg_below_the_ground_threshold_does_not_disarm() {
     assert_eq!(fly.state(), State::Land);
     fly.f.timer_off = true;
     let mut n = fly.cell.get();
-    n.attitude = euler_q(20f32.to_radians(), 0.0, 90f32.to_radians());
+    n.attitude_quat = euler_q(20f32.to_radians(), 0.0, 90f32.to_radians());
     fly.cell.set(n);
     let dt = DT_US as f32 * 1e-6;
-    let mut thrust = MASS * GRAVITY_MSS;
+    let mut thrust = MASS * GRAVITY_MPS2;
     for _ in 0..800 {
         let mut n = fly.cell.get();
-        n.velocity_ms[2] = LAND_SPEED_MS;
-        n.position_m[2] += LAND_SPEED_MS * dt;
+        n.velocity_mps[2] = LAND_SPEED_MPS;
+        n.position_m[2] += LAND_SPEED_MPS * dt;
         fly.cell.set(n);
         thrust = fly.quiet_f([0.0, 0.0, -thrust / MASS]).demand.map_or(0.0, |d| d.thrust_n);
     }
     let mut n = fly.cell.get();
-    n.velocity_ms[2] = 0.0;
+    n.velocity_mps[2] = 0.0;
     fly.cell.set(n);
     let (mut low_steps, mut max_still) = (0u32, 0u64);
     for k in 0..8_000 {
@@ -1557,7 +1557,7 @@ fn wr3_on_the_real_step() {
         }
         let (thr_rc, sw_rc) = if hold_low { (0.0, Switch3::Low) } else { (throttle, switch6) };
         let rc = (quiet == 0).then(|| RcSample {
-            sticks: Sticks { roll: rng.unit() - 0.5, pitch: rng.unit() - 0.5, throttle: thr_rc, yaw: rng.unit() - 0.5 },
+            sticks: Sticks { roll_norm: rng.unit() - 0.5, pitch_norm: rng.unit() - 0.5, throttle_norm: thr_rc, yaw_norm: rng.unit() - 0.5 },
             arm,
             switch6: sw_rc,
             source: fw_core::rc::RcSource::Receiver,
@@ -1574,7 +1574,7 @@ fn wr3_on_the_real_step() {
         let accepted = rc.is_some_and(|r| f.gate.accepts(&r));
         let mut i = input(t, rc);
         if rest || (!matches!(prev_state, State::Pilot | State::Stop) && clears.chance(990)) {
-            i.sensors.imu1.reading.accel_ms2 = AT_REST;
+            i.sensors.imu1.reading.accel_mps2 = AT_REST;
         }
         let o = f.step(&i);
         let state = f.hands_off_state();
@@ -1679,7 +1679,7 @@ impl Fly {
     fn quiet_imu(&mut self, f: [f32; 3], gyro: [f32; 3]) -> StepOut {
         self.t += DT_US;
         let mut i = input(self.t, None);
-        i.sensors.imu1.reading.accel_ms2 = f;
+        i.sensors.imu1.reading.accel_mps2 = f;
         i.sensors.imu1.reading.gyro_rads = gyro;
         self.f.step(&i)
     }
@@ -1753,7 +1753,7 @@ fn n2_stick_loss_on_the_ground_before_take_off_stops_in_the_same_step_as_before(
             assert!(o.armed && f.hands_off_state() == State::Land, "{sw:?}: LAND at 1.0 s + 1 us");
             let lost = t;
             let mut at_rest = input(t, None);
-            at_rest.sensors.imu1.reading.accel_ms2 = AT_REST;
+            at_rest.sensors.imu1.reading.accel_mps2 = AT_REST;
             while f.step(&FlightInputs { sensors: Sensors { imu1: crate::imu::ImuSample { t_us: t, ..at_rest.sensors.imu1 }, ..at_rest.sensors }, ..at_rest }).armed {
                 t += DT_US;
                 assert!(t - lost <= 4_200_000, "{sw:?}: no stop within 4.2 s");
@@ -1869,8 +1869,8 @@ fn chopped(valid: Valid, f: [f32; 3], rates: [f32; 3], chop_steps: u32) -> Fly {
     for _ in 0..chop_steps {
         fly.t += DT_US;
         let t = fly.t;
-        let mut i = input(t, Some(RcSample { sticks: Sticks { roll: 0.0, pitch: 0.0, throttle: 0.0, yaw: 0.0 }, arm: true, switch6: Switch3::Low, source: fw_core::rc::RcSource::Crsf, mission: false, t_us: t }));
-        i.sensors.imu1.reading.accel_ms2 = f;
+        let mut i = input(t, Some(RcSample { sticks: Sticks { roll_norm: 0.0, pitch_norm: 0.0, throttle_norm: 0.0, yaw_norm: 0.0 }, arm: true, switch6: Switch3::Low, source: fw_core::rc::RcSource::Crsf, mission: false, t_us: t }));
+        i.sensors.imu1.reading.accel_mps2 = f;
         let o = fly.f.step(&i);
         assert!(o.armed && fly.state() == State::Pilot);
     }
@@ -1946,7 +1946,7 @@ fn thrust_of(o: &StepOut) -> f32 {
 #[test]
 fn n4_blind_probe_on_the_ground_reaches_the_threshold_and_stops_within_3_s() {
     let mut fly = blind_fly();
-    let blind_n = MASS * (GRAVITY_MSS - BLIND_BELOW_HOVER_MSS);
+    let blind_n = MASS * (GRAVITY_MPS2 - BLIND_BELOW_HOVER_MPS2);
     let (mut first_still, mut prev, mut min_thrust) = (None::<u64>, f32::INFINITY, f32::INFINITY);
     let floor_n = fly.f.floor_n;
     for k in 0..20_000u32 {
@@ -1957,7 +1957,7 @@ fn n4_blind_probe_on_the_ground_reaches_the_threshold_and_stops_within_3_s() {
             std::println!("BLIND on the ground: stopped {since} us after (b) first held; lowest ramp collective {min_thrust} N (floor {floor_n} N)");
             assert_eq!(fly.state(), State::Stop);
             assert!(since <= 3_000_000 + 3 * DT_US && since + DT_US >= 3_000_000, "{since} us");
-            assert!(min_thrust > floor_n && min_thrust - floor_n < 0.01 * MASS * GRAVITY_MSS, "the ramp reached the floor");
+            assert!(min_thrust > floor_n && min_thrust - floor_n < 0.01 * MASS * GRAVITY_MPS2, "the ramp reached the floor");
             return;
         }
         assert_eq!(fly.state(), State::Blind, "step {k}");
@@ -1983,11 +1983,11 @@ fn n4_blind_probe_on_the_ground_reaches_the_threshold_and_stops_within_3_s() {
 fn blind_air_run(gain: f32, seconds: u64) -> (bool, u32, u32, f32, f32) {
     let mut fly = blind_fly();
     let (k, dt) = (0.197 / 0.914, DT_US as f32 * 1e-6);
-    let (mut v, mut d, mut thrust) = (0.0f32, 0.0f32, MASS * (GRAVITY_MSS - BLIND_BELOW_HOVER_MSS));
+    let (mut v, mut d, mut thrust) = (0.0f32, 0.0f32, MASS * (GRAVITY_MPS2 - BLIND_BELOW_HOVER_MPS2));
     let (mut started, mut aborted, mut min_thrust, mut was) = (0u32, 0u32, f32::INFINITY, None::<u64>);
     for _ in 0..(seconds * 1_000_000 / DT_US) {
         let lift = gain * thrust / MASS + k * v;
-        v += (GRAVITY_MSS - lift) * dt;
+        v += (GRAVITY_MPS2 - lift) * dt;
         d += v * dt;
         let o = fly.quiet_f([0.0, 0.0, -lift]);
         if !o.armed {
@@ -2043,17 +2043,17 @@ fn e2_run(home: bool) -> std::vec::Vec<(f32, f32, f32, f32)> {
         assert!(o.armed, "{d}");
         if f.hands_off_state() == State::Land {
             let vff = match o.setpoint {
-                Setpoint::Altitude { velocity_d_ms, .. } => velocity_d_ms,
-                Setpoint::Position { velocity_ms: [_, _, velocity_d_ms], .. } => velocity_d_ms,
+                Setpoint::Altitude { velocity_d_mps, .. } => velocity_d_mps,
+                Setpoint::Position { velocity_mps: [_, _, velocity_d_mps], .. } => velocity_d_mps,
                 ref other => panic!("{other:?}"),
             };
-            out.push((-d, f.land_rate_ms.expect("descending"), vff, thrust_of(&o)));
+            out.push((-d, f.land_rate_mps.expect("descending"), vff, thrust_of(&o)));
         }
-        v += (GRAVITY_MSS - thrust_of(&o) / MASS) * dt;
+        v += (GRAVITY_MPS2 - thrust_of(&o) / MASS) * dt;
         d += v * dt;
         let mut n = cell.get();
         n.position_m[2] = d;
-        n.velocity_ms[2] = v;
+        n.velocity_mps[2] = v;
         cell.set(n);
         assert!(out.len() < 200_000, "never reached the ground");
     }
@@ -2064,20 +2064,20 @@ fn e2_run(home: bool) -> std::vec::Vec<(f32, f32, f32, f32)> {
 fn e2_land_descends_1_5_above_10_m_over_home_0_5_below_and_the_change_steps_no_thrust() {
     let run = e2_run(true);
     let dt = DT_US as f32 * 1e-6;
-    let entry = (run[1].3 - run[0].3).abs().max((run[0].3 - MASS * GRAVITY_MSS).abs());
+    let entry = (run[1].3 - run[0].3).abs().max((run[0].3 - MASS * GRAVITY_MPS2).abs());
     let mut worst = 0.0f32;
     assert_eq!(run[0].1, 0.0);
     let mut ramped = false;
     for w in run.windows(2) {
         let ((_, r0, _, t0), (h, r1, vff, t1)) = (w[0], w[1]);
         assert_eq!(vff, r1, "the feed-forward is LAND's rate");
-        assert!((r1 - r0).abs() <= LAND_RATE_ACC_MSS * dt * 1.0001, "{h} m: {r0} -> {r1}");
-        ramped |= r1 == LAND_SPEED_HIGH_MS;
+        assert!((r1 - r0).abs() <= LAND_RATE_ACC_MPS2 * dt * 1.0001, "{h} m: {r0} -> {r1}");
+        ramped |= r1 == LAND_SPEED_HIGH_MPS;
         if h > LAND_ALT_LOW_M + 1.0 + 0.01 && ramped {
-            assert_eq!(r1, LAND_SPEED_HIGH_MS, "{h} m");
+            assert_eq!(r1, LAND_SPEED_HIGH_MPS, "{h} m");
         }
         if h <= 9.5 {
-            assert_eq!(r1, LAND_SPEED_MS, "{h} m");
+            assert_eq!(r1, LAND_SPEED_MPS, "{h} m");
         }
         if h < LAND_ALT_LOW_M + 3.0 && h > 8.0 {
             worst = worst.max((t1 - t0).abs());
@@ -2086,12 +2086,12 @@ fn e2_land_descends_1_5_above_10_m_over_home_0_5_below_and_the_change_steps_no_t
     let at_10 = run.iter().find(|r| r.0 <= LAND_ALT_LOW_M).expect("passed 10 m");
     std::println!("E2: entry collective step {entry} N, largest per-step change 8-13 m {worst} N, rate at 10 m {} m/s", at_10.1);
     assert!(entry < 0.05 && worst < 0.05, "{entry} {worst}");
-    assert!(at_10.1 <= LAND_SPEED_MS + 0.25, "{}", at_10.1);
+    assert!(at_10.1 <= LAND_SPEED_MPS + 0.25, "{}", at_10.1);
     assert!(ramped, "reached 1.5 m/s");
     let run = e2_run(false);
     assert_eq!(run[0].1, 0.0);
-    assert!(run.iter().skip_while(|r| r.1 != LAND_SPEED_MS).count() > run.len() / 2);
-    assert!(run.iter().skip_while(|r| r.1 != LAND_SPEED_MS).all(|r| r.1 == LAND_SPEED_MS), "no home: 0.5 m/s all the way");
+    assert!(run.iter().skip_while(|r| r.1 != LAND_SPEED_MPS).count() > run.len() / 2);
+    assert!(run.iter().skip_while(|r| r.1 != LAND_SPEED_MPS).all(|r| r.1 == LAND_SPEED_MPS), "no home: 0.5 m/s all the way");
 }
 
 #[cfg(not(feature = "restart-bench"))]
@@ -2179,7 +2179,7 @@ fn ns_walk(seed: u64, steps: usize, source: fw_core::rc::RcSource) -> [u32; 6] {
         n.rates_rads = rates;
         cell.set(n);
         let rc = (quiet == 0 && !rng.chance(50)).then(|| RcSample {
-            sticks: Sticks { roll: rng.unit() - 0.5, pitch: rng.unit() - 0.5, throttle, yaw: rng.unit() - 0.5 },
+            sticks: Sticks { roll_norm: rng.unit() - 0.5, pitch_norm: rng.unit() - 0.5, throttle_norm: throttle, yaw_norm: rng.unit() - 0.5 },
             arm,
             switch6,
             source,
@@ -2199,20 +2199,20 @@ fn ns_walk(seed: u64, steps: usize, source: fw_core::rc::RcSource) -> [u32; 6] {
             f.set_command(StationCommand { command: all[(cmds.next() % 5) as usize], link: Link::Radio });
         }
         let mut i = input(t, rc);
-        i.sensors.imu1.reading.accel_ms2 = match accel {
+        i.sensors.imu1.reading.accel_mps2 = match accel {
             0 => AT_REST,
             1 => [0.0; 3],
-            _ => [0.3 * (rng.unit() - 0.5), 0.3 * (rng.unit() - 0.5), -GRAVITY_MSS + 0.3 * (rng.unit() - 0.5)],
+            _ => [0.3 * (rng.unit() - 0.5), 0.3 * (rng.unit() - 0.5), -GRAVITY_MPS2 + 0.3 * (rng.unit() - 0.5)],
         };
         if rng.next() % 30_000 == 0 {
             if rng.chance(500) {
                 i.sensors.imu1.reading.gyro_rads[0] = f32::NAN;
             } else {
-                i.sensors.imu1.reading.accel_ms2[2] = f32::NAN;
+                i.sensors.imu1.reading.accel_mps2[2] = f32::NAN;
             }
         }
         let r = i.sensors.imu1.reading;
-        let finite = r.gyro_rads.iter().chain(r.accel_ms2.iter()).all(|v| v.is_finite());
+        let finite = r.gyro_rads.iter().chain(r.accel_mps2.iter()).all(|v| v.is_finite());
         let (air, still, td) = (f.airborne, f.still, f.still_us >= tuning.land_detect_us);
         let hands_off = |s: State| !matches!(s, State::Pilot | State::Stop);
         let o = f.step(&i);
@@ -2275,7 +2275,7 @@ fn n1_ns_walk_every_stop_after_the_first_airborne_latch_has_a_cause() {
     assert!(total[4] > 0, "no arm-OFF report held: {total:?}");
 }
 
-const MG: f32 = MASS * GRAVITY_MSS;
+const MG: f32 = MASS * GRAVITY_MPS2;
 
 impl Fly {
     fn angle(&mut self, thr: f32) -> StepOut {
@@ -2284,7 +2284,7 @@ impl Fly {
 
     fn tilt(&self, roll: f32, pitch: f32) {
         let mut n = self.cell.get();
-        n.attitude = if roll != 0.0 {
+        n.attitude_quat = if roll != 0.0 {
             [libm::cosf(roll / 2.0), libm::sinf(roll / 2.0), 0.0, 0.0]
         } else {
             [libm::cosf(pitch / 2.0), 0.0, libm::sinf(pitch / 2.0), 0.0]
@@ -2294,7 +2294,7 @@ impl Fly {
 
     fn vd(&self, v: f32) {
         let mut n = self.cell.get();
-        n.velocity_ms[2] = v;
+        n.velocity_mps[2] = v;
         self.cell.set(n);
     }
 }
@@ -2421,13 +2421,13 @@ fn n11_blind_flies_h_minus_0_3_m_once_valid_the_card_before_and_h_is_frozen() {
         for _ in 0..799 {
             let o = fly.quiet();
             assert_eq!(fly.state(), State::Blind);
-            let want = h - MASS * BLIND_BELOW_HOVER_MSS;
+            let want = h - MASS * BLIND_BELOW_HOVER_MPS2;
             assert!((thrust_of(&o) - want).abs() <= 1e-5 * MG, "H {h}: {} vs {want}", thrust_of(&o));
         }
         assert!(fly.f.hover_n == h && fly.f.hover_us == HOVER_VALID_US, "frozen in BLIND");
         let mut fly = blind_with(h, HOVER_VALID_US - 1);
         let o = fly.quiet();
-        let card = MG - MASS * BLIND_BELOW_HOVER_MSS;
+        let card = MG - MASS * BLIND_BELOW_HOVER_MPS2;
         assert!((thrust_of(&o) - card).abs() <= 1e-5 * MG, "before 10 s: the card's value");
     }
 }
@@ -2437,11 +2437,11 @@ fn blind_entry_accel(gain: f32) -> f32 {
     let dt = DT_US as f32 * 1e-6;
     let (mut v, mut d) = (0.0f32, -10.0f32);
     let mut plant = |fly: &Fly, o: &StepOut| {
-        v += (GRAVITY_MSS - gain * thrust_of(o) / MASS) * dt;
+        v += (GRAVITY_MPS2 - gain * thrust_of(o) / MASS) * dt;
         d += v * dt;
         let mut n = fly.cell.get();
         n.position_m[2] = d;
-        n.velocity_ms[2] = v;
+        n.velocity_mps[2] = v;
         fly.cell.set(n);
     };
     for _ in 0..16_000 {
@@ -2453,7 +2453,7 @@ fn blind_entry_accel(gain: f32) -> f32 {
         let o = fly.quiet();
         if fly.state() == State::Blind {
             assert!(fly.f.hover_us >= HOVER_VALID_US, "H valid: {} us", fly.f.hover_us);
-            return GRAVITY_MSS - gain * thrust_of(&o) / MASS;
+            return GRAVITY_MPS2 - gain * thrust_of(&o) / MASS;
         }
         plant(&fly, &o);
     }
@@ -2464,7 +2464,7 @@ fn blind_entry_accel(gain: f32) -> f32 {
 fn n11_closed_loop_blind_after_20_s_of_hover_descends_at_every_gain() {
     let got = [0.88f32, 1.0, 1.12].map(|gain| {
         let a = blind_entry_accel(gain);
-        let card = GRAVITY_MSS - gain * (GRAVITY_MSS - BLIND_BELOW_HOVER_MSS);
+        let card = GRAVITY_MPS2 - gain * (GRAVITY_MPS2 - BLIND_BELOW_HOVER_MPS2);
         std::println!("N11 gain {gain}: BLIND entry {a:.3} m/s^2 down (card-based {card:.3})");
         (gain, a)
     });
@@ -2476,11 +2476,11 @@ fn land_entry(thr: f32) -> (f32, f32, f32, f32, u32) {
     let dt = DT_US as f32 * 1e-6;
     let (mut v, mut d) = (0.0f32, -10.0f32);
     let mut plant = |fly: &Fly, o: &StepOut| {
-        v += (GRAVITY_MSS - thrust_of(o) / MASS) * dt;
+        v += (GRAVITY_MPS2 - thrust_of(o) / MASS) * dt;
         d += v * dt;
         let mut n = fly.cell.get();
         n.position_m[2] = d;
-        n.velocity_ms[2] = v;
+        n.velocity_mps[2] = v;
         fly.cell.set(n);
     };
     for _ in 0..3_200 {
@@ -2493,7 +2493,7 @@ fn land_entry(thr: f32) -> (f32, f32, f32, f32, u32) {
         o = fly.quiet();
     }
     assert_eq!(fly.state(), State::Land);
-    let (v0, r0) = (fly.cell.get().velocity_ms[2], fly.f.land_rate_ms.expect("LAND"));
+    let (v0, r0) = (fly.cell.get().velocity_mps[2], fly.f.land_rate_mps.expect("LAND"));
     let (mut low, mut step, mut floor, mut prev) = (f32::MAX, 0.0f32, 0u32, thrust_of(&o));
     for _ in 0..800 {
         plant(&fly, &o);
@@ -2515,13 +2515,13 @@ fn n11_land_starts_from_the_estimated_vertical_speed_no_entry_thrust_step() {
     assert!(step < 0.05 && floor == 0, "{step} {floor}");
     let (v0, r0, low, step, floor) = land_entry(1.0);
     std::println!("N11 (2) climb: v_D {v0:.3}, first rate {r0:.3}, lowest {low:.3} m g, largest step {step:.4} N, floor {floor}");
-    assert!((v0 + 3.0).abs() < 0.1 && (r0 - v0.max(-Tuning::DEFAULT.pilot_speed_up_ms)).abs() < 1e-6, "{v0} {r0}");
+    assert!((v0 + 3.0).abs() < 0.1 && (r0 - v0.max(-Tuning::DEFAULT.pilot_speed_up_mps)).abs() < 1e-6, "{v0} {r0}");
     assert!(floor == 0 && low > Tuning::DEFAULT.ground_thrust_g, "{low} {floor}");
 }
 
 fn blind_plant(h: f32, gain: f32, steps: u32) -> (f32, Option<f32>, u32, f32) {
     let mut fly = blind_with(h, HOVER_VALID_US);
-    let mut thrust = h - MASS * BLIND_BELOW_HOVER_MSS;
+    let mut thrust = h - MASS * BLIND_BELOW_HOVER_MPS2;
     let (mut after, mut changes, mut prev, mut c_after) = (f32::NAN, 0u32, None, 0.0f32);
     for _ in 0..steps {
         let o = fly.quiet_f([0.0, 0.0, -gain * thrust / MASS]);
@@ -2532,7 +2532,7 @@ fn blind_plant(h: f32, gain: f32, steps: u32) -> (f32, Option<f32>, u32, f32) {
         if fly.f.blind_trim_n != prev {
             changes += 1;
         } else if prev.is_some() && after.is_nan() {
-            after = GRAVITY_MSS - gain * thrust / MASS;
+            after = GRAVITY_MPS2 - gain * thrust / MASS;
             c_after = thrust;
         }
         prev = fly.f.blind_trim_n;
@@ -2556,13 +2556,13 @@ fn n13_blind_correction_gives_0_3_down_once_and_is_clamped() {
         (MG / 1.46, 1.46, false),
     ] {
         let (a, trim, changes, c) = blind_plant(h, gain, 6_400);
-        let first = h - MASS * BLIND_BELOW_HOVER_MSS;
+        let first = h - MASS * BLIND_BELOW_HOVER_MPS2;
         std::println!("N16 H {:.3} m g, gain {gain}: after the correction {a:.3} m/s^2 down, collective {:.4} m g (first second's {:.4}), changes {changes}", h / MG, c / MG, first / MG);
         if cut {
             assert!((a - 0.3).abs() <= 0.1, "H {h} gain {gain}: {a}");
         } else {
             assert!((c - first).abs() <= 1e-5 * MG, "H {h} gain {gain}: collective unchanged, {c} vs {first}");
-            let want = GRAVITY_MSS - gain * first / MASS;
+            let want = GRAVITY_MPS2 - gain * first / MASS;
             assert!((a - want).abs() <= 1e-3 && a > 0.4, "H {h} gain {gain}: {a} vs {want}");
         }
         assert!(c <= first + 1e-5 * MG, "H {h} gain {gain}: never above the first second's");
@@ -2583,13 +2583,13 @@ fn n16_blind_collective_never_exceeds_its_entry_value() {
         let bias = 4.0 * rng.unit() - 2.0;
         let ground = rng.chance(250);
         let mut fly = blind_with(h, HOVER_VALID_US);
-        let mut thrust = h - MASS * BLIND_BELOW_HOVER_MSS;
+        let mut thrust = h - MASS * BLIND_BELOW_HOVER_MPS2;
         let mut entry = None::<f32>;
         let (mut sum, mut n) = (0.0f32, 0u32);
         for k in 0..2_400 {
             let f = if ground { AT_REST } else { [0.0, 0.0, -gain * thrust / MASS + bias] };
             if k < 800 {
-                sum += GRAVITY_MSS + f[2];
+                sum += GRAVITY_MPS2 + f[2];
                 n += 1;
             }
             let o = fly.quiet_f(f);
@@ -2601,7 +2601,7 @@ fn n16_blind_collective_never_exceeds_its_entry_value() {
             assert!(thrust <= e + 1e-5 * MG, "H {h} gain {gain} bias {bias} ground {ground} step {k}: {thrust} above the entry's {e}");
         }
         cases += 1;
-        raised += u32::from(sum / n as f32 > BLIND_BELOW_HOVER_MSS + 0.05);
+        raised += u32::from(sum / n as f32 > BLIND_BELOW_HOVER_MPS2 + 0.05);
     }
     std::println!("N16 property: {cases} entries, {raised} where a two-sided correction would have raised the collective");
     assert!(raised >= 10, "{raised}");
@@ -2642,7 +2642,7 @@ fn n13_on_the_ground_the_correction_lowers_by_0_3_m_once_and_the_probe_still_sto
         changes += u32::from(fly.f.blind_trim_n != prev);
         prev = fly.f.blind_trim_n;
     }
-    let want = MG - 2.0 * MASS * BLIND_BELOW_HOVER_MSS + MASS * GRAVITY_MSS / 800.0;
+    let want = MG - 2.0 * MASS * BLIND_BELOW_HOVER_MPS2 + MASS * GRAVITY_MPS2 / 800.0;
     std::println!("N13 ground: corrected {prev:?} N (want {want}), changes {changes}, stopped {stopped}");
     assert!(prev.is_some_and(|c| (c - want).abs() <= 1e-3 * MG) && changes == 1 && stopped);
 }
@@ -2700,7 +2700,7 @@ fn batt_m_takeover_critical_descends_and_hand_over_stays_possible() {
         let mut out = std::vec::Vec::new();
         for _ in 0..800 {
             let o = fly.rc(true, FULL, Switch3::Low);
-            assert!(o.armed && fly.f.land_rate_ms.is_some(), "{b:?}: the LAND law");
+            assert!(o.armed && fly.f.land_rate_mps.is_some(), "{b:?}: the LAND law");
             assert_eq!(fly.f.batt_descent(), BattDescent::Off, "{b:?}");
             out.push((std::format!("{o:?}"), fly.state()));
         }
@@ -2729,7 +2729,7 @@ fn batt_m_takeover_critical_descends_and_hand_over_stays_possible() {
         let o = fly.rc(true, [0.0, 0.0, 0.7, 0.0], Switch3::Middle);
         assert_eq!((fly.state(), o.mode, fly.f.batt_descent()), (State::Pilot, Mode::Altitude, BattDescent::Descending));
         match o.setpoint {
-            Setpoint::Altitude { velocity_d_ms, .. } => assert_eq!(velocity_d_ms, Tuning::DEFAULT.pilot_speed_dn_ms),
+            Setpoint::Altitude { velocity_d_mps, .. } => assert_eq!(velocity_d_mps, Tuning::DEFAULT.pilot_speed_dn_mps),
             other => panic!("{other:?}"),
         }
     }
@@ -2763,7 +2763,7 @@ fn batt_m_blind_is_unchanged_by_critical() {
 fn n19_the_source_latch_on_the_real_step() {
     use fw_core::rc::RcSource::{Crsf, Receiver};
     for (own, other, lost) in [(Receiver, Crsf, State::Hold), (Crsf, Receiver, State::Land)] {
-        let mut fly = Fly::build(true, POSITION, Tuning::DEFAULT.pilot_speed_xy_ms, own);
+        let mut fly = Fly::build(true, POSITION, Tuning::DEFAULT.pilot_speed_xy_mps, own);
         fly.rc(true, [0.0, 0.0, 0.5, 0.0], Switch3::High);
         let before = (fly.f.shaper.sticks, fly.f.selected, fly.f.rc_newest);
         fly.source = other;

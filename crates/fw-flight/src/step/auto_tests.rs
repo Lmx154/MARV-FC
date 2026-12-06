@@ -58,7 +58,7 @@ impl Run {
     fn with(speed_ms: f32, set: Option<GdnTargets>, home: bool, mavlink: bool) -> Run {
         let valid = if home { POSITION } else { Valid { position_ne: false, velocity_ne: false, ..POSITION } };
         let mut nav = super::althold_tests::nav_at(0.0, valid);
-        nav.attitude = [libm::cosf(YAW_RAD / 2.0), 0.0, 0.0, libm::sinf(YAW_RAD / 2.0)];
+        nav.attitude_quat = [libm::cosf(YAW_RAD / 2.0), 0.0, 0.0, libm::sinf(YAW_RAD / 2.0)];
         let cell: &'static Cell<NavState> = std::boxed::Box::leak(std::boxed::Box::new(Cell::new(nav)));
         let mut f = flight(cell, handshake(), &Tuning::DEFAULT);
         assert!(f.set_pilot_speed_xy(speed_ms));
@@ -94,7 +94,7 @@ impl Run {
         self.t += DT_US;
         let t = self.t;
         self.f.set_last_radio_heartbeat_us(Some(t));
-        let report = RcSample { sticks: Sticks { roll: 0.0, pitch: 0.0, throttle, yaw: 0.0 }, arm, switch6: Switch3::High, source: self.source, mission: false, t_us: t };
+        let report = RcSample { sticks: Sticks { roll_norm: 0.0, pitch_norm: 0.0, throttle_norm: throttle, yaw_norm: 0.0 }, arm, switch6: Switch3::High, source: self.source, mission: false, t_us: t };
         self.f.step(&input(t, Some(report)))
     }
 
@@ -105,7 +105,7 @@ impl Run {
         }
         let t = self.t;
         let report = self.confirm.then(|| RcSample {
-            sticks: Sticks { roll: 0.0, pitch: 0.0, throttle: 0.5, yaw: 0.0 },
+            sticks: Sticks { roll_norm: 0.0, pitch_norm: 0.0, throttle_norm: 0.5, yaw_norm: 0.0 },
             arm: true,
             switch6: Switch3::High,
             source: self.source,
@@ -114,7 +114,7 @@ impl Run {
         });
         self.confirm = false;
         let mut i = input(self.t, report);
-        i.sensors.imu1.reading.accel_ms2 = [0.0, 0.0, -GRAVITY_MSS];
+        i.sensors.imu1.reading.accel_mps2 = [0.0, 0.0, -GRAVITY_MPS2];
         let o = self.f.step(&i);
         self.last = Some(o);
         o
@@ -125,25 +125,25 @@ impl Run {
         let mut n = self.cell.get();
         if let Some(o) = self.last {
             let a = match o.setpoint {
-                Setpoint::Position { .. } if o.allocation.is_some() => accel_ne(o.attitude_sp),
-                Setpoint::Altitude { attitude, .. } => accel_ne(attitude),
+                Setpoint::Position { .. } if o.allocation.is_some() => accel_ne(o.attitude_sp_quat),
+                Setpoint::Altitude { attitude_quat, .. } => accel_ne(attitude_quat),
                 _ => [0.0; 2],
             };
             let (down, rate) = match o.setpoint {
-                Setpoint::Position { position_m, velocity_ms, .. } => (position_m[2], velocity_ms[2]),
-                Setpoint::Altitude { down_m, velocity_d_ms, .. } => (down_m, velocity_d_ms),
+                Setpoint::Position { position_m, velocity_mps, .. } => (position_m[2], velocity_mps[2]),
+                Setpoint::Altitude { down_m, velocity_d_mps, .. } => (down_m, velocity_d_mps),
                 _ => (n.position_m[2], 0.0),
             };
             let vd = rate + (down - n.position_m[2]);
             for k in 0..2 {
-                n.velocity_ms[k] += (a[k] + self.push[k]) * dt;
-                n.position_m[k] += n.velocity_ms[k] * dt;
+                n.velocity_mps[k] += (a[k] + self.push[k]) * dt;
+                n.position_m[k] += n.velocity_mps[k] * dt;
             }
-            n.velocity_ms[2] = vd;
+            n.velocity_mps[2] = vd;
             n.position_m[2] += vd * dt;
             if n.position_m[2] >= 0.0 {
                 n.position_m[2] = 0.0;
-                n.velocity_ms = [0.0; 3];
+                n.velocity_mps = [0.0; 3];
             }
         }
         self.cell.set(n);
@@ -165,7 +165,7 @@ impl Run {
 fn accel_ne(q: [f32; 4]) -> [f32; 2] {
     let [w, x, y, z] = q;
     let col = [2.0 * (x * z + w * y), 2.0 * (y * z - w * x), w * w - x * x - y * y + z * z];
-    [-GRAVITY_MSS * col[0] / col[2], -GRAVITY_MSS * col[1] / col[2]]
+    [-GRAVITY_MPS2 * col[0] / col[2], -GRAVITY_MPS2 * col[1] / col[2]]
 }
 
 #[test]
@@ -541,9 +541,9 @@ fn e_a_vehicle_that_cannot_follow_stops_the_carrot_then_lands_braking() {
         assert!(o.armed && o.motors.throttles().is_some());
         assert_eq!(r.state(), State::Land);
         match o.setpoint {
-            Setpoint::Position { position_m, velocity_ms, .. } => {
+            Setpoint::Position { position_m, velocity_mps, .. } => {
                 assert_eq!([position_m[0], position_m[1]], [o.nav.position_m[0], o.nav.position_m[1]], "braking");
-                assert_eq!([velocity_ms[0], velocity_ms[1]], [0.0, 0.0]);
+                assert_eq!([velocity_mps[0], velocity_mps[1]], [0.0, 0.0]);
             }
             ref s => panic!("{s:?}"),
         }
@@ -627,10 +627,10 @@ fn ra_return_in_auto_climbs_in_place_flies_home_lands_and_td_stops() {
             assert_eq!(h, 0.0, "a stop in the air");
         }
         if h < 15.0 && v_high.is_none() {
-            v_high = Some(r.cell.get().velocity_ms[2]);
+            v_high = Some(r.cell.get().velocity_mps[2]);
         }
         if h < 5.0 && v_low.is_none() {
-            v_low = Some(r.cell.get().velocity_ms[2]);
+            v_low = Some(r.cell.get().velocity_mps[2]);
         }
         assert!(matches!(r.state(), State::Land | State::Stop), "{:?}", r.state());
     }
@@ -638,7 +638,7 @@ fn ra_return_in_auto_climbs_in_place_flies_home_lands_and_td_stops() {
     let total = steps as f32 * DT_US as f32 * 1e-6;
     let touch = dist_from(&r, 0.0, 0.0);
     std::println!("descent {v_high:.3} m/s at 15 m, {v_low:.3} m/s at 5 m; stopped after {total:.1} s, {touch:.2} m from home");
-    assert!(libm::fabsf(v_high - LAND_SPEED_HIGH_MS) < 0.05 && libm::fabsf(v_low - LAND_SPEED_MS) < 0.05);
+    assert!(libm::fabsf(v_high - LAND_SPEED_HIGH_MPS) < 0.05 && libm::fabsf(v_low - LAND_SPEED_MPS) < 0.05);
     assert!(touch <= 2.0 && r.state() == State::Stop);
 }
 
@@ -735,7 +735,7 @@ fn rd_fresh_sticks_in_return_take_over_and_the_lock_hands_over() {
     assert_eq!(r.state(), State::Return);
     r.t += DT_US;
     let t = r.t;
-    let report = RcSample { sticks: Sticks { roll: 0.0, pitch: 0.0, throttle: 0.5, yaw: 0.0 }, arm: true, switch6: Switch3::Middle, source: r.source, mission: false, t_us: t };
+    let report = RcSample { sticks: Sticks { roll_norm: 0.0, pitch_norm: 0.0, throttle_norm: 0.5, yaw_norm: 0.0 }, arm: true, switch6: Switch3::Middle, source: r.source, mission: false, t_us: t };
     assert!(r.f.step(&input(t, Some(report))).armed);
     assert_eq!((r.state(), r.f.legs.phase()), (State::Takeover, LegPhase::Idle));
     assert!(r.rc(true, 0.5).armed);
@@ -776,8 +776,8 @@ fn re_track_fault_lands_braking_t3_lost_lands_height_lost_blind() {
         let o = r.fly();
         assert!(o.armed);
         match o.setpoint {
-            Setpoint::Position { position_m, velocity_ms, .. } => {
-                assert_eq!([position_m[0], position_m[1], velocity_ms[0], velocity_ms[1]], [o.nav.position_m[0], o.nav.position_m[1], 0.0, 0.0]);
+            Setpoint::Position { position_m, velocity_mps, .. } => {
+                assert_eq!([position_m[0], position_m[1], velocity_mps[0], velocity_mps[1]], [o.nav.position_m[0], o.nav.position_m[1], 0.0, 0.0]);
             }
             ref s => panic!("{s:?}"),
         }
@@ -828,7 +828,7 @@ fn rh_crsf_stick_loss_lands_never_returns() {
 
 fn monitor_cell(m: &mut fw_core::battery::Monitor, cfg: &fw_core::battery::Config, t_us: u64, volts: Option<f32>, age_ms: u64) -> u8 {
     let t_ms = t_us / 1000 + 10_000;
-    let sample = volts.map(|v| fw_core::battery::Sample { volts: v, t_ms: t_ms - age_ms });
+    let sample = volts.map(|v| fw_core::battery::Sample { pack_v: v, t_ms: t_ms - age_ms });
     let u = m.step(cfg, t_ms, true, sample);
     u.cell | if m.known_not_critical() { fw_core::battery::CELL_KNOWN_OK } else { 0 }
 }
@@ -944,7 +944,7 @@ fn home_origin_while_home_is_set_and_none_after_disarm() {
 #[test]
 fn n19_hand_back_from_auto_at_3_m_s_and_from_land_brakes_and_holds() {
     let t = Tuning::DEFAULT;
-    let cap = t.pilot_alt_lead_s * t.pilot_speed_up_ms.min(t.pilot_speed_dn_ms);
+    let cap = t.pilot_alt_lead_s * t.pilot_speed_up_mps.min(t.pilot_speed_dn_mps);
     for from in [State::Auto, State::Land] {
         let mut r = if from == State::Auto {
             in_auto()
@@ -957,7 +957,7 @@ fn n19_hand_back_from_auto_at_3_m_s_and_from_land_brakes_and_holds() {
             r
         };
         assert_eq!(r.state(), from);
-        let speed = |r: &Run| libm::hypotf(r.cell.get().velocity_ms[0], r.cell.get().velocity_ms[1]);
+        let speed = |r: &Run| libm::hypotf(r.cell.get().velocity_mps[0], r.cell.get().velocity_mps[1]);
         let (v0, h0) = (speed(&r), height(&r));
         assert!(r.rc(true, 0.5).armed);
         assert_eq!(r.state(), State::Pilot, "{from:?}");
@@ -994,7 +994,7 @@ fn n19_the_first_report_after_a_stick_loss_in_auto_is_its_own_column() {
         r.t += DT_US;
         let t = r.t;
         r.f.set_last_radio_heartbeat_us(Some(t));
-        let report = RcSample { sticks: Sticks { roll: 0.0, pitch: 0.0, throttle: 0.5, yaw: 0.0 }, arm: true, switch6: Switch3::High, source: r.source, mission, t_us: t };
+        let report = RcSample { sticks: Sticks { roll_norm: 0.0, pitch_norm: 0.0, throttle_norm: 0.5, yaw_norm: 0.0 }, arm: true, switch6: Switch3::High, source: r.source, mission, t_us: t };
         assert!(r.f.step(&input(t, Some(report))).armed);
         if mission {
             assert_eq!((r.state(), r.f.leg_active()), (State::Auto, wp));
@@ -1018,13 +1018,13 @@ fn horizontal_accel_feed_forward_only_from_the_legs() {
         let o = r.fly();
         steps += 1;
         assert!(steps < 600_000);
-        if let Setpoint::Position { accel_ne_mss, .. } = o.setpoint {
+        if let Setpoint::Position { accel_ne_mps2, .. } = o.setpoint {
             if matches!(r.state(), State::Auto | State::Return) {
-                leg += u32::from(accel_ne_mss != [0.0; 2]);
-                let n = libm::hypotf(accel_ne_mss[0], accel_ne_mss[1]);
-                assert!(n <= Tuning::GUIDANCE_ACC_MS2 + 1e-4, "{n}");
+                leg += u32::from(accel_ne_mps2 != [0.0; 2]);
+                let n = libm::hypotf(accel_ne_mps2[0], accel_ne_mps2[1]);
+                assert!(n <= Tuning::GUIDANCE_ACC_MPS2 + 1e-4, "{n}");
             } else {
-                assert_eq!(accel_ne_mss, [0.0; 2], "{:?}", r.state());
+                assert_eq!(accel_ne_mps2, [0.0; 2], "{:?}", r.state());
                 other += 1;
             }
         }

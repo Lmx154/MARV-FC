@@ -97,7 +97,7 @@ pub fn execute(save: bool) -> CommandOutcome {
             if save {
                 crate::text_fmt(
                     MavSeverity::MAV_SEVERITY_INFO,
-                    format_args!("LRN saved: {} knots, KF {}e-9", replaced, (new.kf * 1e9 + 0.5) as u32),
+                    format_args!("LRN saved: {} knots, KF {}e-9", replaced, (new.kf_n_per_rads2 * 1e9 + 0.5) as u32),
                 );
             } else {
                 crate::text(MavSeverity::MAV_SEVERITY_INFO, "LRN cleared: card prior from next boot");

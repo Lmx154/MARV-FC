@@ -2,7 +2,7 @@ pub const STALE_MS: u64 = 5_000;
 
 pub const CELL_FULL_V: f32 = 4.2;
 
-pub const PLAUSIBLE_MARGIN: f32 = 1.05;
+pub const PLAUSIBLE_MARGIN_RATIO: f32 = 1.05;
 
 pub const CELL_DESCEND: u8 = 4;
 
@@ -64,7 +64,7 @@ pub enum Setup {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Sample {
-    pub volts: f32,
+    pub pack_v: f32,
     pub t_ms: u64,
 }
 
@@ -89,7 +89,7 @@ impl Notices {
 pub struct Update {
     pub level: Level,
     pub rose: Option<Level>,
-    pub volts: f32,
+    pub pack_v: f32,
     pub notices: Notices,
     pub cell: u8,
 }
@@ -156,15 +156,15 @@ impl Monitor {
         }
         self.inverted_shown = inverted;
 
-        let usable = sample.filter(|s| s.volts.is_finite() && s.volts > 0.0 && now_ms.saturating_sub(s.t_ms) <= STALE_MS);
+        let usable = sample.filter(|s| s.pack_v.is_finite() && s.pack_v > 0.0 && now_ms.saturating_sub(s.t_ms) <= STALE_MS);
         self.fresh = usable.is_some();
         if let Some(s) = usable {
-            self.volts = s.volts;
+            self.volts = s.pack_v;
         } else {
             self.volts = 0.0;
         }
 
-        let implausible = usable.is_some_and(|s| cfg.cells > 0 && s.volts > cfg.cells as f32 * CELL_FULL_V * PLAUSIBLE_MARGIN);
+        let implausible = usable.is_some_and(|s| cfg.cells > 0 && s.pack_v > cfg.cells as f32 * CELL_FULL_V * PLAUSIBLE_MARGIN_RATIO);
         if implausible && !self.implausible_shown {
             notices |= Notices::IMPLAUSIBLE.0;
         }
@@ -210,14 +210,14 @@ impl Monitor {
         Update {
             level: self.level,
             rose,
-            volts: self.volts,
+            pack_v: self.volts,
             notices: Notices(notices),
             cell: self.level as u8 | if descend { CELL_DESCEND } else { 0 },
         }
     }
 
     fn timer(since: &mut Option<u64>, s: Sample, threshold_v: f32, window_ms: u64) -> bool {
-        if s.volts < threshold_v {
+        if s.pack_v < threshold_v {
             let start = *since.get_or_insert(s.t_ms);
             s.t_ms.saturating_sub(start) > window_ms
         } else {
@@ -257,7 +257,7 @@ mod tests {
         let mut first = None;
         let mut t = t0;
         while t < t0 + secs * 1000 {
-            let u = m.step(cfg, t, armed, Some(Sample { volts, t_ms: t }));
+            let u = m.step(cfg, t, armed, Some(Sample { pack_v: volts, t_ms: t }));
             if first.is_none() {
                 first = u.rose.map(|l| (l, t));
             }
@@ -308,7 +308,7 @@ mod tests {
             let (t1, first) = run(&mut m, &DEFAULT, t, 9, 14.3, true);
             assert_eq!(first, None);
             t = t1;
-            let u = m.step(&DEFAULT, t, true, Some(Sample { volts: 14.4, t_ms: t }));
+            let u = m.step(&DEFAULT, t, true, Some(Sample { pack_v: 14.4, t_ms: t }));
             assert_eq!(u.level, Level::None);
             t += 100;
         }
@@ -336,7 +336,7 @@ mod tests {
         assert_eq!(first, None);
         assert_eq!(m.level(), Level::Critical);
         assert!(m.critical_reached() && m.warning_reached() && !m.known_not_critical());
-        let u = m.step(&DEFAULT, t, false, Some(Sample { volts: 16.0, t_ms: t }));
+        let u = m.step(&DEFAULT, t, false, Some(Sample { pack_v: 16.0, t_ms: t }));
         assert_eq!(u.level, Level::None);
         assert_eq!(u.cell, 0);
         assert!(!m.warning_reached() && m.known_not_critical());
@@ -351,7 +351,7 @@ mod tests {
         let mut rises = std::vec::Vec::new();
         for i in 0..400u64 {
             let t = i * 100;
-            let u = m.step(&DEFAULT, t, true, Some(Sample { volts: 13.0, t_ms: t }));
+            let u = m.step(&DEFAULT, t, true, Some(Sample { pack_v: 13.0, t_ms: t }));
             if let Some(l) = u.rose {
                 rises.push(l);
             }
@@ -362,7 +362,7 @@ mod tests {
         for i in 0..1000u64 {
             let t = i * 100;
             let v = if t < 20_000 { 14.3 } else { 13.5 };
-            let u = m.step(&DEFAULT, t, true, Some(Sample { volts: v, t_ms: t }));
+            let u = m.step(&DEFAULT, t, true, Some(Sample { pack_v: v, t_ms: t }));
             if let Some(l) = u.rose {
                 rises.push(l);
             }
@@ -390,12 +390,12 @@ mod tests {
         ] {
             assert_eq!(cfg.setup(), Setup::Inverted);
             let mut m = Monitor::new();
-            let u = m.step(&cfg, 0, true, Some(Sample { volts: 14.0, t_ms: 0 }));
+            let u = m.step(&cfg, 0, true, Some(Sample { pack_v: 14.0, t_ms: 0 }));
             assert!(u.notices.contains(Notices::INVERTED));
             let mut n = 0;
             let mut t = 100;
             while t < 40_000 {
-                let u = m.step(&cfg, t, true, Some(Sample { volts: 10.0, t_ms: t }));
+                let u = m.step(&cfg, t, true, Some(Sample { pack_v: 10.0, t_ms: t }));
                 n += u32::from(u.notices.contains(Notices::INVERTED));
                 assert_eq!(u.level, Level::None);
                 t += 100;
@@ -410,12 +410,12 @@ mod tests {
         let (t, _) = run(&mut m, &DEFAULT, 0, 9, 14.3, true);
         let last = t - 100;
         let mut notices = 0;
-        let mut u = m.step(&DEFAULT, t, true, Some(Sample { volts: 14.3, t_ms: last }));
+        let mut u = m.step(&DEFAULT, t, true, Some(Sample { pack_v: 14.3, t_ms: last }));
         assert!(u.notices.is_empty() && m.voltage_valid());
         let mut now = t;
         while now < t + 10_000 {
             now += 100;
-            u = m.step(&DEFAULT, now, true, Some(Sample { volts: 14.3, t_ms: last }));
+            u = m.step(&DEFAULT, now, true, Some(Sample { pack_v: 14.3, t_ms: last }));
             notices += u32::from(u.notices.contains(Notices::NO_DATA));
         }
         assert_eq!(notices, 1);
@@ -423,11 +423,11 @@ mod tests {
         assert_eq!(m.level(), Level::None);
         let (_, first) = run(&mut m, &DEFAULT, now + 100, 12, 14.3, true);
         assert_eq!(first.map(|f| f.1 - (now + 100)), Some(10_100));
-        for s in [None, Some(Sample { volts: 0.0, t_ms: now }), Some(Sample { volts: f32::NAN, t_ms: now })] {
+        for s in [None, Some(Sample { pack_v: 0.0, t_ms: now }), Some(Sample { pack_v: f32::NAN, t_ms: now })] {
             let mut m = Monitor::new();
             let u = m.step(&DEFAULT, 1_000, true, s);
             assert!(!m.voltage_valid());
-            assert_eq!(u.volts, 0.0);
+            assert_eq!(u.pack_v, 0.0);
         }
         let mut m = Monitor::new();
         run(&mut m, &DEFAULT, 0, 20, 13.0, true);
@@ -448,19 +448,19 @@ mod tests {
         let mut n = 0;
         for i in 0..50u64 {
             let t = i * 100;
-            let u = m.step(&DEFAULT, t, false, Some(Sample { volts: 17.7, t_ms: t }));
+            let u = m.step(&DEFAULT, t, false, Some(Sample { pack_v: 17.7, t_ms: t }));
             n += u32::from(u.notices.contains(Notices::IMPLAUSIBLE));
             assert_eq!(u.level, Level::None);
         }
         assert_eq!(n, 1);
         for v in [16.8, 17.63] {
             let mut m = Monitor::new();
-            let u = m.step(&DEFAULT, 0, true, Some(Sample { volts: v, t_ms: 0 }));
+            let u = m.step(&DEFAULT, 0, true, Some(Sample { pack_v: v, t_ms: 0 }));
             assert!(!u.notices.contains(Notices::IMPLAUSIBLE), "{v}");
         }
         let off = Config { cells: 0, ..DEFAULT };
         let mut m = Monitor::new();
-        let u = m.step(&off, 0, true, Some(Sample { volts: 40.0, t_ms: 0 }));
+        let u = m.step(&off, 0, true, Some(Sample { pack_v: 40.0, t_ms: 0 }));
         assert!(!u.notices.contains(Notices::IMPLAUSIBLE));
     }
 
@@ -471,13 +471,13 @@ mod tests {
         for (cfg, cell) in [(warn, 2u8), (descend, 2 | CELL_DESCEND)] {
             let mut m = Monitor::new();
             let (t, _) = run(&mut m, &cfg, 0, 20, 13.0, true);
-            let u = m.step(&cfg, t, true, Some(Sample { volts: 13.0, t_ms: t }));
+            let u = m.step(&cfg, t, true, Some(Sample { pack_v: 13.0, t_ms: t }));
             assert_eq!(u.cell, cell);
             assert_eq!(cell_descends(u.cell), cfg.act == 1);
         }
         let mut m = Monitor::new();
         run(&mut m, &descend, 0, 20, 14.3, true);
-        let u = m.step(&descend, 20_000, true, Some(Sample { volts: 14.3, t_ms: 20_000 }));
+        let u = m.step(&descend, 20_000, true, Some(Sample { pack_v: 14.3, t_ms: 20_000 }));
         assert_eq!((u.level, u.cell), (Level::Low, 1));
         assert!(!cell_descends(u.cell));
         assert!(!cell_descends(0));
@@ -488,13 +488,13 @@ mod tests {
     #[test]
     fn a_sample_is_stale_only_after_the_stale_age_and_a_non_positive_or_infinite_voltage_is_no_data() {
         let mut m = Monitor::new();
-        let sample = Some(Sample { volts: 14.0, t_ms: 1_000 });
+        let sample = Some(Sample { pack_v: 14.0, t_ms: 1_000 });
         m.step(&DEFAULT, 1_000 + STALE_MS, false, sample);
         assert!(m.voltage_valid());
         let u = m.step(&DEFAULT, 1_000 + STALE_MS + 1, false, sample);
-        assert!(!m.voltage_valid() && u.volts == 0.0);
+        assert!(!m.voltage_valid() && u.pack_v == 0.0);
         for volts in [-1.0, 0.0, f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
-            m.step(&DEFAULT, 1_000, false, Some(Sample { volts, t_ms: 1_000 }));
+            m.step(&DEFAULT, 1_000, false, Some(Sample { pack_v: volts, t_ms: 1_000 }));
             assert!(!m.voltage_valid(), "{volts}");
         }
     }
@@ -507,11 +507,11 @@ mod tests {
             Config { crt_cell_v: DEFAULT.low_cell_v, ..DEFAULT },
         ] {
             let mut m = Monitor::new();
-            m.step(&cfg, 0, true, Some(Sample { volts: 16.0, t_ms: 0 }));
+            m.step(&cfg, 0, true, Some(Sample { pack_v: 16.0, t_ms: 0 }));
             assert!(m.voltage_valid() && !m.known_not_critical());
         }
         let mut m = Monitor::new();
-        m.step(&DEFAULT, 0, true, Some(Sample { volts: 16.0, t_ms: 0 }));
+        m.step(&DEFAULT, 0, true, Some(Sample { pack_v: 16.0, t_ms: 0 }));
         assert!(m.known_not_critical());
     }
 
@@ -534,7 +534,7 @@ mod tests {
     fn the_facts_for_other_code() {
         let mut m = Monitor::new();
         assert!(!m.voltage_valid() && !m.known_not_critical() && !m.warning_reached() && !m.critical_reached());
-        m.step(&DEFAULT, 0, false, Some(Sample { volts: 16.0, t_ms: 0 }));
+        m.step(&DEFAULT, 0, false, Some(Sample { pack_v: 16.0, t_ms: 0 }));
         assert!(m.voltage_valid() && m.known_not_critical());
         run(&mut m, &DEFAULT, 100, 20, 14.3, true);
         assert!(m.warning_reached() && !m.critical_reached() && m.known_not_critical());
@@ -574,7 +574,7 @@ mod tests {
             let mut m = Monitor::new();
             let t0 = wins[win][0].0;
             for &(t, volts) in &wins[win] {
-                if m.step(&cfg, t, true, Some(Sample { volts, t_ms: t })).rose.is_some() {
+                if m.step(&cfg, t, true, Some(Sample { pack_v: volts, t_ms: t })).rose.is_some() {
                     return Some(t - t0);
                 }
             }
@@ -612,7 +612,7 @@ mod tests {
         let t0 = wins[1][0].0;
         let mut rises = std::vec::Vec::new();
         for &(t, volts) in &wins[1] {
-            if let Some(l) = m.step(&DEFAULT, t, true, Some(Sample { volts, t_ms: t })).rose {
+            if let Some(l) = m.step(&DEFAULT, t, true, Some(Sample { pack_v: volts, t_ms: t })).rose {
                 rises.push((l, t - t0));
             }
         }

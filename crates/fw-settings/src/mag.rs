@@ -80,16 +80,22 @@ pub fn orientation(value: Option<i32>) -> Rotation {
         .unwrap_or(DEFAULT_ORIENTATION)
 }
 
-pub const RATES: [(f32, OutputDataRate); 9] = [
-    (400.0, OutputDataRate::Hz400),
-    (200.0, OutputDataRate::Hz200),
-    (100.0, OutputDataRate::Hz100),
-    (50.0, OutputDataRate::Hz50),
-    (25.0, OutputDataRate::Hz25),
-    (12.5, OutputDataRate::Hz12_5),
-    (6.25, OutputDataRate::Hz6_25),
-    (3.125, OutputDataRate::Hz3_125),
-    (1.5625, OutputDataRate::Hz1_5625),
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rate {
+    pub rate_hz: f32,
+    pub odr: OutputDataRate,
+}
+
+pub const RATES: [Rate; 9] = [
+    Rate { rate_hz: 400.0, odr: OutputDataRate::Hz400 },
+    Rate { rate_hz: 200.0, odr: OutputDataRate::Hz200 },
+    Rate { rate_hz: 100.0, odr: OutputDataRate::Hz100 },
+    Rate { rate_hz: 50.0, odr: OutputDataRate::Hz50 },
+    Rate { rate_hz: 25.0, odr: OutputDataRate::Hz25 },
+    Rate { rate_hz: 12.5, odr: OutputDataRate::Hz12_5 },
+    Rate { rate_hz: 6.25, odr: OutputDataRate::Hz6_25 },
+    Rate { rate_hz: 3.125, odr: OutputDataRate::Hz3_125 },
+    Rate { rate_hz: 1.5625, odr: OutputDataRate::Hz1_5625 },
 ];
 
 const BAD_RATE: &str = "rate not offered by the chip";
@@ -112,7 +118,7 @@ pub fn settings_to_config(rate: Option<f32>, avg: Option<i32>) -> Result<Config,
     let rate = rate.ok_or(MISSING)?;
     let odr = RATES
         .iter()
-        .find_map(|(hz, code)| (*hz == rate).then_some(*code))
+        .find_map(|Rate { rate_hz: hz, odr: code }| (*hz == rate).then_some(*code))
         .ok_or(BAD_RATE)?;
     let avg = averaging(avg.ok_or(MISSING)?).ok_or(BAD_AVG)?;
     let config = Config::new().with_odr(odr).with_averaging(avg);
@@ -134,23 +140,23 @@ pub fn period_us(odr: OutputDataRate) -> u32 {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Calibration {
     pub offsets_ut: [f32; 3],
-    pub diag: [f32; 3],
-    pub odiag: [f32; 3],
+    pub diag_ratio: [f32; 3],
+    pub odiag_ratio: [f32; 3],
 }
 
 impl Calibration {
     pub const NONE: Self = Self {
         offsets_ut: [0.0; 3],
-        diag: [1.0; 3],
-        odiag: [0.0; 3],
+        diag_ratio: [1.0; 3],
+        odiag_ratio: [0.0; 3],
     };
 }
 
 pub fn apply(raw_ut: [f32; 3], cal: &Calibration) -> [f32; 3] {
     let [rx, ry, rz] = raw_ut;
     let [ox, oy, oz] = cal.offsets_ut;
-    let [xx, yy, zz] = cal.diag;
-    let [xy, xz, yz] = cal.odiag;
+    let [xx, yy, zz] = cal.diag_ratio;
+    let [xy, xz, yz] = cal.odiag_ratio;
     let (dx, dy, dz) = (rx - ox, ry - oy, rz - oz);
     [
         (xx * dx + xy * dy) + xz * dz,
@@ -286,7 +292,7 @@ mod tests {
     fn every_offered_value_alone_is_accepted_or_refused_only_by_the_averaging_rule() {
         let refused_rates: Vec<f32> = RATES
             .iter()
-            .map(|(hz, _)| *hz)
+            .map(|Rate { rate_hz: hz, .. }| *hz)
             .filter(|hz| match with(*hz, 2) {
                 Ok(_) => false,
                 Err(reason) => {
@@ -308,12 +314,12 @@ mod tests {
             })
             .collect();
         assert_eq!(refused_avgs, [8]);
-        for (hz, code) in RATES {
+        for Rate { rate_hz: hz, odr: code } in RATES {
             assert_eq!(with(hz, 1).map(|c| c.odr), Ok(code), "{hz}");
             let p = period_us(code) as f32;
             assert!((p * hz / 1e6 - 1.0).abs() < 0.001, "{hz}");
         }
-        for (hz, code) in RATES {
+        for Rate { rate_hz: hz, odr: code } in RATES {
             let max = match code.max_averaging() {
                 Averaging::Avg1 => 1,
                 Averaging::Avg2 => 2,
@@ -347,7 +353,7 @@ mod tests {
 
     #[test]
     fn every_offered_rate_is_exact_in_f32_so_the_comparison_by_equality_is_exact() {
-        for (hz, _) in RATES {
+        for Rate { rate_hz: hz, .. } in RATES {
             assert_eq!(f64::from(hz) * 64.0, (f64::from(hz) * 64.0).trunc(), "{hz}");
         }
     }
@@ -362,8 +368,8 @@ mod tests {
             Calibration::NONE,
             Calibration {
                 offsets_ut: [default(OFF_X), default(OFF_Y), default(OFF_Z)],
-                diag: [default(DIAG_X), default(DIAG_Y), default(DIAG_Z)],
-                odiag: [default(ODIAG_XY), default(ODIAG_XZ), default(ODIAG_YZ)],
+                diag_ratio: [default(DIAG_X), default(DIAG_Y), default(DIAG_Z)],
+                odiag_ratio: [default(ODIAG_XY), default(ODIAG_XZ), default(ODIAG_YZ)],
             }
         );
     }
@@ -457,8 +463,8 @@ mod tests {
     fn the_worked_vector_shared_with_the_station_bit_for_bit() {
         let cal = Calibration {
             offsets_ut: [-14.2, -4.2, 1.5],
-            diag: [1.0625, 0.9375, 0.78125],
-            odiag: [0.03125, -0.046875, 0.0625],
+            diag_ratio: [1.0625, 0.9375, 0.78125],
+            odiag_ratio: [0.03125, -0.046875, 0.0625],
         };
         let r = [20.5f32, -3.25, 38.0];
         let d = [r[0] - cal.offsets_ut[0], r[1] - cal.offsets_ut[1], r[2] - cal.offsets_ut[2]];
@@ -582,13 +588,13 @@ mod tests {
             offsets([3.0, -4.0, 5.0]),
             Calibration {
                 offsets_ut: [-14.2, -4.2, 1.5],
-                diag: [1.0625, 0.9375, 0.78125],
-                odiag: [0.03125, -0.046875, 0.0625],
+                diag_ratio: [1.0625, 0.9375, 0.78125],
+                odiag_ratio: [0.03125, -0.046875, 0.0625],
             },
             Calibration {
                 offsets_ut: [40.0, 0.0, -60.0],
-                diag: [0.5, 2.0, 1.25],
-                odiag: [-0.5, 0.25, 0.75],
+                diag_ratio: [0.5, 2.0, 1.25],
+                odiag_ratio: [-0.5, 0.25, 0.75],
             },
         ];
         let reference = run(&|r| r);
@@ -619,8 +625,8 @@ mod tests {
     fn each_matrix_term_lands_in_its_row_and_column() {
         let cal = Calibration {
             offsets_ut: [0.0; 3],
-            diag: [2.0, 3.0, 4.0],
-            odiag: [0.5, 0.25, 0.125],
+            diag_ratio: [2.0, 3.0, 4.0],
+            odiag_ratio: [0.5, 0.25, 0.125],
         };
         assert_eq!(apply([1.0, 0.0, 0.0], &cal), [2.0, 0.5, 0.25]);
         assert_eq!(apply([0.0, 1.0, 0.0], &cal), [0.5, 3.0, 0.125]);

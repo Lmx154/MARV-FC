@@ -22,7 +22,7 @@ use fw_flight::imu::{ImuSample, SampleSink};
 use fw_flight::motor_learn::{Learner, LiveMap};
 use fw_flight::pid::CascadedPid;
 use fw_flight::step::{
-    Flight, FlightInputs, ModeLog, RefusalText, StepOut, encode_mode, encode_nkf, encode_spn, encode_step, log_due,
+    Flight, FlightInputs, ModeLog, PackReading, RefusalText, StepOut, encode_mode, encode_nkf, encode_spn, encode_step, log_due,
 };
 use fw_flight::tuning::{GAIN_COUNT, GAIN_NAMES, Gains, Tuning};
 use static_cell::StaticCell;
@@ -100,9 +100,9 @@ fn core_valid(core: &Eskf) -> u8 {
 pub struct EstStat {
     pub valid: u8,
     pub d_m: f32,
-    pub vd_ms: f32,
+    pub vd_mps: f32,
     pub sigma_d_m: f32,
-    pub sigma_vd_ms: f32,
+    pub sigma_vd_mps: f32,
 }
 
 impl EstStat {
@@ -112,15 +112,15 @@ impl EstStat {
         EstStat {
             valid: core_valid(core),
             d_m: p[2],
-            vd_ms: v[2],
+            vd_mps: v[2],
             sigma_d_m: sig[POS + 2],
-            sigma_vd_ms: sig[VEL + 2],
+            sigma_vd_mps: sig[VEL + 2],
         }
     }
 
     fn of(nav: &NavState) -> Self {
-        let (sigma_d_m, sigma_vd_ms) =
-            nav.sigma.map_or((f32::INFINITY, f32::INFINITY), |s| (s.position_d_m, s.velocity_d_ms));
+        let (sigma_d_m, sigma_vd_mps) =
+            nav.sigma.map_or((f32::INFINITY, f32::INFINITY), |s| (s.position_d_m, s.velocity_d_mps));
         let v = nav.valid;
         EstStat {
             valid: u8::from(v.tilt)
@@ -131,9 +131,9 @@ impl EstStat {
                 | u8::from(v.position_ne) << 5
                 | u8::from(v.position_d) << 6,
             d_m: nav.position_m[2],
-            vd_ms: nav.velocity_ms[2],
+            vd_mps: nav.velocity_mps[2],
             sigma_d_m,
-            sigma_vd_ms,
+            sigma_vd_mps,
         }
     }
 }
@@ -155,9 +155,9 @@ pub static NAV_STAT: Seqlock<NavStat> = Seqlock::new(NavStat {
     mb: EstStat {
         valid: 0,
         d_m: 0.0,
-        vd_ms: 0.0,
+        vd_mps: 0.0,
         sigma_d_m: 0.0,
-        sigma_vd_ms: 0.0,
+        sigma_vd_mps: 0.0,
     },
     mb_baro: [0; 3],
     shadow: false,
@@ -166,9 +166,9 @@ pub static NAV_STAT: Seqlock<NavStat> = Seqlock::new(NavStat {
     ek: EstStat {
         valid: 0,
         d_m: 0.0,
-        vd_ms: 0.0,
+        vd_mps: 0.0,
         sigma_d_m: 0.0,
-        sigma_vd_ms: 0.0,
+        sigma_vd_mps: 0.0,
     },
     ek_stats: EskfStats {
         predicts: 0,
@@ -224,8 +224,8 @@ pub fn stat() {
         m.valid,
         m.d_m,
         m.sigma_d_m,
-        m.vd_ms,
-        m.sigma_vd_ms,
+        m.vd_mps,
+        m.sigma_vd_mps,
         s.mb_baro[0],
         s.mb_baro[1],
         s.mb_baro[2],
@@ -235,8 +235,8 @@ pub fn stat() {
         e.valid,
         e.d_m,
         e.sigma_d_m,
-        e.vd_ms,
-        e.sigma_vd_ms,
+        e.vd_mps,
+        e.sigma_vd_mps,
         k.predicts,
         k.baro_fused,
         k.baro_gated,
@@ -313,13 +313,13 @@ pub static FLIGHT_GNSS: TripleBuffer<GnssSample> = TripleBuffer::new(GnssSample 
     seq: 0,
 });
 
-pub static FLIGHT_SPEED_XY: TripleBuffer<f32> = TripleBuffer::new(Tuning::DEFAULT.pilot_speed_xy_ms);
+pub static FLIGHT_SPEED_XY_MPS: TripleBuffer<f32> = TripleBuffer::new(Tuning::DEFAULT.pilot_speed_xy_mps);
 
 static SPEED_WRITER: Mutex<CriticalSectionRawMutex, RefCell<Option<TripleWriter<'static, f32>>>> =
     Mutex::new(RefCell::new(None));
 
 pub fn init_speed() {
-    let Some(writer) = FLIGHT_SPEED_XY.take_writer() else {
+    let Some(writer) = FLIGHT_SPEED_XY_MPS.take_writer() else {
         defmt::panic!("[FAIL] PILOT_SPEED_XY writer taken twice");
     };
     SPEED_WRITER.lock(|w| *w.borrow_mut() = Some(writer));
@@ -332,7 +332,7 @@ pub fn push_speed(why: &str) {
         _ => None,
     })
     .flatten()
-    .unwrap_or(Tuning::DEFAULT.pilot_speed_xy_ms);
+    .unwrap_or(Tuning::DEFAULT.pilot_speed_xy_mps);
     SPEED_WRITER.lock(|w| {
         if let Some(writer) = w.borrow_mut().as_mut() {
             writer.write(value);
@@ -432,7 +432,7 @@ const GDN_OFF: GdnSet = GdnTargets {
     return_m: 0.0,
     plan_id: 0,
     heights_ok: false,
-    alt_max_m: fw_core::mission::ALT_MAX_DEFAULT,
+    alt_max_m: fw_core::mission::ALT_MAX_DEFAULT_M,
 };
 
 const _: () = assert!(GDN_OFF.radius_m == fw_flight::step::MISSION_OFF.radius_m);
@@ -480,7 +480,7 @@ pub fn push_gdn(why: &str) {
     );
 }
 
-pub static FLIGHT_PACK_V: TripleBuffer<Option<(f32, u64)>> = TripleBuffer::new(None);
+pub static FLIGHT_PACK_V: TripleBuffer<Option<PackReading>> = TripleBuffer::new(None);
 
 pub static LEARN_MAP: Seqlock<Option<LiveMap>> = Seqlock::new(None);
 
@@ -538,7 +538,7 @@ pub struct Stepper {
     notch: TripleReader<'static, i32>,
     gdn: TripleReader<'static, GdnSet>,
     gains: TripleReader<'static, Gains>,
-    pack: TripleReader<'static, Option<(f32, u64)>>,
+    pack: TripleReader<'static, Option<PackReading>>,
     learn_map: SeqlockWriter<'static, Option<LiveMap>>,
     station: crate::station::Core1,
     log: LogProducer<'static, LOG_BYTES>,
@@ -581,7 +581,7 @@ impl Stepper {
             baro: FLIGHT_BARO.take_reader()?,
             mag: FLIGHT_MAG.take_reader()?,
             gnss: FLIGHT_GNSS.take_reader()?,
-            speed: FLIGHT_SPEED_XY.take_reader()?,
+            speed: FLIGHT_SPEED_XY_MPS.take_reader()?,
             notch: FLIGHT_NOTCH.take_reader()?,
             gdn: FLIGHT_GDN.take_reader()?,
             gains: FLIGHT_GAINS.take_reader()?,
@@ -628,7 +628,7 @@ impl Stepper {
         }
         for ev in core.events() {
             self.log.push_with(dflog::NKI.length.into(), |b| {
-                dflog::encode_nki(b, ev.t_us, 0, ev.src, ev.inn, ev.var, ev.ok)
+                dflog::encode_nki(b, ev.t_us, 0, ev.src, ev.inn_meas, ev.var_meas2, ev.ok)
             });
         }
         let c = mix.steer().corrected();
@@ -638,7 +638,7 @@ impl Stepper {
                 let tr = mix.steer().tracking();
                 let t_us = out.nav.t_us;
                 self.log.push_with(dflog::NKI.length.into(), |b| {
-                    dflog::encode_nki(b, t_us, 0, 10, tr.att_rad, tr.vel_ms, 1)
+                    dflog::encode_nki(b, t_us, 0, 10, tr.att_rad, tr.vel_mps, 1)
                 });
                 self.log.push_with(dflog::NKI.length.into(), |b| {
                     dflog::encode_nki(b, t_us, 0, 11, tr.pos_m, tr.t_d_s, 1)
@@ -656,7 +656,7 @@ impl Stepper {
             }
             for ev in vert.events() {
                 self.log.push_with(dflog::NKI.length.into(), |b| {
-                    dflog::encode_nki(b, ev.t_us, 1, ev.src, ev.inn, ev.var, ev.ok)
+                    dflog::encode_nki(b, ev.t_us, 1, ev.src, ev.inn_meas, ev.var_meas2, ev.ok)
                 });
             }
         }
@@ -738,7 +738,7 @@ impl SampleSink for Stepper {
             let len = if due.block { BLOCK } else { dflog::IMU.length as usize };
             self.log.push_with(len, |b| {
                 let n =
-                    dflog::encode_imu(b, sample.t_us, 0, r.gyro_rads, r.accel_ms2, r.temperature_c);
+                    dflog::encode_imu(b, sample.t_us, 0, r.gyro_rads, r.accel_mps2, r.temperature_c);
                 if due.block {
                     n + encode_step(&out, b.get_mut(n..).unwrap_or_default())
                 } else {
@@ -826,7 +826,7 @@ impl SampleSink for Stepper {
                 dflog::encode_rcs(
                     b,
                     report.t_us,
-                    [s.roll, s.pitch, s.throttle, s.yaw],
+                    [s.roll_norm, s.pitch_norm, s.throttle_norm, s.yaw_norm],
                     report.arm,
                 )
             });

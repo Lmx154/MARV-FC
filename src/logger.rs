@@ -121,7 +121,7 @@ impl Collector {
         self.sensors(p);
         if let Some(e) = crate::batt_fs::event(&mut self.bfs_seen) {
             p.push_with(dflog::BFS.length.into(), |b| {
-                dflog::encode_bfs(b, now, e.level, e.act, e.volts, e.cells)
+                dflog::encode_bfs(b, now, e.level, e.act, e.pack_v, e.cells)
             });
         }
         if tick.is_multiple_of(RCIN_EVERY)
@@ -227,7 +227,7 @@ impl Collector {
         self.imu_seq = Some(s.seq);
         let r = s.reading;
         p.push_with(dflog::IMU.length.into(), |b| {
-            dflog::encode_imu(b, s.t_us, 1, r.gyro_rads, r.accel_ms2, r.temperature_c)
+            dflog::encode_imu(b, s.t_us, 1, r.gyro_rads, r.accel_mps2, r.temperature_c)
         });
     }
 
@@ -432,7 +432,7 @@ fn gps(reading: &Reading) -> Option<Gps> {
         lat_e7: lat_e7.unwrap_or(0),
         lng_e7: lon_e7.unwrap_or(0),
         alt_cm: alt_mm.unwrap_or(0) / 10,
-        speed_m_s: speed_mm_s.map_or(0.0, |v| v as f32 / 1000.0),
+        speed_mps: speed_mm_s.map_or(0.0, |v| v as f32 / 1000.0),
         course_deg: course_cdeg.map_or(0.0, |v| f32::from(v) / 100.0),
     })
 }

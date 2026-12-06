@@ -404,8 +404,8 @@ mod tests {
         assert_eq!(p.get_named("MAG_CAL_TYPE"), Some(ParamValue::I32(0)));
         let cal = mag::Calibration {
             offsets_ut: [f("MAG_OFFX"), f("MAG_OFFY"), f("MAG_OFFZ")],
-            diag: [f("MAG_DIAGX"), f("MAG_DIAGY"), f("MAG_DIAGZ")],
-            odiag: [f("MAG_ODIAGXY"), f("MAG_ODIAGXZ"), f("MAG_ODIAGYZ")],
+            diag_ratio: [f("MAG_DIAGX"), f("MAG_DIAGY"), f("MAG_DIAGZ")],
+            odiag_ratio: [f("MAG_ODIAGXY"), f("MAG_ODIAGXZ"), f("MAG_ODIAGYZ")],
         };
         assert_eq!(cal.offsets_ut, [-14.2, -4.2, 1.5]);
         let r = [20.5f32, -3.25, 38.0];

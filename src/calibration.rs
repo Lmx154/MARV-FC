@@ -4,7 +4,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use fw_core::calib::{
-    ACCEL_OFFSET_MAX_MSS, Failure, GYRO_FULL_SCALE_RADS, IMUS, ImuOffsets, Kind, MagCal, MagFit,
+    ACCEL_OFFSET_MAX_MPS2, Failure, GYRO_FULL_SCALE_RADS, IMUS, ImuOffsets, Kind, MagCal, MagFit,
     MagOutcome, Outcome, Run, Stats3, norm3, sqrt,
 };
 use fw_core::health::State;
@@ -117,7 +117,7 @@ fn stored(imu: usize) -> ImuOffsets {
     };
     ImuOffsets {
         gyro_rads: read(GYR_OFF_RADS.get(imu)),
-        accel_ms2: read(ACC_OFF_MSS.get(imu)),
+        accel_mps2: read(ACC_OFF_MSS.get(imu)),
     }
 }
 
@@ -140,7 +140,7 @@ fn push(mask: u32, why: &str) {
             imu + 1,
             why,
             off.gyro_rads,
-            off.accel_ms2
+            off.accel_mps2
         );
     }
 }
@@ -160,7 +160,7 @@ fn observe() -> Option<(Kind, Outcome, u8)> {
                 reading:
                     Reading::Imu {
                         gyro_rads,
-                        accel_ms2,
+                        accel_mps2,
                         ..
                     },
                 seq,
@@ -177,11 +177,11 @@ fn observe() -> Option<(Kind, Outcome, u8)> {
             {
                 *seen = Some(seq);
                 g.push(gyro_rads);
-                a.push(accel_ms2);
+                a.push(accel_mps2);
             }
             let off = core.in_force.get(imu).copied().unwrap_or(ImuOffsets::ZERO);
             if let Some(run) = core.run.as_mut() {
-                let (g, a) = off.unpublish(core.board, gyro_rads, accel_ms2);
+                let (g, a) = off.unpublish(core.board, gyro_rads, accel_mps2);
                 run.push(imu, seq, g, a);
             }
         }
@@ -309,7 +309,7 @@ pub fn idle() {
 fn write(kind: Kind, offsets: [Option<[f32; 3]>; IMUS]) -> Option<u32> {
     let (table, limit) = match kind {
         Kind::Gyro => (&GYR_OFF_RADS, GYRO_FULL_SCALE_RADS),
-        Kind::Accel => (&ACC_OFF_MSS, ACCEL_OFFSET_MAX_MSS),
+        Kind::Accel => (&ACC_OFF_MSS, ACCEL_OFFSET_MAX_MPS2),
     };
     if !offsets.iter().flatten().flatten().all(|v| v.abs() <= limit) {
         return None;

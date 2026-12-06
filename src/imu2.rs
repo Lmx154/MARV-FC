@@ -120,7 +120,7 @@ impl ImuAdapter for Lsm6dsk320xAdapter {
         );
         Ok(ImuReading {
             gyro_rads,
-            accel_ms2,
+            accel_mps2: accel_ms2,
             temperature_c: all.temperature_c(),
         })
     }

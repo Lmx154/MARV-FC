@@ -45,7 +45,7 @@ pub enum Reading {
     },
     Imu {
         gyro_rads: [f32; 3],
-        accel_ms2: [f32; 3],
+        accel_mps2: [f32; 3],
         temperature_c: f32,
     },
     Gnss(GnssReading),
@@ -88,13 +88,13 @@ impl defmt::Format for Reading {
             ),
             Reading::Imu {
                 gyro_rads,
-                accel_ms2,
+                accel_mps2,
                 temperature_c,
             } => defmt::write!(
                 f,
                 "Imu {{ gyro_rads: {}, accel_ms2: {}, temperature_c: {=f32} }}",
                 gyro_rads,
-                accel_ms2,
+                accel_mps2,
                 temperature_c
             ),
             Reading::Gnss(g) => defmt::write!(
@@ -973,7 +973,7 @@ impl Supervision {
             if let Some(f) = dev.flight.and_then(ImuCells::read) {
                 let (accel, gyro, temperature) = f.latest.map_or(([0.0; 3], [0.0; 3], 0.0), |l| {
                     (
-                        l.reading.accel_ms2,
+                        l.reading.accel_mps2,
                         l.reading.gyro_rads,
                         l.reading.temperature_c,
                     )
@@ -1046,7 +1046,7 @@ fn mirror(dev: &'static Device, w: &mut Watcher, now: Instant) {
         dev.latest.sender().send(Sample {
             reading: Reading::Imu {
                 gyro_rads: l.reading.gyro_rads,
-                accel_ms2: l.reading.accel_ms2,
+                accel_mps2: l.reading.accel_mps2,
                 temperature_c: l.reading.temperature_c,
             },
             t_us: l.t_us,

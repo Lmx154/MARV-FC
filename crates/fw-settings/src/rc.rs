@@ -173,20 +173,20 @@ impl RcMap {
                 .unwrap_or(0)
         };
         Sticks {
-            roll: angle(at(self.roll), &self.channel(self.roll)),
-            pitch: angle(at(self.pitch), &self.channel(self.pitch)),
-            throttle: range(at(self.throttle), &self.channel(self.throttle)),
-            yaw: angle(at(self.yaw), &self.channel(self.yaw)),
+            roll_norm: angle(at(self.roll), &self.channel(self.roll)),
+            pitch_norm: angle(at(self.pitch), &self.channel(self.pitch)),
+            throttle_norm: range(at(self.throttle), &self.channel(self.throttle)),
+            yaw_norm: angle(at(self.yaw), &self.channel(self.yaw)),
         }
     }
 
     pub fn axes(&self, pwm: &[u16; 16]) -> Axes {
         let s = self.sticks(pwm);
         Axes {
-            x: scale(s.pitch),
-            y: scale(s.roll),
-            z: scale(s.throttle),
-            r: scale(s.yaw),
+            x: scale(s.pitch_norm),
+            y: scale(s.roll_norm),
+            z: scale(s.throttle_norm),
+            r: scale(s.yaw_norm),
         }
     }
 }
@@ -301,14 +301,14 @@ pub const fn mark_fix(fix_type: u8) -> bool {
     fix_type >= 3
 }
 
-pub const MODE_BAND_LOW: f32 = 1.0 / 3.0;
-pub const MODE_BAND_HIGH: f32 = 2.0 / 3.0;
+pub const MODE_BAND_LOW_NORM: f32 = 1.0 / 3.0;
+pub const MODE_BAND_HIGH_NORM: f32 = 2.0 / 3.0;
 
 pub fn mode_switch(ch6_us: u16, ch: &Channel) -> Switch3 {
     let n = if ch6_us == 0 { 0.0 } else { range(ch6_us, ch) };
-    if n < MODE_BAND_LOW {
+    if n < MODE_BAND_LOW_NORM {
         Switch3::Low
-    } else if n > MODE_BAND_HIGH {
+    } else if n > MODE_BAND_HIGH_NORM {
         Switch3::High
     } else {
         Switch3::Middle
@@ -519,7 +519,7 @@ mod tests {
         let pwm = report([1700, 1300, 1500, 1900]);
         let s = map.sticks(&pwm);
         assert_eq!(
-            (out(s.roll), out(s.pitch), out(s.throttle), out(s.yaw)),
+            (out(s.roll_norm), out(s.pitch_norm), out(s.throttle_norm), out(s.yaw_norm)),
             (500, -500, 500, 1000)
         );
         assert_eq!(
@@ -534,11 +534,11 @@ mod tests {
         map.roll = 2;
         map.pitch = 1;
         let s = map.sticks(&pwm);
-        assert_eq!((out(s.roll), out(s.pitch)), (-500, 500));
+        assert_eq!((out(s.roll_norm), out(s.pitch_norm)), (-500, 500));
         map.roll = 1;
         map.yaw = 1;
         let s = map.sticks(&pwm);
-        assert_eq!((out(s.roll), out(s.yaw)), (500, 500));
+        assert_eq!((out(s.roll_norm), out(s.yaw_norm)), (500, 500));
     }
 
     #[test]
@@ -639,8 +639,8 @@ mod tests {
     fn the_mode_switch_decodes_thirds_with_edges_in_the_middle() {
         let (min, max) = (1100, 1700);
         let at = |pwm: u16| mode_at(pwm, min, max, false);
-        assert_eq!(range(1300, &ch(min, 1400, max, 0, 0)), MODE_BAND_LOW);
-        assert_eq!(range(1500, &ch(min, 1400, max, 0, 0)), MODE_BAND_HIGH);
+        assert_eq!(range(1300, &ch(min, 1400, max, 0, 0)), MODE_BAND_LOW_NORM);
+        assert_eq!(range(1500, &ch(min, 1400, max, 0, 0)), MODE_BAND_HIGH_NORM);
         assert_eq!(at(1300), Switch3::Middle);
         assert_eq!(at(1500), Switch3::Middle);
         assert_eq!(at(1299), Switch3::Low);

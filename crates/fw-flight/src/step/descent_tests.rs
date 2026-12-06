@@ -48,7 +48,7 @@ impl Plant {
     }
 
     fn accel(&self) -> f32 {
-        GRAVITY_MSS - (self.gain * self.thrust / MASS + self.k * self.v + self.kq * self.v * libm::fabsf(self.v))
+        GRAVITY_MPS2 - (self.gain * self.thrust / MASS + self.k * self.v + self.kq * self.v * libm::fabsf(self.v))
     }
 
     fn step(&mut self, rc: Option<(bool, f32, Switch3)>) -> StepOut {
@@ -65,14 +65,14 @@ impl Plant {
             }
         }
         let mut n = self.cell.get();
-        (n.position_m[2], n.velocity_ms[2]) = (self.d + self.d_off, self.vd_frozen.unwrap_or(self.v));
+        (n.position_m[2], n.velocity_mps[2]) = (self.d + self.d_off, self.vd_frozen.unwrap_or(self.v));
         self.cell.set(n);
         self.t += DT_US;
         if self.station {
             self.f.set_last_radio_heartbeat_us(Some(self.t));
         }
         let mut i = input(self.t, rc.map(|(arm, thr, sw)| RcSample { source: self.source, ..report(self.t, arm, thr, sw) }));
-        i.sensors.imu1.reading.accel_ms2 = [0.0, 0.0, a - GRAVITY_MSS];
+        i.sensors.imu1.reading.accel_mps2 = [0.0, 0.0, a - GRAVITY_MPS2];
         let o = self.f.step(&i);
         self.demand = o.demand.map_or(0.0, |d| d.thrust_n);
         o
@@ -118,7 +118,7 @@ fn descend(p: &mut Plant) -> Descent {
         assert_eq!(p.f.hands_off_state(), State::Land);
         let (h, t) = (-p.d, k as f32 * DT_US as f32 * 1e-6);
         rise = rise.max(h - h0);
-        rate_max = rate_max.max(p.f.land_rate_ms.unwrap_or(0.0));
+        rate_max = rate_max.max(p.f.land_rate_mps.unwrap_or(0.0));
         if h <= h0 - 2.0 {
             t_2m.get_or_insert(t);
         }
@@ -126,10 +126,10 @@ fn descend(p: &mut Plant) -> Descent {
             t_11.get_or_insert(t);
         }
         if t >= 3.0 && h > 11.0 {
-            dv_high = dv_high.max(libm::fabsf(p.v - LAND_SPEED_HIGH_MS));
+            dv_high = dv_high.max(libm::fabsf(p.v - LAND_SPEED_HIGH_MPS));
         }
         if h <= 9.0 {
-            dv_low = dv_low.max(libm::fabsf(p.v - LAND_SPEED_MS));
+            dv_low = dv_low.max(libm::fabsf(p.v - LAND_SPEED_MPS));
         }
         if (9.0..=12.0).contains(&h) {
             dthrust = dthrust.max(libm::fabsf(p.demand - last));
@@ -195,12 +195,12 @@ fn fx2_land_from_5_m_descends_at_0_5_m_s() {
     let mut p = pilot_hover_lost(5.0);
     let r = descend(&mut p);
     std::println!("FX-2 (3) 5 m: LAND at {:.2} m; largest stage rate {:.3} m/s; rise {:.3} m", r.h0, r.rate_max, r.rise);
-    assert!(r.rate_max <= LAND_SPEED_MS && r.rise <= 0.1);
+    assert!(r.rate_max <= LAND_SPEED_MPS && r.rise <= 0.1);
 }
 
 fn quadratic_plant(gain: f32) -> Plant {
     let mut p = Plant::new(gain, 0.05, 0.0, 0.0);
-    p.kq = (GRAVITY_MSS - gain * p.f.floor_n / MASS) / (15.0 * 15.0);
+    p.kq = (GRAVITY_MPS2 - gain * p.f.floor_n / MASS) / (15.0 * 15.0);
     p
 }
 
@@ -317,7 +317,7 @@ fn fx2_hover_below_the_latch_hold_and_land_fly_altitude() {
     p.station = true;
     p.step(Some((false, 0.0, Switch3::Low)));
     p.step(Some((true, 0.0, Switch3::Low)));
-    let (climb, hover) = (p.f.shaper.throttle_for(1.03 * MASS * GRAVITY_MSS / 1.46), p.f.shaper.throttle_for(MASS * GRAVITY_MSS / 1.46));
+    let (climb, hover) = (p.f.shaper.throttle_for(1.03 * MASS * GRAVITY_MPS2 / 1.46), p.f.shaper.throttle_for(MASS * GRAVITY_MPS2 / 1.46));
     let (mut thr, mut latch) = (0.0f32, false);
     while p.d > -3.0 {
         thr = (thr + 0.2 * DT_US as f32 * 1e-6).min(climb);
@@ -357,7 +357,7 @@ fn fx2_wr1_modelled_clear_agrees_with_the_real_one() {
             t += DT_US;
             f.set_last_radio_heartbeat_us(Some(t));
             let mut i = input(t, rc.map(|(arm, thr)| RcSample { source: fw_core::rc::RcSource::Receiver, ..report(t, arm, thr, Switch3::High) }));
-            i.sensors.imu1.reading.accel_ms2 = [0.0, 0.0, -GRAVITY_MSS];
+            i.sensors.imu1.reading.accel_mps2 = [0.0, 0.0, -GRAVITY_MPS2];
             f.step(&i)
         };
         step(&mut f, Some((false, 0.0)));
@@ -428,7 +428,7 @@ fn land_to_stop(p: &mut Plant, max_s: f32, mut each: impl FnMut(&mut Plant, f32)
         if t >= 1.0 && contact.is_none() {
             v_min = v_min.min(p.v);
         }
-        if stopped.is_none() && p.v <= LAND_SPEED_HIGH_MS + 0.05 {
+        if stopped.is_none() && p.v <= LAND_SPEED_HIGH_MPS + 0.05 {
             stopped = Some(t);
         }
         if stopped.is_some() && contact.is_none() {
@@ -467,7 +467,7 @@ fn n18_chop_then_stick_loss_land_stops_the_fall_descends_and_td_stops() {
         "N18 chop: fall stopped {:.2} s after LAND; smallest drop in 5 s {:.2} m; largest descent after {:.2} m/s; contact {:.1} s; STOP {:.2} s after contact",
         r.stopped_s, r.min_drop_5s, r.v_max, r.contact_s, r.stop_after_s
     );
-    assert!(r.min_drop_5s >= 1.0 && r.v_max <= LAND_SPEED_HIGH_MS + 0.15, "{} {}", r.min_drop_5s, r.v_max);
+    assert!(r.min_drop_5s >= 1.0 && r.v_max <= LAND_SPEED_HIGH_MPS + 0.15, "{} {}", r.min_drop_5s, r.v_max);
 }
 
 #[test]
@@ -484,7 +484,7 @@ fn n18_land_entered_descending_at_3_and_6_m_s_never_climbs() {
         while p.v < v_entry {
             assert!(p.step(Some((true, 0.3, Switch3::Low))).armed && p.d < -20.0);
         }
-        let thr = p.f.shaper.throttle_for(MASS * (GRAVITY_MSS - p.kq * v_entry * v_entry));
+        let thr = p.f.shaper.throttle_for(MASS * (GRAVITY_MPS2 - p.kq * v_entry * v_entry));
         for _ in 0..400 {
             p.step(Some((true, thr, Switch3::Low)));
         }
@@ -581,13 +581,13 @@ fn fx4_a_one_step_1_m_downward_spike_of_the_estimate_in_land() {
         assert!(o.armed && !p.on_ground());
         v_max = v_max.max(p.v);
         floor |= o.allocation.is_none_or(|a| a.saturation.thrust_low);
-        if libm::fabsf(p.v - LAND_SPEED_MS) > 0.05 {
+        if libm::fabsf(p.v - LAND_SPEED_MPS) > 0.05 {
             last_off = k as f32 * dt;
         }
     }
-    let extra = (h0 + p.d) - LAND_SPEED_MS * (n + 1) as f32 * dt;
+    let extra = (h0 + p.d) - LAND_SPEED_MPS * (n + 1) as f32 * dt;
     std::println!("FX-4 (2) spike at {h0:.2} m: largest true descent {v_max:.3} m/s; extra descent {extra:.3} m; rate within 0.05 of 0.5 from {last_off:.2} s; idle floor {floor}");
-    let limit = Tuning::DEFAULT.pilot_speed_dn_ms;
+    let limit = Tuning::DEFAULT.pilot_speed_dn_mps;
     assert!(v_max <= limit + 0.05 && (0.7..=1.3).contains(&extra) && last_off <= 3.0 && !floor, "{v_max} {extra} {last_off} {floor}");
 }
 
@@ -597,7 +597,7 @@ fn fx4_estimate_noise_0_2_m_in_lands_slow_stage() {
     for _ in 0..1_600 {
         p.step(None);
     }
-    assert!(p.f.land_rate_ms == Some(LAND_SPEED_MS) && p.d < -8.0, "{:?} {}", p.f.land_rate_ms, p.d);
+    assert!(p.f.land_rate_mps == Some(LAND_SPEED_MPS) && p.d < -8.0, "{:?} {}", p.f.land_rate_mps, p.d);
     let mut x = 0x5eed_f404u64;
     let (h0, mut v_max, mut floor) = (-p.d, 0.0f32, 0u32);
     for _ in 0..8_000 {
@@ -610,5 +610,5 @@ fn fx4_estimate_noise_0_2_m_in_lands_slow_stage() {
     }
     let mean = (h0 + p.d) / 10.0;
     std::println!("FX-4 (2) noise +-0.2 m for 10 s from {h0:.2} m: mean true descent {mean:.3} m/s, largest {v_max:.3} m/s, steps on the idle floor {floor}");
-    assert!(v_max <= Tuning::DEFAULT.pilot_speed_dn_ms, "{v_max}");
+    assert!(v_max <= Tuning::DEFAULT.pilot_speed_dn_mps, "{v_max}");
 }

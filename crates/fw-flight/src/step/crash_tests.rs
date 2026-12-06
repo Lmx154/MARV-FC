@@ -61,18 +61,18 @@ impl Crash {
     fn step(&mut self, q: [f32; 4], [roll, pitch, throttle]: [f32; 3], arm: bool) -> StepOut {
         self.t += DT_US;
         let mut n = self.cell.get();
-        n.attitude = q;
+        n.attitude_quat = q;
         self.cell.set(n);
         let [e0, e1, e2] = self.extra_ned;
-        let [_, fx, fy, fz] = quat::mul(quat::mul(quat::conj(q), [0.0, e0, e1, e2 - GRAVITY_MSS]), q);
-        let mut i = input(self.t, Some(RcSample { sticks: Sticks { roll, pitch, throttle, yaw: 0.0 }, arm, switch6: self.switch6, source: fw_core::rc::RcSource::Crsf, mission: false, t_us: self.t }));
-        i.sensors.imu1.reading.accel_ms2 = [fx, fy, fz];
+        let [_, fx, fy, fz] = quat::mul(quat::mul(quat::conj(q), [0.0, e0, e1, e2 - GRAVITY_MPS2]), q);
+        let mut i = input(self.t, Some(RcSample { sticks: Sticks { roll_norm: roll, pitch_norm: pitch, throttle_norm: throttle, yaw_norm: 0.0 }, arm, switch6: self.switch6, source: fw_core::rc::RcSource::Crsf, mission: false, t_us: self.t }));
+        i.sensors.imu1.reading.accel_mps2 = [fx, fy, fz];
         self.f.step(&i)
     }
 
     fn set_velocity(&self, v: [f32; 3]) {
         let mut n = self.cell.get();
-        n.velocity_ms = v;
+        n.velocity_mps = v;
         self.cell.set(n);
     }
 
@@ -91,7 +91,7 @@ impl Crash {
 fn k_constants_are_arducopters() {
     assert!((CRASH_COS_LEAN_MIN - libm::cosf(15f32.to_radians())).abs() < 1e-7);
     assert!((CRASH_COS_ERROR_MIN - libm::cosf(30f32.to_radians())).abs() < 1e-7);
-    assert_eq!((CRASH_TRIGGER_US, CRASH_ACCEL_MAX_MSS, CRASH_SPEED_MAX_MS), (2_000_000, 3.0, 10.0));
+    assert_eq!((CRASH_TRIGGER_US, CRASH_ACCEL_MAX_MPS2, CRASH_SPEED_MAX_MPS), (2_000_000, 3.0, 10.0));
 }
 
 #[test]
@@ -243,7 +243,7 @@ fn k_recoverable_manoeuvres_do_not_fire() {
 
 #[test]
 fn k_non_finite_inputs_are_false_and_k_changes_no_output() {
-    let nav = |q: [f32; 4], v: [f32; 3]| NavState { attitude: q, velocity_ms: v, ..nav_at(0.0, VELOCITY) };
+    let nav = |q: [f32; 4], v: [f32; 3]| NavState { attitude_quat: q, velocity_mps: v, ..nav_at(0.0, VELOCITY) };
     let level = Some(roll(0.0));
     assert_eq!(crash_terms(&nav(roll(90.0), [0.0; 3]), level, [0.0; 3]), (true, true, true, true));
     assert_eq!(crash_terms(&nav([f32::NAN, 1.0, 0.0, 0.0], [0.0; 3]), level, [0.0; 3]), (false, false, true, true));

@@ -1,7 +1,7 @@
-use fw_core::mission::{ALT_MAX_DEFAULT, ALT_MIN_DEFAULT};
+use fw_core::mission::{ALT_MAX_DEFAULT_M, ALT_MIN_DEFAULT_M};
 use fw_core::params::{Apply, ParamDef};
 use fw_flight::step::MISSION_OFF;
-use fw_flight::tuning::{GAIN_COUNT, GAIN_NAMES, Gains, PILOT_SPEED_XY_MAX_MS, PILOT_SPEED_XY_MIN_MS, Tuning};
+use fw_flight::tuning::{GAIN_COUNT, GAIN_NAMES, Gains, PILOT_SPEED_XY_MAX_MPS, PILOT_SPEED_XY_MIN_MPS, Tuning};
 use mavlink_device::ParamValue;
 
 pub const SPEED_XY: &str = "PILOT_SPEED_XY";
@@ -15,7 +15,7 @@ pub const GDN_ALT_MAX: &str = "GDN_ALT_MAX";
 pub const COUNT: usize = 4 + GAIN_COUNT;
 
 pub static TABLE: [ParamDef; COUNT] = [
-    ParamDef::f32(SPEED_XY, 0, Tuning::DEFAULT.pilot_speed_xy_ms, PILOT_SPEED_XY_MIN_MS, PILOT_SPEED_XY_MAX_MS, Apply::Live),
+    ParamDef::f32(SPEED_XY, 0, Tuning::DEFAULT.pilot_speed_xy_mps, PILOT_SPEED_XY_MIN_MPS, PILOT_SPEED_XY_MAX_MPS, Apply::Live),
     ParamDef::f32(GDN_RADIUS, 0, 2.0, 0.05, 10.0, Apply::Live),
     gain(0),
     gain(1),
@@ -31,8 +31,8 @@ pub static TABLE: [ParamDef; COUNT] = [
     gain(11),
     gain(12),
     gain(13),
-    ParamDef::f32(GDN_ALT_MIN, 0, ALT_MIN_DEFAULT, 3.0, 120.0, Apply::Live),
-    ParamDef::f32(GDN_ALT_MAX, 0, ALT_MAX_DEFAULT, 3.0, 120.0, Apply::Live),
+    ParamDef::f32(GDN_ALT_MIN, 0, ALT_MIN_DEFAULT_M, 3.0, 120.0, Apply::Live),
+    ParamDef::f32(GDN_ALT_MAX, 0, ALT_MAX_DEFAULT_M, 3.0, 120.0, Apply::Live),
 ];
 
 const _: () = assert!(matches!(TABLE[1].default, ParamValue::F32(v) if v == MISSION_OFF.radius_m));
@@ -59,19 +59,19 @@ mod tests {
     fn the_gain_defaults_are_the_tuning_fields_bit_for_bit() {
         let t = Tuning::DEFAULT;
         let fields = [
-            ("ATC_ANG_RP_P", t.atc_ang_rp_p),
-            ("ATC_ANG_YAW_P", t.atc_ang_yaw_p),
-            ("ATC_RAT_RLL_P", t.atc_rat_p[0]),
-            ("ATC_RAT_PIT_P", t.atc_rat_p[1]),
-            ("ATC_RAT_YAW_P", t.atc_rat_p[2]),
-            ("ATC_RAT_RLL_I", t.atc_rat_i[0]),
-            ("ATC_RAT_PIT_I", t.atc_rat_i[1]),
-            ("ATC_RAT_YAW_I", t.atc_rat_i[2]),
-            ("ATC_RAT_RLL_D", t.atc_rat_d[0]),
-            ("ATC_RAT_PIT_D", t.atc_rat_d[1]),
-            ("ATC_RAT_RLL_IMAX", t.atc_rat_imax[0]),
-            ("ATC_RAT_PIT_IMAX", t.atc_rat_imax[1]),
-            ("ATC_RAT_YAW_IMAX", t.atc_rat_imax[2]),
+            ("ATC_ANG_RP_P", t.atc_ang_rp_p_per_s),
+            ("ATC_ANG_YAW_P", t.atc_ang_yaw_p_per_s),
+            ("ATC_RAT_RLL_P", t.atc_rat_p_nm_per_rads[0]),
+            ("ATC_RAT_PIT_P", t.atc_rat_p_nm_per_rads[1]),
+            ("ATC_RAT_YAW_P", t.atc_rat_p_nm_per_rads[2]),
+            ("ATC_RAT_RLL_I", t.atc_rat_i_nm_per_rad[0]),
+            ("ATC_RAT_PIT_I", t.atc_rat_i_nm_per_rad[1]),
+            ("ATC_RAT_YAW_I", t.atc_rat_i_nm_per_rad[2]),
+            ("ATC_RAT_RLL_D", t.atc_rat_d_nm_per_rads2[0]),
+            ("ATC_RAT_PIT_D", t.atc_rat_d_nm_per_rads2[1]),
+            ("ATC_RAT_RLL_IMAX", t.atc_rat_imax_nm[0]),
+            ("ATC_RAT_PIT_IMAX", t.atc_rat_imax_nm[1]),
+            ("ATC_RAT_YAW_IMAX", t.atc_rat_imax_nm[2]),
             ("ATC_RAT_FLTD", t.atc_rat_fltd_hz),
         ];
         for (k, (name, field)) in fields.into_iter().enumerate() {

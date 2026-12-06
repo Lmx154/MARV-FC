@@ -9,13 +9,13 @@ use crate::mahony_baro::isa_height_m;
 use crate::quat::pt1;
 use crate::tuning::Tuning;
 use core::f32::consts::PI;
-use fw_core::calib::GRAVITY_MSS;
+use fw_core::calib::GRAVITY_MPS2;
 use fw_core::sample::{GnssSample, MagExpected};
 use libm::{atan2f, cosf, fabsf, sinf, sqrtf};
 
 pub const RING: usize = 402;
 pub const WGS84_A_M: f32 = 6_378_137.0;
-pub const WGS84_F: f32 = 1.0 / 298.257_23;
+pub const WGS84_FLATTENING_RATIO: f32 = 1.0 / 298.257_23;
 pub const SPD_SPAN_US: u64 = 1_000_000;
 const FIX_HIST: usize = 12;
 const BARO_RATE_HZ: u64 = 50;
@@ -26,7 +26,7 @@ pub const VD_RING: usize = (Tuning::DEFAULT.nav_buffer_us / Tuning::DEFAULT.nav_
 const E7_TURN: i64 = 3_600_000_000;
 
 pub fn ned_from_geo(origin: &GeoPoint, point: &GeoPoint) -> [f32; 3] {
-    let e2 = WGS84_F * (2.0 - WGS84_F);
+    let e2 = WGS84_FLATTENING_RATIO * (2.0 - WGS84_FLATTENING_RATIO);
     let lat0 = origin.lat_e7 as f32 * 1e-7 * PI / 180.0;
     let s = sinf(lat0);
     let w = 1.0 - e2 * s * s;
@@ -39,7 +39,7 @@ pub fn ned_from_geo(origin: &GeoPoint, point: &GeoPoint) -> [f32; 3] {
 }
 
 pub fn geo_from_ned(origin: &GeoPoint, ned: [f32; 3]) -> GeoPoint {
-    let e2 = WGS84_F * (2.0 - WGS84_F);
+    let e2 = WGS84_FLATTENING_RATIO * (2.0 - WGS84_FLATTENING_RATIO);
     let lat0 = origin.lat_e7 as f32 * 1e-7 * PI / 180.0;
     let s = sinf(lat0);
     let w = 1.0 - e2 * s * s;
@@ -76,8 +76,8 @@ pub mod code {
 pub struct Nki {
     pub t_us: u64,
     pub src: u8,
-    pub inn: f32,
-    pub var: f32,
+    pub inn_meas: f32,
+    pub var_meas2: f32,
     pub ok: u8,
 }
 
@@ -133,9 +133,9 @@ pub enum EskfError {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Reset {
-    pub dq: [f32; 4],
-    pub dv: [f32; 3],
-    pub dp: [f32; 3],
+    pub dq_quat: [f32; 4],
+    pub dv_mps: [f32; 3],
+    pub dp_m: [f32; 3],
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -292,13 +292,13 @@ pub type Eskf = EskfN<RING>;
 pub type EskfZ = EskfN<1>;
 
 const NOMINAL0: Nominal = Nominal {
-    q: [1.0, 0.0, 0.0, 0.0],
-    v: [0.0; 3],
-    p: [0.0; 3],
-    bg: [0.0; 3],
-    ba: [0.0; 3],
-    dvel: [0.0; 3],
-    dt_sum: 0.0,
+    q_quat: [1.0, 0.0, 0.0, 0.0],
+    v_mps: [0.0; 3],
+    p_m: [0.0; 3],
+    bg_rads: [0.0; 3],
+    ba_mps2: [0.0; 3],
+    dvel_mps: [0.0; 3],
+    dt_sum_s: 0.0,
 };
 
 #[inline(always)]
@@ -385,10 +385,10 @@ impl<const R: usize> EskfN<R> {
         Ok(EskfN {
             aiding_set: aiding,
             noise: Noise {
-                gyro: t.nav_arw * t.nav_arw,
-                accel: t.nav_vrw * t.nav_vrw,
-                gyro_bias: t.nav_bg_rw * t.nav_bg_rw,
-                accel_bias: t.nav_ba_rw * t.nav_ba_rw,
+                gyro_rad2_per_s: t.nav_arw_rad_per_sqrt_s * t.nav_arw_rad_per_sqrt_s,
+                accel_m2_per_s3: t.nav_vrw_mps_per_sqrt_s * t.nav_vrw_mps_per_sqrt_s,
+                gyro_bias_rad2_per_s3: t.nav_bg_rw_rads_per_sqrt_s * t.nav_bg_rw_rads_per_sqrt_s,
+                accel_bias_m2_per_s5: t.nav_ba_rw_mps2_per_sqrt_s * t.nav_ba_rw_mps2_per_sqrt_s,
             },
             t,
             ring: Fifo::new(),
@@ -494,7 +494,7 @@ impl<const R: usize> EskfN<R> {
     }
 
     pub fn nominal(&self) -> ([f32; 4], [f32; 3], [f32; 3]) {
-        (self.nom.q, self.nom.v, self.nom.p)
+        (self.nom.q_quat, self.nom.v_mps, self.nom.p_m)
     }
 
     pub fn set_snap_request(&mut self, t_us: Option<u64>) {
@@ -511,7 +511,7 @@ impl<const R: usize> EskfN<R> {
     }
 
     pub fn biases(&self) -> ([f32; 3], [f32; 3]) {
-        (self.nom.bg, self.nom.ba)
+        (self.nom.bg_rads, self.nom.ba_mps2)
     }
 
     pub fn sigmas(&self) -> [f32; N] {
@@ -521,7 +521,7 @@ impl<const R: usize> EskfN<R> {
     fn event(&mut self, src: u8, inn: f32, var: f32, ok: u8) {
         let t_us = self.horizon_us.unwrap_or(0);
         if let Some(slot) = self.events.iter_mut().find(|e| e.is_none()) {
-            *slot = Some(Nki { t_us, src, inn, var, ok });
+            *slot = Some(Nki { t_us, src, inn_meas: inn, var_meas2: var, ok });
         }
     }
 
@@ -581,13 +581,13 @@ impl<const R: usize> EskfN<R> {
         self.horizon_gyro = s.gyro;
         let dt = dt_us as f32 * 1e-6;
         if self.tilt_aligned {
-            let v0 = self.nom.v[2];
+            let v0 = self.nom.v_mps[2];
             n0::nominal_step(&mut self.nom, &s.gyro, &s.accel, dt);
             if self.gps_vd {
-                self.vd_s += self.nom.v[2] - v0;
+                self.vd_s += self.nom.v_mps[2] - v0;
             }
             if Some(s.t_us) == self.snap_req {
-                self.snap = Some((s.t_us, self.nom.q, self.nom.v, self.nom.p));
+                self.snap = Some((s.t_us, self.nom.q_quat, self.nom.v_mps, self.nom.p_m));
             }
         } else {
             for i in 0..3 {
@@ -610,17 +610,17 @@ impl<const R: usize> EskfN<R> {
         self.predict_due = false;
         self.since_predict_us = 0;
         if self.tilt_aligned {
-            let (dvel, dt) = (self.nom.dvel, self.nom.dt_sum);
+            let (dvel, dt) = (self.nom.dvel_mps, self.nom.dt_sum_s);
             if !self.armed && !self.interval_armed && self.aiding_set != Aiding::Full && dt > 0.0 {
                 self.arm_f = Some([dvel[0] / dt, dvel[1] / dt, dvel[2] / dt]);
             }
             self.interval_armed = false;
-            n0::covariance_predict(&mut self.p, &self.nom.q, &dvel, dt, &self.noise);
+            n0::covariance_predict(&mut self.p, &self.nom.q_quat, &dvel, dt, &self.noise);
             for i in 0..N {
                 self.p[i][i] = self.p[i][i].max(0.0);
             }
-            self.nom.dvel = [0.0; 3];
-            self.nom.dt_sum = 0.0;
+            self.nom.dvel_mps = [0.0; 3];
+            self.nom.dt_sum_s = 0.0;
             self.stats.predicts = self.stats.predicts.wrapping_add(1);
             return;
         }
@@ -633,31 +633,31 @@ impl<const R: usize> EskfN<R> {
         }
         let f = [dv[0] / t, dv[1] / t, dv[2] / t];
         let nf = sqrtf(f[0] * f[0] + f[1] * f[1] + f[2] * f[2]);
-        if !((ACCEL_MIN_G * GRAVITY_MSS..=ACCEL_MAX_G * GRAVITY_MSS).contains(&nf) && f[2] < 0.0) {
+        if !((ACCEL_MIN_G * GRAVITY_MPS2..=ACCEL_MAX_G * GRAVITY_MPS2).contains(&nf) && f[2] < 0.0) {
             return;
         }
         let roll = atan2f(-f[1], -f[2]);
         let pitch = atan2f(f[0], sqrtf(f[1] * f[1] + f[2] * f[2]));
         let (cr, sr, cp, sp) = (cosf(0.5 * roll), sinf(0.5 * roll), cosf(0.5 * pitch), sinf(0.5 * pitch));
-        self.nom = Nominal { q: normalized([cr * cp, sr * cp, cr * sp, -sr * sp]), ..NOMINAL0 };
+        self.nom = Nominal { q_quat: normalized([cr * cp, sr * cp, cr * sp, -sr * sp]), ..NOMINAL0 };
         self.p = [[0.0; N]; N];
         let t = &self.t;
         let sig = [
             t.nav_p0_tilt_rad,
             t.nav_p0_tilt_rad,
             t.nav_p0_tilt_rad,
-            t.nav_p0_vel_ms,
-            t.nav_p0_vel_ms,
-            t.nav_p0_vel_ms,
+            t.nav_p0_vel_mps,
+            t.nav_p0_vel_mps,
+            t.nav_p0_vel_mps,
             t.nav_noaid_sigma_dis_m,
             t.nav_noaid_sigma_dis_m,
             t.nav_baro_sigma_m,
             t.nav_p0_bg_rads,
             t.nav_p0_bg_rads,
             t.nav_p0_bg_rads,
-            t.nav_p0_ba_ms2,
-            t.nav_p0_ba_ms2,
-            t.nav_p0_ba_ms2,
+            t.nav_p0_ba_mps2,
+            t.nav_p0_ba_mps2,
+            t.nav_p0_ba_mps2,
         ];
         for i in 0..N {
             self.p[i][i] = sig[i] * sig[i];
@@ -677,7 +677,7 @@ impl<const R: usize> EskfN<R> {
             return false;
         };
         let nf = sqrtf(f[0] * f[0] + f[1] * f[1] + f[2] * f[2]);
-        if !((ACCEL_MIN_G * GRAVITY_MSS..=ACCEL_MAX_G * GRAVITY_MSS).contains(&nf) && f[2] < 0.0) {
+        if !((ACCEL_MIN_G * GRAVITY_MPS2..=ACCEL_MAX_G * GRAVITY_MPS2).contains(&nf) && f[2] < 0.0) {
             return false;
         }
         let roll = atan2f(-f[1], -f[2]);
@@ -686,11 +686,11 @@ impl<const R: usize> EskfN<R> {
         let yaw = atan2f(r[1][0], r[0][0]);
         let (cr, sr, cp, sp) = (cosf(0.5 * roll), sinf(0.5 * roll), cosf(0.5 * pitch), sinf(0.5 * pitch));
         let qrp = [cr * cp, sr * cp, cr * sp, -sr * sp];
-        self.nom.q = normalized(qmul(&[cosf(0.5 * yaw), 0.0, 0.0, sinf(0.5 * yaw)], &qrp));
+        self.nom.q_quat = normalized(qmul(&[cosf(0.5 * yaw), 0.0, 0.0, sinf(0.5 * yaw)], &qrp));
         self.reset_job = true;
-        self.nom.v[0] = 0.0;
-        self.nom.v[1] = 0.0;
-        self.hold_ne = [self.nom.p[0], self.nom.p[1]];
+        self.nom.v_mps[0] = 0.0;
+        self.nom.v_mps[1] = 0.0;
+        self.hold_ne = [self.nom.p_m[0], self.nom.p_m[1]];
         for i in [ATT, ATT + 1, ATT + 2, VEL, VEL + 1] {
             for j in 0..N {
                 if j != i {
@@ -712,23 +712,23 @@ impl<const R: usize> EskfN<R> {
 
     fn inject(&mut self, dx: &[f32; N]) {
         let dq = [1.0, 0.5 * dx[ATT], 0.5 * dx[ATT + 1], 0.5 * dx[ATT + 2]];
-        self.nom.q = normalized(qmul(&dq, &self.nom.q));
+        self.nom.q_quat = normalized(qmul(&dq, &self.nom.q_quat));
         for i in 0..3 {
-            self.nom.v[i] += dx[VEL + i];
-            self.nom.p[i] += dx[POS + i];
-            self.nom.bg[i] += dx[GYRO_BIAS + i];
-            self.nom.ba[i] += dx[ACCEL_BIAS + i];
+            self.nom.v_mps[i] += dx[VEL + i];
+            self.nom.p_m[i] += dx[POS + i];
+            self.nom.bg_rads[i] += dx[GYRO_BIAS + i];
+            self.nom.ba_mps2[i] += dx[ACCEL_BIAS + i];
         }
     }
 
     fn fuse_unit(&mut self, idx: usize, innov: f32, var: f32) -> (bool, f32) {
         let s = self.p[idx][idx] + var;
         let ok = if (POS..POS + 3).contains(&idx) {
-            n0::fuse_position(&mut self.nom, &mut self.p, idx - POS, innov, var, self.t.nav_gate_sigma)
+            n0::fuse_position(&mut self.nom, &mut self.p, idx - POS, innov, var, self.t.nav_gate_sigma_ratio)
         } else {
             let mut h = [0.0f32; N];
             h[idx] = 1.0;
-            n0::fuse(&mut self.nom, &mut self.p, &h, innov, var, self.t.nav_gate_sigma)
+            n0::fuse(&mut self.nom, &mut self.p, &h, innov, var, self.t.nav_gate_sigma_ratio)
         };
         (ok, s)
     }
@@ -769,7 +769,7 @@ impl<const R: usize> EskfN<R> {
     fn fuse_vertical_masked(&mut self, k: usize, innov: f32, var: f32) -> (bool, f32) {
         let ph = self.p[k];
         let s = ph[k] + var;
-        let gate = self.t.nav_gate_sigma;
+        let gate = self.t.nav_gate_sigma_ratio;
         if s.is_nan() || s <= 0.0 || innov * innov > gate * gate * s {
             return (false, s);
         }
@@ -813,8 +813,8 @@ impl<const R: usize> EskfN<R> {
         match job.stage {
             0 if self.baro_reinit => {
                 let r = self.t.nav_baro_sigma_m * self.t.nav_baro_sigma_m;
-                let change = -job.h_b - self.nom.p[2];
-                self.nom.p[2] = -job.h_b;
+                let change = -job.h_b - self.nom.p_m[2];
+                self.nom.p_m[2] = -job.h_b;
                 self.reset_job = true;
                 self.reset_state_var(POS + 2, r);
                 self.last_baro_aid_us = Some(horizon);
@@ -824,7 +824,7 @@ impl<const R: usize> EskfN<R> {
             }
             0 => {
                 let r = self.t.nav_baro_sigma_m * self.t.nav_baro_sigma_m;
-                let innov = -job.h_b - self.nom.p[2];
+                let innov = -job.h_b - self.nom.p_m[2];
                 let (ok, s) = if self.aiding_set == Aiding::ImuBaro {
                     self.fuse_baro_masked(innov, r)
                 } else {
@@ -838,11 +838,11 @@ impl<const R: usize> EskfN<R> {
                     self.stats.baro_gated = self.stats.baro_gated.wrapping_add(1);
                     let since = self.last_baro_aid_us.unwrap_or(horizon);
                     if horizon.saturating_sub(since) >= self.t.nav_aid_timeout_us {
-                        let change = -job.h_b - self.nom.p[2];
-                        self.nom.p[2] = -job.h_b;
+                        let change = -job.h_b - self.nom.p_m[2];
+                        self.nom.p_m[2] = -job.h_b;
                         self.reset_job = true;
                         if !self.armed {
-                            self.nom.v[2] = 0.0;
+                            self.nom.v_mps[2] = 0.0;
                         }
                         self.reset_state_var(POS + 2, r);
                         self.last_baro_aid_us = Some(horizon);
@@ -862,7 +862,7 @@ impl<const R: usize> EskfN<R> {
                 let axis = usize::from(axis - 1);
                 let sg = if self.armed { self.t.nav_noaid_sigma_m } else { self.t.nav_noaid_sigma_dis_m };
                 let held = if axis < 2 { self.hold_ne[axis] } else { 0.0 };
-                let innov = held - self.nom.p[axis];
+                let innov = held - self.nom.p_m[axis];
                 self.fuse_noaid(axis, innov, sg * sg);
             }
         }
@@ -873,14 +873,14 @@ impl<const R: usize> EskfN<R> {
 
     fn yaw_set(&mut self, dpsi: f32) {
         let dq = [cosf(0.5 * dpsi), 0.0, 0.0, sinf(0.5 * dpsi)];
-        self.nom.q = normalized(qmul(&dq, &self.nom.q));
+        self.nom.q_quat = normalized(qmul(&dq, &self.nom.q_quat));
         self.reset_job = true;
         let sm = self.t.nav_mag_heading_sigma_rad;
         self.reset_state_var(ATT + 2, sm * sm);
-        self.nom.bg[2] = 0.0;
-        self.nom.ba[0] = 0.0;
-        self.nom.ba[1] = 0.0;
-        let (bg, ba) = (self.t.nav_p0_bg_rads, self.t.nav_p0_ba_ms2);
+        self.nom.bg_rads[2] = 0.0;
+        self.nom.ba_mps2[0] = 0.0;
+        self.nom.ba_mps2[1] = 0.0;
+        let (bg, ba) = (self.t.nav_p0_bg_rads, self.t.nav_p0_ba_mps2);
         self.reset_state_var(GYRO_BIAS + 2, bg * bg);
         self.reset_state_var(ACCEL_BIAS, ba * ba);
         self.reset_state_var(ACCEL_BIAS + 1, ba * ba);
@@ -890,7 +890,7 @@ impl<const R: usize> EskfN<R> {
     }
 
     fn mag_job(&mut self, m_b: [f32; 3]) {
-        let q = self.nom.q;
+        let q = self.nom.q_quat;
         let Some(hy) = yaw_h(&q, &m_b) else {
             self.mag_refuse(self.horizon());
             return;
@@ -913,7 +913,7 @@ impl<const R: usize> EskfN<R> {
         let var = self.t.nav_mag_heading_sigma_rad * self.t.nav_mag_heading_sigma_rad;
         let s: f32 = var + (0..3).map(|i| (0..3).map(|j| hy[i] * self.p[ATT + i][ATT + j] * hy[j]).sum::<f32>()).sum::<f32>();
         let horizon = self.horizon();
-        if n0::fuse(&mut self.nom, &mut self.p, &h, y, var, self.t.nav_gate_sigma) {
+        if n0::fuse(&mut self.nom, &mut self.p, &h, y, var, self.t.nav_gate_sigma_ratio) {
             self.last_mag_acc_us = horizon;
             self.mag_rej_since = None;
             self.stats.mag_fused = self.stats.mag_fused.wrapping_add(1);
@@ -964,10 +964,10 @@ impl<const R: usize> EskfN<R> {
         let Some(e) = self.mag_expected.filter(|_| w.expected) else {
             return;
         };
-        let r = rotation(&self.nom.q);
+        let r = rotation(&self.nom.q_quat);
         let m_b = w.field_ut;
         let m: [f32; 3] = core::array::from_fn(|i| r[i][0] * m_b[0] + r[i][1] * m_b[1] + r[i][2] * m_b[2]);
-        if !healthy(&m, &e) || yaw_h(&self.nom.q, &m_b).is_none() {
+        if !healthy(&m, &e) || yaw_h(&self.nom.q_quat, &m_b).is_none() {
             self.mag_refuse(w.t_us);
             return;
         }
@@ -1000,7 +1000,7 @@ impl<const R: usize> EskfN<R> {
             return;
         }
         let alt = r.alt_mm.unwrap_or(0);
-        let d_mm = (self.nom.p[2] * 1000.0) as i32;
+        let d_mm = (self.nom.p_m[2] * 1000.0) as i32;
         let origin = *self.origin.get_or_insert(GeoPoint { lat_e7: lat, lon_e7: lon, alt_mm: alt.saturating_add(d_mm) });
         let here = GeoPoint { lat_e7: lat, lon_e7: lon, alt_mm: origin.alt_mm };
         let ne3 = ned_from_geo(&origin, &here);
@@ -1028,13 +1028,13 @@ impl<const R: usize> EskfN<R> {
             self.event(code::GPS_N, 0.0, 0.0, code::SCREENED);
             return;
         }
-        let sv = self.t.nav_gps_vel_sigma_ms;
+        let sv = self.t.nav_gps_vel_sigma_mps;
         let (vel, h_speed) = if let Some(v) = r.vel_ned_mm_s {
             let vn = [v[0] as f32 * 1e-3, v[1] as f32 * 1e-3];
             (Some((vn, sv)), sqrtf(vn[0] * vn[0] + vn[1] * vn[1]))
         } else if let Some(sp) = r.speed_mm_s {
             let s = sp as f32 * 1e-3;
-            if s >= self.t.nav_gps_course_min_ms {
+            if s >= self.t.nav_gps_course_min_mps {
                 let v = r.course_cdeg.map(|c| {
                     let a = f32::from(c) * 0.01 * PI / 180.0;
                     ([s * cosf(a), s * sinf(a)], sv)
@@ -1062,7 +1062,7 @@ impl<const R: usize> EskfN<R> {
         let mut vel = vel;
         if matches!(plan, GpsPlan::Fuse { .. })
             && vel.is_some()
-            && pd_speed.is_some_and(|pd| pd >= self.t.nav_gps_spd_min_ms && h_speed < self.t.nav_gps_spd_ratio * pd)
+            && pd_speed.is_some_and(|pd| pd >= self.t.nav_gps_spd_min_mps && h_speed < self.t.nav_gps_spd_ratio * pd)
         {
             self.stats.gps_e3b = self.stats.gps_e3b.wrapping_add(1);
             self.event(code::VN, 0.0, 0.0, code::SCREENED);
@@ -1078,16 +1078,16 @@ impl<const R: usize> EskfN<R> {
         self.last_sigma_ne = Some(job.sigma_ne);
         match job.plan {
             GpsPlan::Reset => {
-                let change = job.ne[0] - self.nom.p[0];
+                let change = job.ne[0] - self.nom.p_m[0];
                 self.reset_job = true;
-                self.nom.p[0] = job.ne[0];
-                self.nom.p[1] = job.ne[1];
+                self.nom.p_m[0] = job.ne[0];
+                self.nom.p_m[1] = job.ne[1];
                 self.reset_state_var(POS, job.sigma_ne[0] * job.sigma_ne[0]);
                 self.reset_state_var(POS + 1, job.sigma_ne[1] * job.sigma_ne[1]);
                 if let Some((v, _)) = job.vel {
-                    let sv = self.t.nav_gps_vel_sigma_ms;
-                    self.nom.v[0] = v[0];
-                    self.nom.v[1] = v[1];
+                    let sv = self.t.nav_gps_vel_sigma_mps;
+                    self.nom.v_mps[0] = v[0];
+                    self.nom.v_mps[1] = v[1];
                     self.reset_state_var(VEL, sv * sv);
                     self.reset_state_var(VEL + 1, sv * sv);
                 }
@@ -1102,11 +1102,11 @@ impl<const R: usize> EskfN<R> {
             GpsPlan::Fuse { stage, bad } => {
                 let i = usize::from(stage);
                 let (ok, s, innov, src, pos) = if i < 2 {
-                    let innov = job.ne[i] - self.nom.p[i];
+                    let innov = job.ne[i] - self.nom.p_m[i];
                     let (ok, s) = self.fuse_unit(POS + i, innov, job.sigma_ne[i] * job.sigma_ne[i]);
                     (ok, s, innov, [code::GPS_N, code::GPS_E][i], true)
                 } else if let Some((v, sv)) = job.vel {
-                    let innov = v[i - 2] - self.nom.v[i - 2];
+                    let innov = v[i - 2] - self.nom.v_mps[i - 2];
                     let (ok, s) = self.fuse_unit(VEL + i - 2, innov, sv * sv);
                     (ok, s, innov, [code::VN, code::VE][i - 2], false)
                 } else {
@@ -1179,7 +1179,7 @@ impl<const R: usize> EskfN<R> {
     fn vd_job(&mut self, (z, s_m): (f32, f32)) {
         #[cfg(test)]
         let s_m = if self.vd_align_off { self.vd_s } else { s_m };
-        let innov = z - (self.nom.v[2] - (self.vd_s - s_m));
+        let innov = z - (self.nom.v_mps[2] - (self.vd_s - s_m));
         #[cfg(test)]
         let check = !self.vd_no_finite_check;
         #[cfg(not(test))]
@@ -1188,7 +1188,7 @@ impl<const R: usize> EskfN<R> {
             self.stats.gps_vd_screened = self.stats.gps_vd_screened.wrapping_add(1);
             return;
         }
-        let sv = self.t.nav_gps_vd_sigma_ms;
+        let sv = self.t.nav_gps_vd_sigma_mps;
         let (ok, s) = self.fuse_vertical_masked(VEL + 2, innov, sv * sv);
         if ok {
             self.stats.gps_vd_fused = self.stats.gps_vd_fused.wrapping_add(1);
@@ -1218,7 +1218,7 @@ impl<const R: usize> EskfN<R> {
 
     fn finite(&self) -> bool {
         let n = &self.nom;
-        n.q.iter().chain(&n.v).chain(&n.p).chain(&n.bg).chain(&n.ba).all(|v| v.is_finite())
+        n.q_quat.iter().chain(&n.v_mps).chain(&n.p_m).chain(&n.bg_rads).chain(&n.ba_mps2).all(|v| v.is_finite())
             && self.p.iter().flatten().all(|v| v.is_finite())
     }
 
@@ -1241,14 +1241,14 @@ impl<const R: usize> EskfN<R> {
             && self.started
             && horizon.saturating_sub(self.last_pos_us) < aid_to
             && self.latest_ok;
-        let q = if n.q[0] < 0.0 { n.q.map(|x| -x) } else { n.q };
+        let q = if n.q_quat[0] < 0.0 { n.q_quat.map(|x| -x) } else { n.q_quat };
         let v = |i: usize| self.p[i][i].max(0.0);
         let sigma = if al {
             NavSigma {
                 tilt_rad: sqrtf(v(ATT) + v(ATT + 1)),
                 heading_rad: sqrtf(v(ATT + 2)),
-                velocity_ne_ms: sqrtf(v(VEL) + v(VEL + 1)),
-                velocity_d_ms: sqrtf(v(VEL + 2)),
+                velocity_ne_mps: sqrtf(v(VEL) + v(VEL + 1)),
+                velocity_d_mps: sqrtf(v(VEL + 2)),
                 position_ne_m: match self.last_sigma_ne {
                     Some(s) => sqrtf(v(POS) + v(POS + 1) + s[0] * s[0] + s[1] * s[1]),
                     None => sqrtf(v(POS) + v(POS + 1)),
@@ -1259,8 +1259,8 @@ impl<const R: usize> EskfN<R> {
             NavSigma {
                 tilt_rad: f32::INFINITY,
                 heading_rad: f32::INFINITY,
-                velocity_ne_ms: f32::INFINITY,
-                velocity_d_ms: f32::INFINITY,
+                velocity_ne_mps: f32::INFINITY,
+                velocity_d_mps: f32::INFINITY,
                 position_ne_m: f32::INFINITY,
                 position_d_m: f32::INFINITY,
             }
@@ -1268,10 +1268,10 @@ impl<const R: usize> EskfN<R> {
         let g = if self.aiding_set == Aiding::Full { self.horizon_gyro } else { self.rates_lpf };
         NavState {
             t_us: horizon,
-            attitude: q,
-            rates_rads: [g[0] - n.bg[0], g[1] - n.bg[1], if self.aiding_set == Aiding::Full { g[2] - n.bg[2] } else { g[2] }],
-            velocity_ms: n.v,
-            position_m: n.p,
+            attitude_quat: q,
+            rates_rads: [g[0] - n.bg_rads[0], g[1] - n.bg_rads[1], if self.aiding_set == Aiding::Full { g[2] - n.bg_rads[2] } else { g[2] }],
+            velocity_mps: n.v_mps,
+            position_m: n.p_m,
             valid: Valid {
                 tilt: al,
                 heading,
@@ -1292,11 +1292,11 @@ impl<const R: usize> Estimator for EskfN<R> {
         self.snap = None;
         self.reset = None;
         self.reset_job = false;
-        let q_pre = self.nom.q;
+        let q_pre = self.nom.q_quat;
         let now = sensors.imu1.t_us;
         let r = &sensors.imu1.reading;
-        if r.gyro_rads.iter().chain(&r.accel_ms2).all(|v| v.is_finite()) {
-            let e = ImuEntry { t_us: now, gyro: r.gyro_rads, accel: r.accel_ms2 };
+        if r.gyro_rads.iter().chain(&r.accel_mps2).all(|v| v.is_finite()) {
+            let e = ImuEntry { t_us: now, gyro: r.gyro_rads, accel: r.accel_mps2 };
             if let Some(old) = self.ring.push(e) {
                 self.integrate(old);
             }
@@ -1376,7 +1376,7 @@ impl<const R: usize> Estimator for EskfN<R> {
         }
         let aiding = self.horizontal_aiding();
         if self.aiding_prev && !aiding {
-            self.hold_ne = [self.nom.p[0], self.nom.p[1]];
+            self.hold_ne = [self.nom.p_m[0], self.nom.p_m[1]];
             #[cfg(test)]
             let keep = self.keep_started_at_timeout;
             #[cfg(not(test))]
@@ -1386,14 +1386,14 @@ impl<const R: usize> Estimator for EskfN<R> {
             }
         }
         self.aiding_prev = aiding;
-        let (q_before, v_before, p_before) = (self.nom.q, self.nom.v, self.nom.p);
+        let (q_before, v_before, p_before) = (self.nom.q_quat, self.nom.v_mps, self.nom.p_m);
         let jobs = if self.realign_at_arming(&q_pre) { 1 } else { self.one_job() };
         self.stats.max_jobs_per_step = self.stats.max_jobs_per_step.max(jobs);
         if self.reset_job {
             self.reset = Some(Reset {
-                dq: normalized(qmul(&self.nom.q, &[q_before[0], -q_before[1], -q_before[2], -q_before[3]])),
-                dv: core::array::from_fn(|i| self.nom.v[i] - v_before[i]),
-                dp: core::array::from_fn(|i| self.nom.p[i] - p_before[i]),
+                dq_quat: normalized(qmul(&self.nom.q_quat, &[q_before[0], -q_before[1], -q_before[2], -q_before[3]])),
+                dv_mps: core::array::from_fn(|i| self.nom.v_mps[i] - v_before[i]),
+                dp_m: core::array::from_fn(|i| self.nom.p_m[i] - p_before[i]),
             });
         }
         if self.tilt_aligned && !self.finite() {
@@ -1431,7 +1431,7 @@ impl<const R: usize> Estimator for EskfN<R> {
 impl<const R: usize> EskfN<R> {
     pub fn sim_rotate_yaw(&mut self, dpsi: f32) {
         let turn = [cosf(0.5 * dpsi), 0.0, 0.0, sinf(0.5 * dpsi)];
-        self.nom.q = normalized(qmul(&turn, &self.nom.q));
+        self.nom.q_quat = normalized(qmul(&turn, &self.nom.q_quat));
     }
 }
 
@@ -1440,7 +1440,7 @@ pub(crate) mod tests {
     extern crate std;
     use super::*;
     use crate::imu::{ImuReading, ImuSample};
-    use crate::mahony_baro::{ISA_GAS_CONSTANT, ISA_LAPSE_K_M, ISA_P0_PA, ISA_T0_K};
+    use crate::mahony_baro::{ISA_GAS_CONSTANT_J_PER_KG_K, ISA_LAPSE_K_M, ISA_P0_PA, ISA_T0_K};
     use fw_core::sample::{BaroReading, BaroSample, GnssReading, MagReading, MagSample};
     use std::collections::VecDeque;
     use std::println;
@@ -1465,7 +1465,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn pressure_at(height_m: f64) -> f32 {
-        let e = f64::from(GRAVITY_MSS) / (f64::from(ISA_LAPSE_K_M) * f64::from(ISA_GAS_CONSTANT));
+        let e = f64::from(GRAVITY_MPS2) / (f64::from(ISA_LAPSE_K_M) * f64::from(ISA_GAS_CONSTANT_J_PER_KG_K));
         let t0 = f64::from(ISA_T0_K);
         (f64::from(ISA_P0_PA) * ((t0 - f64::from(ISA_LAPSE_K_M) * height_m) / t0).powf(e)) as f32
     }
@@ -1542,12 +1542,12 @@ pub(crate) mod tests {
                 self.hist.pop_front();
             }
             let (c, s) = (self.yaw.cos(), self.yaw.sin());
-            let g = f64::from(GRAVITY_MSS);
+            let g = f64::from(GRAVITY_MPS2);
             let a = self.a;
             let accel = [c * a[0] + s * a[1], -s * a[0] + c * a[1], a[2] - g].map(|x| x as f32);
             let seq = self.k as u32;
             let imu1 = ImuSample {
-                reading: ImuReading { gyro_rads: [0.0, 0.0, self.yaw_rate as f32], accel_ms2: accel, temperature_c: 0.0 },
+                reading: ImuReading { gyro_rads: [0.0, 0.0, self.yaw_rate as f32], accel_mps2: accel, temperature_c: 0.0 },
                 t_us,
                 seq,
             };
@@ -1609,7 +1609,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn geo(p: [f64; 3]) -> (i32, i32) {
-        let f = f64::from(WGS84_F);
+        let f = f64::from(WGS84_FLATTENING_RATIO);
         let a = f64::from(WGS84_A_M);
         let e2 = f * (2.0 - f);
         let lat0 = (f64::from(ORIGIN.lat_e7) * 1e-7).to_radians();
@@ -1630,12 +1630,12 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn poison<const R: usize>(e: &mut EskfN<R>) {
-        e.nom.v[1] = f32::NAN;
+        e.nom.v_mps[1] = f32::NAN;
     }
 
     fn core_bits_all(e: &Eskf) -> Vec<u32> {
         let n = &e.nom;
-        let mut b: Vec<u32> = n.q.iter().chain(&n.v).chain(&n.p).chain(&n.bg).chain(&n.ba).map(|x| x.to_bits()).collect();
+        let mut b: Vec<u32> = n.q_quat.iter().chain(&n.v_mps).chain(&n.p_m).chain(&n.bg_rads).chain(&n.ba_mps2).map(|x| x.to_bits()).collect();
         b.extend(e.p.iter().flatten().map(|x| x.to_bits()));
         let h = e.horizon_us.unwrap_or(u64::MAX);
         b.extend([h as u32, (h >> 32) as u32, u32::from(e.tilt_aligned), u32::from(e.yaw_aligned), u32::from(e.started), u32::from(e.global_off), u32::from(e.latest_ok)]);
@@ -1758,7 +1758,7 @@ pub(crate) mod tests {
         let mut err = None;
         run(&mut f, &mut w, 3.0, |_| false, |f, nav, w| {
             if f.yaw_aligned() {
-                err = Some(wrap((yaw_of(&nav.attitude) - w.at(nav.t_us).2) as f32).to_degrees());
+                err = Some(wrap((yaw_of(&nav.attitude_quat) - w.at(nav.t_us).2) as f32).to_degrees());
             }
         });
         println!("c11: known-yaw recovery, error {err:?} deg");
@@ -1902,7 +1902,7 @@ pub(crate) mod tests {
     #[test]
     fn the_first_fix_only_starts_the_interval_rule_and_the_origin_latches_at_the_second_with_the_filters_d_unaligned() {
         let mut f = Eskf::new(&Tuning::DEFAULT).unwrap();
-        f.nom.p[2] = -2.0;
+        f.nom.p_m[2] = -2.0;
         assert!(!f.yaw_aligned && !f.armed);
         f.gnss_arrival(&fix(1_000_000, Some(500), 3));
         assert_eq!((f.origin, f.stats.gps_unaccepted, f.stats.gps_prealign), (None, 1, 0));
@@ -2166,7 +2166,7 @@ pub(crate) mod tests {
         println!("c7: first rejection to reset {} s; east gated {}", (b - a) as f64 * 1e-6, f.stats().gps_pos_gated);
         assert!(b - a >= t.nav_aid_timeout_us && b - a <= t.nav_aid_timeout_us + GNSS_EVERY * PERIOD_US);
         let (p, _, _) = w.at(f.horizon());
-        assert!((f64::from(f.nom.p[0]) - (p[0] + 10.0 * sigma)).abs() < 3.0 * sigma, "position follows the faulted fix");
+        assert!((f64::from(f.nom.p_m[0]) - (p[0] + 10.0 * sigma)).abs() < 3.0 * sigma, "position follows the faulted fix");
     }
 
     #[test]
@@ -2187,7 +2187,7 @@ pub(crate) mod tests {
         let (mut follow, mut valid_wrong, mut first_invalid, mut resets_at) = (None, 0.0f64, None, Vec::new());
         run(&mut f, &mut w, 40.0, |_| true, |f, nav, w| {
             let truth = w.at(nav.t_us).2;
-            let est = yaw_of(&nav.attitude);
+            let est = yaw_of(&nav.attitude_quat);
             let to_compass = wrap((est - truth - 90f64.to_radians()) as f32).abs().to_degrees();
             let to_truth = wrap((est - truth) as f32).abs().to_degrees();
             let s = (nav.t_us.saturating_sub(t0)) as f64 * 1e-6;
@@ -2224,7 +2224,7 @@ pub(crate) mod tests {
                 if e.src == code::YAW_RESET {
                     assert_eq!(e.ok, code::GATED, "no Src 8 record with Ok 1 while armed");
                     assert!(latch.is_none(), "one Src 8 record for the latch");
-                    latch = Some((nav.t_us, e.inn));
+                    latch = Some((nav.t_us, e.inn_meas));
                     at_latch = Some(*f.stats());
                 }
             }
@@ -2336,11 +2336,11 @@ pub(crate) mod tests {
                 assert_eq!(core_bits_all(&a), core_bits_all(&b));
                 assert_eq!(a.stats(), b.stats());
                 assert!(a.events().eq(b.events()));
-                assert_eq!((na.t_us, na.valid, na.attitude.map(f32::to_bits), na.rates_rads.map(f32::to_bits)), (nb.t_us, nb.valid, nb.attitude.map(f32::to_bits), nb.rates_rads.map(f32::to_bits)));
-                assert_eq!((na.velocity_ms.map(f32::to_bits), na.position_m.map(f32::to_bits)), (nb.velocity_ms.map(f32::to_bits), nb.position_m.map(f32::to_bits)));
+                assert_eq!((na.t_us, na.valid, na.attitude_quat.map(f32::to_bits), na.rates_rads.map(f32::to_bits)), (nb.t_us, nb.valid, nb.attitude_quat.map(f32::to_bits), nb.rates_rads.map(f32::to_bits)));
+                assert_eq!((na.velocity_mps.map(f32::to_bits), na.position_m.map(f32::to_bits)), (nb.velocity_mps.map(f32::to_bits), nb.position_m.map(f32::to_bits)));
                 assert_eq!(
-                    [sa.tilt_rad, sa.heading_rad, sa.velocity_ne_ms, sa.velocity_d_ms, sa.position_d_m].map(f32::to_bits),
-                    [sb.tilt_rad, sb.heading_rad, sb.velocity_ne_ms, sb.velocity_d_ms, sb.position_d_m].map(f32::to_bits)
+                    [sa.tilt_rad, sa.heading_rad, sa.velocity_ne_mps, sa.velocity_d_mps, sa.position_d_m].map(f32::to_bits),
+                    [sb.tilt_rad, sb.heading_rad, sb.velocity_ne_mps, sb.velocity_d_mps, sb.position_d_m].map(f32::to_bits)
                 );
             }
             assert_eq!(a.last_sigma_ne, Some([floored, floored]), "GST {std_mm} mm");
@@ -2355,7 +2355,7 @@ pub(crate) mod tests {
         let (mut f, mut w) = flying(&t, 10.0, [0.0; 3]);
         assert!(f.nav().valid.position_ne);
         let resets = f.stats().gps_resets;
-        f.nom.v[0] += 5.0;
+        f.nom.v_mps[0] += 5.0;
         let (mut dropped_after_epochs, mut epochs, mut back) = (None, 0, None);
         run(&mut f, &mut w, 8.0, |_| true, |f, nav, _| {
             if f.events().any(|e| e.src == code::GPS_E) {
@@ -2437,9 +2437,9 @@ pub(crate) mod tests {
         let mut b = Eskf::new(&t).unwrap();
         run(&mut b, &mut w, 20.0, |_| true, |_, _, _| {});
         let (na, nb) = (a.nav(), b.nav());
-        let s = na.sigma.unwrap().velocity_ne_ms.max(nb.sigma.unwrap().velocity_ne_ms);
-        let d = (na.velocity_ms[0] - nb.velocity_ms[0]).hypot(na.velocity_ms[1] - nb.velocity_ms[1]);
-        println!("c10: speed/course {:?} receiver {:?}; difference {d} m/s, sigma {s}", na.velocity_ms, nb.velocity_ms);
+        let s = na.sigma.unwrap().velocity_ne_mps.max(nb.sigma.unwrap().velocity_ne_mps);
+        let d = (na.velocity_mps[0] - nb.velocity_mps[0]).hypot(na.velocity_mps[1] - nb.velocity_mps[1]);
+        println!("c10: speed/course {:?} receiver {:?}; difference {d} m/s, sigma {s}", na.velocity_mps, nb.velocity_mps);
         assert!(b.stats().gps_vel_fused > 0 && a.stats().gps_vel_fused > 0);
         assert!(d <= SIGMAS * s);
     }
@@ -2471,9 +2471,9 @@ pub(crate) mod tests {
             let c = 0.5 * sqrtf(f.p[POS][POS] * f.p[ACCEL_BIAS + 2][ACCEL_BIAS + 2]);
             f.p[POS][ACCEL_BIAS + 2] = c;
             f.p[ACCEL_BIAS + 2][POS] = c;
-            let z0 = f.nom.ba[2];
+            let z0 = f.nom.ba_mps2[2];
             f.fuse_noaid(0, 1.0, t.nav_noaid_sigma_m * t.nav_noaid_sigma_m);
-            let direct_z = (f.nom.ba[2] - z0).abs();
+            let direct_z = (f.nom.ba_mps2[2] - z0).abs();
             (by_noaid, by_noaid_z, direct_z, (ba[0] - ba0[0]).abs() + (ba[1] - ba0[1]).abs(), f.stats().noaid)
         };
         let (with, without) = (moved(true), moved(false));
@@ -2495,13 +2495,13 @@ pub(crate) mod tests {
             let mut f = Eskf::new(&t).unwrap();
             let mut w = World::new(&t);
             run(&mut f, &mut w, 3.0, |_| false, |_, _, _| {});
-            f.nom.v[0] += 5.0;
+            f.nom.v_mps[0] += 5.0;
             let (mut sum, mut n, mut course) = (0.0f32, 0, Vec::new());
             run(&mut f, &mut w, 4.0, |_| false, |f, _, _| {
-                sum += f.nom.v[0].abs();
+                sum += f.nom.v_mps[0].abs();
                 n += 1;
                 if n % 400 == 0 {
-                    course.push(f.nom.v[0]);
+                    course.push(f.nom.v_mps[0]);
                 }
             });
             (sum / n as f32, course, f.sigmas()[VEL])
@@ -2519,7 +2519,7 @@ pub(crate) mod tests {
         let t = Tuning::DEFAULT;
         let (mut f, mut w) = flying(&t, 10.0, [0.0; 3]);
         assert!(f.nav().valid.tilt && f.nav().valid.position_d && f.nav().valid.heading);
-        f.nom.v[1] = f32::NAN;
+        f.nom.v_mps[1] = f32::NAN;
         let mut navs = Vec::new();
         run(&mut f, &mut w, 1.0, |_| true, |_, nav, _| navs.push(*nav));
         let n0 = navs[0];
@@ -2527,7 +2527,7 @@ pub(crate) mod tests {
         assert_eq!(f.stats().reinits, 1);
         assert_eq!(n0.valid, Valid { rates: true, ..Valid::NONE });
         for n in &navs {
-            assert!(n.attitude.iter().chain(&n.velocity_ms).chain(&n.position_m).chain(&n.rates_rads).all(|v| v.is_finite()));
+            assert!(n.attitude_quat.iter().chain(&n.velocity_mps).chain(&n.position_m).chain(&n.rates_rads).all(|v| v.is_finite()));
         }
         assert!(navs.last().unwrap().valid.tilt, "realigned");
     }
@@ -2629,7 +2629,7 @@ pub(crate) mod tests {
         f.reset_state_var(POS + 2, -1e-9);
         let all = |f: &Eskf| {
             let s = f.nav().sigma.unwrap();
-            [s.tilt_rad, s.heading_rad, s.velocity_ne_ms, s.velocity_d_ms, s.position_ne_m, s.position_d_m]
+            [s.tilt_rad, s.heading_rad, s.velocity_ne_mps, s.velocity_d_mps, s.position_ne_m, s.position_d_m]
         };
         let before = all(&f);
         f.predict();
@@ -2684,7 +2684,7 @@ pub(crate) mod tests {
     #[test]
     fn a_speed_at_or_above_the_course_minimum_without_a_course_gives_no_velocity_and_the_speed_screen_does_not_fire() {
         let t = Tuning::DEFAULT;
-        let min_mm = (t.nav_gps_course_min_ms * 1e3) as u32;
+        let min_mm = (t.nav_gps_course_min_mps * 1e3) as u32;
         let arrive = |course: Option<u16>, speed_mm: u32| {
             let mut f = resting_armed();
             let s = next_epoch(&f, 30_000, |r| {
@@ -2706,7 +2706,7 @@ pub(crate) mod tests {
     #[test]
     fn the_arming_reset_takes_the_receiver_velocity_unscreened_with_variance_sigma_squared_also_on_the_low_speed_path() {
         let t = Tuning::DEFAULT;
-        let sv = t.nav_gps_vel_sigma_ms;
+        let sv = t.nav_gps_vel_sigma_mps;
         let arrive = |started: bool, dlat: i32, speed_mm: Option<u32>, vel: Option<[i32; 3]>| {
             let mut f = resting_armed();
             f.started = started;
@@ -2723,19 +2723,19 @@ pub(crate) mod tests {
         assert!(matches!(job.plan, GpsPlan::Reset));
         assert_eq!((job.vel, f.stats.gps_e3b), (Some(([0.1, 0.0], sv)), 0), "unscreened at the reset");
         f.gps_job(job);
-        assert_eq!((f.nom.v[0], f.nom.v[1]), (0.1, 0.0));
+        assert_eq!((f.nom.v_mps[0], f.nom.v_mps[1]), (0.1, 0.0));
         assert_eq!((f.p[VEL][VEL], f.p[VEL + 1][VEL + 1]), (sv * sv, sv * sv));
         let (f, job) = arrive(true, 30_000, None, Some([100, 0, 0]));
         assert!(matches!(job.plan, GpsPlan::Fuse { .. }));
         assert_eq!((job.vel, f.stats.gps_e3b), (None, 1), "control: the same epoch is screened on the scalar path");
         let low = 100;
         let s = low as f32 * 1e-3;
-        assert!(s < t.nav_gps_course_min_ms);
+        assert!(s < t.nav_gps_course_min_mps);
         let (mut f, job) = arrive(false, 30_000, Some(low), None);
         assert!(matches!(job.plan, GpsPlan::Reset));
         assert_eq!(job.vel, Some(([0.0, 0.0], sqrtf(s * s + sv * sv))), "unscreened, its own sigma carried");
         f.gps_job(job);
-        assert_eq!((f.nom.v[0], f.nom.v[1]), (0.0, 0.0));
+        assert_eq!((f.nom.v_mps[0], f.nom.v_mps[1]), (0.0, 0.0));
         assert_eq!((f.p[VEL][VEL], f.p[VEL + 1][VEL + 1]), (sv * sv, sv * sv), "the reset variance is sigma squared, not s^2 + sigma^2");
         let (_, job) = arrive(true, 10, Some(low), None);
         assert!(matches!(job.plan, GpsPlan::Fuse { .. }));
@@ -2905,11 +2905,11 @@ pub(crate) mod tests {
         let (mut f, _) = flying(&t, 10.0, [0.0; 3]);
         f.p[ATT + 2][ATT] = 0.01;
         f.p[ATT][ATT + 2] = 0.01;
-        let (down_row, y0) = (rotation(&f.nom.q)[2], yaw_of(&f.nom.q));
+        let (down_row, y0) = (rotation(&f.nom.q_quat)[2], yaw_of(&f.nom.q_quat));
         f.yaw_set(0.4);
-        let after = rotation(&f.nom.q)[2];
+        let after = rotation(&f.nom.q_quat)[2];
         assert!(down_row.iter().zip(after).all(|(a, b)| (a - b).abs() < 1e-6), "{down_row:?} {after:?}");
-        assert!(wrap((yaw_of(&f.nom.q) - y0) as f32 - 0.4).abs() < 1e-5);
+        assert!(wrap((yaw_of(&f.nom.q_quat) - y0) as f32 - 0.4).abs() < 1e-5);
         let sm = t.nav_mag_heading_sigma_rad;
         assert_eq!(f.p[ATT + 2][ATT + 2], sm * sm);
         assert!((0..N).filter(|&j| j != ATT + 2).all(|j| f.p[ATT + 2][j] == 0.0 && f.p[j][ATT + 2] == 0.0));
@@ -2939,10 +2939,10 @@ pub(crate) mod tests {
         let (mut f, _) = flying(&Tuning::DEFAULT, 10.0, [0.0; 3]);
         let (innov, var) = (1_000.0, 0.01);
         assert!(!f.clone().fuse_unit(POS, innov, var).0);
-        let (noaid, p0) = (f.stats.noaid, f.nom.p[0]);
+        let (noaid, p0) = (f.stats.noaid, f.nom.p_m[0]);
         f.fuse_noaid(0, innov, var);
         assert_eq!(f.stats.noaid, noaid + 1);
-        assert!(f.nom.p[0] - p0 > 100.0);
+        assert!(f.nom.p_m[0] - p0 > 100.0);
     }
 
     #[test]
@@ -3069,7 +3069,7 @@ pub(crate) mod tests {
             assert_eq!(nav.t_us, s.imu1.t_us);
             assert!(!nav.valid.velocity_d && !nav.valid.position_d);
             assert!(!nav.valid.heading && !nav.valid.velocity_ne && !nav.valid.position_ne);
-            assert!(nav.attitude.iter().chain(&nav.velocity_ms).chain(&nav.position_m).all(|v| v.is_finite()));
+            assert!(nav.attitude_quat.iter().chain(&nav.velocity_mps).chain(&nav.position_m).all(|v| v.is_finite()));
             tilt |= nav.valid.tilt;
             if w.t_us() >= 10_000_000 && w.t_us() < 20_000_000 {
                 let sg = f.sigmas();
@@ -3094,16 +3094,16 @@ pub(crate) mod tests {
             let mut f = Eskf::with_aiding(&t, aiding).unwrap();
             let mut w = World::new(&t);
             let roll = 20.0_f64.to_radians();
-            let g = f64::from(GRAVITY_MSS);
+            let g = f64::from(GRAVITY_MPS2);
             let mut nav = None;
             for _ in 0..5_000_000 / PERIOD_US {
                 let mut s = w.step();
-                s.imu1.reading.accel_ms2 = [0.0, (-g * roll.sin()) as f32, (-g * roll.cos()) as f32];
+                s.imu1.reading.accel_mps2 = [0.0, (-g * roll.sin()) as f32, (-g * roll.cos()) as f32];
                 nav = Some(f.update(&s));
             }
             let nav = nav.unwrap();
             assert!(nav.valid.tilt);
-            let r = rotation(&nav.attitude);
+            let r = rotation(&nav.attitude_quat);
             let dot = f64::from(r[2][1]) * roll.sin() + f64::from(r[2][2]) * roll.cos();
             let err_deg = dot.clamp(-1.0, 1.0).acos().to_degrees();
             println!("p21: {aiding:?} tilted start, down-axis error {err_deg:e} deg");
@@ -3124,9 +3124,9 @@ pub(crate) mod tests {
 
     fn bits(e: &Eskf) -> Vec<u32> {
         let n = &e.nom;
-        let mut v: Vec<u32> = n.q.iter().chain(&n.v).chain(&n.p).chain(&n.bg).chain(&n.ba).chain(&n.dvel).chain(&e.hold_ne).map(|x| x.to_bits()).collect();
+        let mut v: Vec<u32> = n.q_quat.iter().chain(&n.v_mps).chain(&n.p_m).chain(&n.bg_rads).chain(&n.ba_mps2).chain(&n.dvel_mps).chain(&e.hold_ne).map(|x| x.to_bits()).collect();
         v.extend(e.p.iter().flatten().map(|x| x.to_bits()));
-        v.push(n.dt_sum.to_bits());
+        v.push(n.dt_sum_s.to_bits());
         v
     }
 
@@ -3141,7 +3141,7 @@ pub(crate) mod tests {
 
     #[test]
     fn r1_zero_delay_rates_equal_mahonys_bit_for_bit_with_bias_learning_off() {
-        let t = Tuning { nav_p0_bg_rads: 0.0, nav_bg_rw: 0.0, ..Tuning::DEFAULT };
+        let t = Tuning { nav_p0_bg_rads: 0.0, nav_bg_rw_rads_per_sqrt_s: 0.0, ..Tuning::DEFAULT };
         for aiding in [Aiding::ImuBaro, Aiding::Imu] {
             let mut f = Eskf::with_aiding(&t, aiding).unwrap();
             let mut m = Mahony::new(&t);
@@ -3202,12 +3202,12 @@ pub(crate) mod tests {
             ok &= nav.valid.tilt || !seen;
             seen |= nav.valid.tilt;
         }
-        let g = GRAVITY_MSS;
+        let g = GRAVITY_MPS2;
         let next = (0..80)
             .map(|_| {
                 let mut s = w.step();
                 if accelerate {
-                    s.imu1.reading.accel_ms2 = [0.6 * g, 0.0, -g];
+                    s.imu1.reading.accel_mps2 = [0.6 * g, 0.0, -g];
                 }
                 s
             })
@@ -3265,24 +3265,24 @@ pub(crate) mod tests {
             for j in 0..16 {
                 let e = edge_at(&base, &next, j);
                 assert!(e.tilt_true, "{aiding:?} j {j}: the tilt flag dropped");
-                let (before, after) = (tilt_err_deg(&e.nav_pre.attitude), tilt_err_deg(&e.na.attitude));
+                let (before, after) = (tilt_err_deg(&e.nav_pre.attitude_quat), tilt_err_deg(&e.na.attitude_quat));
                 assert!(after < before, "{aiding:?} j {j}: error {before} deg before, {after} deg after");
                 before_min = before_min.min(before);
                 after_max = after_max.max(after);
-                let (y0, y1) = (yaw_of(&e.pre.nom.q), yaw_of(&e.na.attitude));
+                let (y0, y1) = (yaw_of(&e.pre.nom.q_quat), yaw_of(&e.na.attitude_quat));
                 assert!(y0.abs() > 0.05, "yaw {y0}");
                 yaw_worst = yaw_worst.max((y1 - y0).abs());
                 assert!((y1 - y0).abs() < 1e-6, "{aiding:?} j {j}: yaw {y0} -> {y1}");
                 let f = e.pre.arm_f.expect("a stored interval").map(f64::from);
                 let roll = (-f[1]).atan2(-f[2]);
                 let pitch = f[0].atan2(f[1].hypot(f[2]));
-                let (r1, p1) = roll_pitch(&e.na.attitude);
+                let (r1, p1) = roll_pitch(&e.na.attitude_quat);
                 rp_worst = rp_worst.max((r1 - roll).abs()).max((p1 - pitch).abs());
                 assert!((r1 - roll).abs() < 1e-6 && (p1 - pitch).abs() < 1e-6, "{aiding:?} j {j}: roll {r1} vs {roll}, pitch {p1} vs {pitch}");
-                assert_eq!((e.na.velocity_ms[0], e.na.velocity_ms[1]), (0.0, 0.0));
-                assert_eq!(e.a.hold_ne, [e.a.nom.p[0], e.a.nom.p[1]]);
+                assert_eq!((e.na.velocity_mps[0], e.na.velocity_mps[1]), (0.0, 0.0));
+                assert_eq!(e.a.hold_ne, [e.a.nom.p_m[0], e.a.nom.p_m[1]]);
                 let diag = |f: &Eskf| (0..N).map(|i| f.p[i][i].to_bits()).collect::<Vec<_>>();
-                assert_eq!((e.a.nom.bg, e.a.nom.ba), (e.pre.nom.bg, e.pre.nom.ba));
+                assert_eq!((e.a.nom.bg_rads, e.a.nom.ba_mps2), (e.pre.nom.bg_rads, e.pre.nom.ba_mps2));
                 assert_eq!(diag(&e.a), diag(&e.pre));
                 for i in 0..N {
                     for k in 0..N {
@@ -3299,8 +3299,8 @@ pub(crate) mod tests {
                 assert!(e.jobs_b <= 1);
                 if e.jobs_b == 0 {
                     without_job += 1;
-                    assert_eq!((e.a.nom.p[2].to_bits(), e.a.nom.v[2].to_bits()), (e.b.nom.p[2].to_bits(), e.b.nom.v[2].to_bits()));
-                    assert_eq!((e.a.nom.bg, e.a.nom.ba), (e.b.nom.bg, e.b.nom.ba));
+                    assert_eq!((e.a.nom.p_m[2].to_bits(), e.a.nom.v_mps[2].to_bits()), (e.b.nom.p_m[2].to_bits(), e.b.nom.v_mps[2].to_bits()));
+                    assert_eq!((e.a.nom.bg_rads, e.a.nom.ba_mps2), (e.b.nom.bg_rads, e.b.nom.ba_mps2));
                     assert_eq!(diag(&e.a), diag(&e.b));
                 } else {
                     with_job += 1;
@@ -3322,8 +3322,8 @@ pub(crate) mod tests {
             let (mut before_min, mut worst_change) = (f64::INFINITY, 0.0f64);
             for j in 0..16 {
                 let e = edge_at(&base, &next, j);
-                let (before, after) = (tilt_err_deg(&e.nav_pre.attitude), tilt_err_deg(&e.nb.attitude));
-                let bg = e.b.nom.bg.iter().fold(0.0f32, |m, v| m.max(fabsf(*v)));
+                let (before, after) = (tilt_err_deg(&e.nav_pre.attitude_quat), tilt_err_deg(&e.nb.attitude_quat));
+                let bg = e.b.nom.bg_rads.iter().fold(0.0f32, |m, v| m.max(fabsf(*v)));
                 let bound = (f64::from(bg) * PERIOD_US as f64 * 1e-6 * 3.0_f64.sqrt()).to_degrees() + 1e-4;
                 assert!((after - before).abs() <= bound, "{aiding:?} j {j}: {before} -> {after}, bound {bound:e}");
                 assert!(before > 1.0, "the handling error is gone before the edge: {before}");
@@ -3343,7 +3343,7 @@ pub(crate) mod tests {
                 let e = edge_at(&base, &next, j);
                 let f = e.pre.arm_f.expect("a stored interval");
                 let nf = sqrtf(f[0] * f[0] + f[1] * f[1] + f[2] * f[2]);
-                assert!(nf > ACCEL_MAX_G * GRAVITY_MSS, "{aiding:?} j {j}: force {nf} is inside the window");
+                assert!(nf > ACCEL_MAX_G * GRAVITY_MPS2, "{aiding:?} j {j}: force {nf} is inside the window");
                 assert_eq!(bits(&e.a), bits(&e.b), "{aiding:?} j {j}");
                 assert_eq!(e.na, e.nb);
                 assert!(e.tilt_true);
@@ -3413,9 +3413,9 @@ pub(crate) mod tests {
             }
             seen |= nav.valid.tilt;
             assert!(nav.valid.tilt == seen && !nav.valid.heading && !nav.valid.velocity_ne && !nav.valid.position_ne);
-            let finite = nav.attitude.iter().chain(&nav.rates_rads).chain(&nav.velocity_ms).chain(&nav.position_m).all(|v| v.is_finite());
+            let finite = nav.attitude_quat.iter().chain(&nav.rates_rads).chain(&nav.velocity_mps).chain(&nav.position_m).all(|v| v.is_finite());
             let sg = nav.sigma.unwrap();
-            assert!(finite && (!nav.valid.tilt || [sg.tilt_rad, sg.heading_rad, sg.velocity_ne_ms, sg.velocity_d_ms, sg.position_ne_m, sg.position_d_m].iter().all(|v| v.is_finite())));
+            assert!(finite && (!nav.valid.tilt || [sg.tilt_rad, sg.heading_rad, sg.velocity_ne_mps, sg.velocity_d_mps, sg.position_ne_m, sg.position_d_m].iter().all(|v| v.is_finite())));
             let vert = nav.valid.velocity_d || nav.valid.position_d;
             assert_eq!(nav.valid.velocity_d, nav.valid.position_d);
             if dropped.is_none() && !vert && w.t_us() > stop_us {
@@ -3484,17 +3484,17 @@ pub(crate) mod tests {
             let (mut a, mut c) = (f.clone(), f.clone());
             a.arm_realign = true;
             c.arm_realign = false;
-            let before = tilt_err_deg(&nav.attitude);
+            let before = tilt_err_deg(&nav.attitude_quat);
             a.set_armed(false);
             c.set_armed(false);
             assert!(a.arm_f.is_none());
-            let level = Some([0.0, 0.0, -GRAVITY_MSS]);
+            let level = Some([0.0, 0.0, -GRAVITY_MPS2]);
             a.arm_f = level;
             c.arm_f = level;
             let (na, nc) = (a.update(&next[24]), c.update(&next[24]));
             assert_eq!(na, nc);
             assert_eq!(bits(&a), bits(&c));
-            let after = tilt_err_deg(&na.attitude);
+            let after = tilt_err_deg(&na.attitude_quat);
             println!("al5 {aiding:?}: tilt error {before:.4} deg before the disarm step, {after:.4} deg after");
             assert!(before > 1.0 && (after - before).abs() < 0.01);
         }
@@ -3543,7 +3543,7 @@ pub(crate) mod tests {
         let t = Tuning::DEFAULT;
         let (roll, pitch) = (35.0_f64.to_radians(), 20.0_f64.to_radians());
         let d = [-pitch.sin(), roll.sin() * pitch.cos(), roll.cos() * pitch.cos()];
-        let g = f64::from(GRAVITY_MSS);
+        let g = f64::from(GRAVITY_MPS2);
         let force = d.map(|x| (-g * x) as f32);
         for rate in [1.0f64, -1.0] {
             for aiding in [Aiding::ImuBaro, Aiding::Imu] {
@@ -3551,7 +3551,7 @@ pub(crate) mod tests {
                 let mut w = World::new(&t);
                 let sample = |w: &mut World, gyro: [f64; 3]| {
                     let mut s = w.step();
-                    s.imu1.reading.accel_ms2 = force;
+                    s.imu1.reading.accel_mps2 = force;
                     s.imu1.reading.gyro_rads = gyro.map(|x| x as f32);
                     s
                 };
@@ -3569,20 +3569,20 @@ pub(crate) mod tests {
                 }
                 let next: Vec<Sensors> = (0..80).map(|_| sample(&mut w, [0.0; 3])).collect();
                 let (mut yaw_worst, mut before_min, mut after_worst, mut ba_worst) = (0.0f64, f64::INFINITY, 0.0f64, 0.0f64);
-                let yaw0 = yaw_of(&f.nom.q);
+                let yaw0 = yaw_of(&f.nom.q_quat);
                 assert!(yaw0.abs() > 170.0_f64.to_radians() && yaw0.abs() < 178.0_f64.to_radians(), "yaw {yaw0}");
                 for j in 0..16 {
                     let e = edge_at(&f, &next, j);
-                    let (before, after) = (down_err_rad(&e.nav_pre.attitude, d), down_err_rad(&e.na.attitude, d));
-                    let dy = yaw_of(&e.na.attitude) - yaw_of(&e.pre.nom.q);
+                    let (before, after) = (down_err_rad(&e.nav_pre.attitude_quat, d), down_err_rad(&e.na.attitude_quat, d));
+                    let dy = yaw_of(&e.na.attitude_quat) - yaw_of(&e.pre.nom.q_quat);
                     assert!(e.tilt_true);
                     assert!(before > 1.0_f64.to_radians(), "j {j}: error before {before}");
-                    let ba = e.pre.nom.ba.map(f64::from);
+                    let ba = e.pre.nom.ba_mps2.map(f64::from);
                     let bound = (ba[0] * ba[0] + ba[1] * ba[1] + ba[2] * ba[2]).sqrt() / g + 1e-6;
                     assert!(after <= bound, "{aiding:?} rate {rate} j {j}: down-axis error after {after} rad, bound {bound:e}");
                     let f = e.pre.arm_f.expect("a stored interval").map(f64::from);
                     let (roll_a, pitch_a) = ((-f[1]).atan2(-f[2]), f[0].atan2(f[1].hypot(f[2])));
-                    let (r1, p1) = roll_pitch(&e.na.attitude);
+                    let (r1, p1) = roll_pitch(&e.na.attitude_quat);
                     assert!((r1 - roll_a).abs() < 1e-6 && (p1 - pitch_a).abs() < 1e-6, "j {j}: roll {r1} vs {roll_a}, pitch {p1} vs {pitch_a}");
                     ba_worst = ba_worst.max(bound - 1e-6);
                     assert!(dy.abs() < 1e-6, "{aiding:?} rate {rate} j {j}: yaw change {dy}");
@@ -3600,7 +3600,7 @@ pub(crate) mod tests {
     }
 
     fn rest_force(roll: f64, pitch: f64, off: [f32; 3]) -> [f32; 3] {
-        let g = f64::from(GRAVITY_MSS);
+        let g = f64::from(GRAVITY_MPS2);
         let f = [g * pitch.sin(), -g * pitch.cos() * roll.sin(), -g * pitch.cos() * roll.cos()];
         core::array::from_fn(|i| f[i] as f32 + off[i])
     }
@@ -3612,14 +3612,14 @@ pub(crate) mod tests {
         let (mut worst, mut exact, mut vd) = ([0.0f32; 2], true, 0.0f32);
         for _ in 0..(secs * 1e6) as u64 / PERIOD_US {
             let mut s = w.step();
-            s.imu1.reading.accel_ms2 = rest_force(tilt.0, tilt.1, off);
+            s.imu1.reading.accel_mps2 = rest_force(tilt.0, tilt.1, off);
             f.set_armed(w.t_us() as f64 * 1e-6 >= arm_s);
             let nav = f.update(&s);
             let ba = f.biases().1;
             exact &= ba[0].to_bits() == 0 && ba[1].to_bits() == 0;
             worst = [worst[0].max(fabsf(ba[0])), worst[1].max(fabsf(ba[1]))];
             if w.t_us() as f64 * 1e-6 >= 0.5 * secs {
-                vd = vd.max(fabsf(nav.velocity_ms[2]));
+                vd = vd.max(fabsf(nav.velocity_mps[2]));
             }
         }
         (f, worst, exact, vd)
@@ -3650,11 +3650,11 @@ pub(crate) mod tests {
             let (mut sq, mut n, mut vmax) = (0.0f64, 0u32, 0.0f64);
             for _ in 0..60_000_000 / PERIOD_US {
                 let mut s = w.step();
-                s.imu1.reading.accel_ms2 = rest_force(0.0, 0.0, off);
+                s.imu1.reading.accel_mps2 = rest_force(0.0, 0.0, off);
                 f.set_armed(w.t_us() >= 20_000_000);
                 let nav = f.update(&s);
                 if w.t_us() >= 30_000_000 {
-                    let e = f64::from(nav.velocity_ms[2]);
+                    let e = f64::from(nav.velocity_mps[2]);
                     sq += e * e;
                     vmax = vmax.max(e.abs());
                     n += 1;
@@ -3675,7 +3675,7 @@ pub(crate) mod tests {
     fn e1_t3_the_arming_edge_aligns_to_the_raw_horizontal_force_with_the_barometer_running() {
         let t = Tuning::DEFAULT;
         let off = [0.15f32, -0.1, 0.0];
-        let g = f64::from(GRAVITY_MSS);
+        let g = f64::from(GRAVITY_MPS2);
         let tilt = (10.0_f64.to_radians(), 20.0_f64.to_radians());
         let fixture = |masked: bool| {
             let mut f = Eskf::with_aiding(&t, Aiding::ImuBaro).unwrap();
@@ -3684,7 +3684,7 @@ pub(crate) mod tests {
             while w.t_us() < 64_000_000 {
                 let mut s = w.step();
                 let held = w.t_us() < 60_000_000;
-                s.imu1.reading.accel_ms2 = if held { rest_force(tilt.0, tilt.1, off) } else { rest_force(0.0, 0.0, off) };
+                s.imu1.reading.accel_mps2 = if held { rest_force(tilt.0, tilt.1, off) } else { rest_force(0.0, 0.0, off) };
                 if (60_000_000..60_500_000).contains(&w.t_us()) {
                     s.imu1.reading.gyro_rads = [-2.0 * tilt.0 as f32, -2.0 * tilt.1 as f32, 0.0];
                 }
@@ -3694,7 +3694,7 @@ pub(crate) mod tests {
             let next: Vec<Sensors> = (0..80)
                 .map(|_| {
                     let mut s = w.step();
-                    s.imu1.reading.accel_ms2 = rest_force(0.0, 0.0, off);
+                    s.imu1.reading.accel_mps2 = rest_force(0.0, 0.0, off);
                     s
                 })
                 .collect();
@@ -3713,19 +3713,19 @@ pub(crate) mod tests {
                 }
                 let roll = (-raw[1]).atan2(-raw[2]);
                 let pitch = raw[0].atan2(raw[1].hypot(raw[2]));
-                let (r1, p1) = roll_pitch(&e.na.attitude);
+                let (r1, p1) = roll_pitch(&e.na.attitude_quat);
                 let d = (r1 - roll).abs().max((p1 - pitch).abs());
-                let dz = f64::from(e.pre.nom.ba[2]).abs();
+                let dz = f64::from(e.pre.nom.ba_mps2[2]).abs();
                 let bound = raw[0].abs().max(raw[1].abs()) * dz / ((g - dz) * (g - dz)) + 1e-6;
                 if masked {
-                    assert_eq!((e.pre.nom.ba[0].to_bits(), e.pre.nom.ba[1].to_bits()), (0, 0));
+                    assert_eq!((e.pre.nom.ba_mps2[0].to_bits(), e.pre.nom.ba_mps2[1].to_bits()), (0, 0));
                     assert!(d <= bound, "j {j}: roll {r1} vs {roll}, pitch {p1} vs {pitch}, bound {bound:e}");
-                    let y0 = yaw_of(&e.pre.nom.q);
-                    assert!((yaw_of(&e.na.attitude) - y0).abs() < 1e-6);
+                    let y0 = yaw_of(&e.pre.nom.q_quat);
+                    assert!((yaw_of(&e.na.attitude_quat) - y0).abs() < 1e-6);
                 } else {
-                    ba_x = ba_x.max(fabsf(e.pre.nom.ba[0]));
+                    ba_x = ba_x.max(fabsf(e.pre.nom.ba_mps2[0]));
                     assert!(d > 100.0 * bound, "j {j}: the mask-off tilt differs by only {d:e}, bound {bound:e}");
-                    let (ba, ratio) = (f64::from(e.pre.nom.ba[0]), (p1 - pitch).abs() * g);
+                    let (ba, ratio) = (f64::from(e.pre.nom.ba_mps2[0]), (p1 - pitch).abs() * g);
                     assert!((ratio - ba.abs()).abs() <= 0.05 * ba.abs() + bound * g, "j {j}: pitch departure * g {ratio:e}, |b_a,x| {}", ba.abs());
                 }
                 worst = worst.max(d);
@@ -3743,13 +3743,13 @@ pub(crate) mod tests {
         let (f, _, _, _) = held_tilted(&t, (0.2, 0.3), [0.15, -0.1, 0.1], 20.0, 5.0, true);
         let r = t.nav_baro_sigma_m * t.nav_baro_sigma_m;
         let s = f.p[POS + 2][POS + 2] + r;
-        let innov = 1.001 * t.nav_gate_sigma * sqrtf(s);
+        let innov = 1.001 * t.nav_gate_sigma_ratio * sqrtf(s);
         let (mut a, before) = (f.clone(), bits(&f));
         assert_eq!(a.fuse_baro_masked(innov, r), (false, s));
         assert_eq!(bits(&a), before);
         assert_eq!(a.fuse_baro_masked(-innov, r), (false, s));
         assert_eq!(bits(&a), before);
-        assert!(a.fuse_baro_masked(0.999 * t.nav_gate_sigma * sqrtf(s), r).0, "just inside the gate was rejected");
+        assert!(a.fuse_baro_masked(0.999 * t.nav_gate_sigma_ratio * sqrtf(s), r).0, "just inside the gate was rejected");
         let mut u = f.clone();
         assert!(!u.fuse_unit(POS + 2, innov, r).0 && bits(&u) == before);
         let mut f = Eskf::with_aiding(&t, Aiding::ImuBaro).unwrap();
@@ -3757,7 +3757,7 @@ pub(crate) mod tests {
         let (mut last_aid, mut reset_at) = (0u64, None);
         for _ in 0..40_000_000 / PERIOD_US {
             let mut s = w.step();
-            s.imu1.reading.accel_ms2 = rest_force(0.2, 0.3, [0.0; 3]);
+            s.imu1.reading.accel_mps2 = rest_force(0.2, 0.3, [0.0; 3]);
             if w.t_us() >= 20_000_000 {
                 if let Some(b) = s.baro.as_mut() {
                     b.reading.pressure_pa = pressure_at(100.0);
@@ -3785,9 +3785,9 @@ pub(crate) mod tests {
             w.yaw_rate = 0.3 * ((phase % 3) as f64 - 1.0);
             let mut s = w.step();
             let tilt = (0.3 * (sec * 0.7).sin(), 0.4 * (sec * 0.45).cos());
-            s.imu1.reading.accel_ms2 = {
+            s.imu1.reading.accel_mps2 = {
                 let a = rest_force(tilt.0, tilt.1, [0.15, -0.1, 0.1]);
-                [a[0] + 0.2 * s.imu1.reading.accel_ms2[0], a[1] + 0.2 * s.imu1.reading.accel_ms2[1], a[2] + 0.2 * (s.imu1.reading.accel_ms2[2] + GRAVITY_MSS)]
+                [a[0] + 0.2 * s.imu1.reading.accel_mps2[0], a[1] + 0.2 * s.imu1.reading.accel_mps2[1], a[2] + 0.2 * (s.imu1.reading.accel_mps2[2] + GRAVITY_MPS2)]
             };
             s.imu1.reading.gyro_rads = [(0.2 * (sec * 1.3).sin()) as f32, (0.15 * (sec * 0.9).cos()) as f32, s.imu1.reading.gyro_rads[2]];
             if (60.0..75.0).contains(&sec) {
@@ -3852,12 +3852,12 @@ pub(crate) mod tests {
             }
         }
         let dz = kg[ACCEL_BIAS + 2] * f64::from(innov);
-        let moved = f64::from(g.nom.ba[2] - f.nom.ba[2]);
+        let moved = f64::from(g.nom.ba_mps2[2] - f.nom.ba_mps2[2]);
         println!("e1 t5: worst |P - reference| / sqrt(P_ii P_jj) {worst:e}; b_a,z step {moved:e} vs reference {dz:e}; unmasked K of b_a,x {:e}", p[ACCEL_BIAS][k] / s);
         assert!(worst < 1e-5, "{worst:e}");
         assert!(p[ACCEL_BIAS][k].abs() > 0.0 && p[ACCEL_BIAS + 1][k].abs() > 0.0, "the masked entries were already 0");
-        assert_eq!((g.nom.ba[0].to_bits(), g.nom.ba[1].to_bits()), (f.nom.ba[0].to_bits(), f.nom.ba[1].to_bits()));
-        assert!((moved - dz).abs() <= 4.0 * f64::from(f32::EPSILON) * f64::from(g.nom.ba[2].abs()) + 1e-6 * dz.abs(), "{moved:e} vs {dz:e}");
+        assert_eq!((g.nom.ba_mps2[0].to_bits(), g.nom.ba_mps2[1].to_bits()), (f.nom.ba_mps2[0].to_bits(), f.nom.ba_mps2[1].to_bits()));
+        assert!((moved - dz).abs() <= 4.0 * f64::from(f32::EPSILON) * f64::from(g.nom.ba_mps2[2].abs()) + 1e-6 * dz.abs(), "{moved:e} vs {dz:e}");
     }
 
     #[test]
@@ -3895,9 +3895,9 @@ pub(crate) mod tests {
         w.yaw_rate = 0.3 * ((phase % 3) as f64 - 1.0);
         let mut s = w.step();
         let tilt = (0.3 * (sec * 0.7).sin(), 0.4 * (sec * 0.45).cos());
-        s.imu1.reading.accel_ms2 = {
+        s.imu1.reading.accel_mps2 = {
             let a = rest_force(tilt.0, tilt.1, [0.15, -0.1, 0.1]);
-            [a[0] + 0.2 * s.imu1.reading.accel_ms2[0], a[1] + 0.2 * s.imu1.reading.accel_ms2[1], a[2] + 0.2 * (s.imu1.reading.accel_ms2[2] + GRAVITY_MSS)]
+            [a[0] + 0.2 * s.imu1.reading.accel_mps2[0], a[1] + 0.2 * s.imu1.reading.accel_mps2[1], a[2] + 0.2 * (s.imu1.reading.accel_mps2[2] + GRAVITY_MPS2)]
         };
         s.imu1.reading.gyro_rads = [(0.2 * (sec * 1.3).sin()) as f32, (0.15 * (sec * 0.9).cos()) as f32, s.imu1.reading.gyro_rads[2]];
         s
@@ -3928,34 +3928,34 @@ pub(crate) mod tests {
         }
         let r = f.t.nav_baro_sigma_m * f.t.nav_baro_sigma_m;
         let innov = 0.3f32;
-        assert!(innov * innov <= f.t.nav_gate_sigma * f.t.nav_gate_sigma * (f.p[d][d] + r), "the innovation is outside the gate");
+        assert!(innov * innov <= f.t.nav_gate_sigma_ratio * f.t.nav_gate_sigma_ratio * (f.p[d][d] + r), "the innovation is outside the gate");
         let mut a = f.clone();
         assert!(a.fuse_baro_masked(innov, r).0, "the fusion was not accepted");
-        let q_bits = |e: &Eskf| e.nom.q.map(f32::to_bits);
+        let q_bits = |e: &Eskf| e.nom.q_quat.map(f32::to_bits);
         assert_eq!(q_bits(&a), q_bits(&f), "attitude");
-        assert_eq!(a.nom.bg.map(f32::to_bits), f.nom.bg.map(f32::to_bits), "gyro bias");
-        assert_eq!([a.nom.v[0].to_bits(), a.nom.v[1].to_bits()], [f.nom.v[0].to_bits(), f.nom.v[1].to_bits()], "v_N, v_E");
-        assert_eq!([a.nom.p[0].to_bits(), a.nom.p[1].to_bits()], [f.nom.p[0].to_bits(), f.nom.p[1].to_bits()], "p_N, p_E");
-        assert_eq!([a.nom.ba[0].to_bits(), a.nom.ba[1].to_bits()], [f.nom.ba[0].to_bits(), f.nom.ba[1].to_bits()], "b_a,x, b_a,y");
+        assert_eq!(a.nom.bg_rads.map(f32::to_bits), f.nom.bg_rads.map(f32::to_bits), "gyro bias");
+        assert_eq!([a.nom.v_mps[0].to_bits(), a.nom.v_mps[1].to_bits()], [f.nom.v_mps[0].to_bits(), f.nom.v_mps[1].to_bits()], "v_N, v_E");
+        assert_eq!([a.nom.p_m[0].to_bits(), a.nom.p_m[1].to_bits()], [f.nom.p_m[0].to_bits(), f.nom.p_m[1].to_bits()], "p_N, p_E");
+        assert_eq!([a.nom.ba_mps2[0].to_bits(), a.nom.ba_mps2[1].to_bits()], [f.nom.ba_mps2[0].to_bits(), f.nom.ba_mps2[1].to_bits()], "b_a,x, b_a,y");
         for i in (0..N).filter(|&i| outside(i)) {
             for j in (0..N).filter(|&j| outside(j)) {
                 assert_eq!(a.p[i][j].to_bits(), f.p[i][j].to_bits(), "P[{i}][{j}]");
             }
         }
-        let moved = [a.nom.p[2] != f.nom.p[2], a.nom.v[2] != f.nom.v[2], a.nom.ba[2] != f.nom.ba[2]];
+        let moved = [a.nom.p_m[2] != f.nom.p_m[2], a.nom.v_mps[2] != f.nom.v_mps[2], a.nom.ba_mps2[2] != f.nom.ba_mps2[2]];
         assert!(moved.iter().all(|m| *m), "D, v_D, b_a,z moved: {moved:?}");
         let inside_changed = (0..N).filter(|&i| !outside(i)).any(|i| (0..N).any(|j| a.p[i][j].to_bits() != f.p[i][j].to_bits()));
         assert!(inside_changed, "P did not change inside the vertical rows");
         let mut c = f.clone();
         c.baro_full_gain = true;
         assert!(c.fuse_baro_masked(innov, r).0);
-        let dq = (0..4).fold(0.0f32, |m, i| m.max(fabsf(c.nom.q[i] - f.nom.q[i])));
-        let tol_q = 100.0 * f32::EPSILON * f.nom.q.iter().fold(0.0f32, |m, v| m.max(fabsf(*v)));
-        let dbg = (0..3).fold(0.0f32, |m, i| m.max(fabsf(c.nom.bg[i] - f.nom.bg[i])));
-        let tol_bg = 100.0 * f32::EPSILON * f.nom.bg.iter().fold(0.0f32, |m, v| m.max(fabsf(*v)));
+        let dq = (0..4).fold(0.0f32, |m, i| m.max(fabsf(c.nom.q_quat[i] - f.nom.q_quat[i])));
+        let tol_q = 100.0 * f32::EPSILON * f.nom.q_quat.iter().fold(0.0f32, |m, v| m.max(fabsf(*v)));
+        let dbg = (0..3).fold(0.0f32, |m, i| m.max(fabsf(c.nom.bg_rads[i] - f.nom.bg_rads[i])));
+        let tol_bg = 100.0 * f32::EPSILON * f.nom.bg_rads.iter().fold(0.0f32, |m, v| m.max(fabsf(*v)));
         println!(
             "h t1: masked: D {:e} -> {:e}, vD {:e} -> {:e}, ba_z {:e} -> {:e}, attitude/bg/vNE/pNE/ba_xy bit-identical; full gain: max |dq| {dq:e} (tolerance {tol_q:e}), max |dbg| {dbg:e} rad/s (tolerance {tol_bg:e}), dv_N {:e}",
-            f.nom.p[2], a.nom.p[2], f.nom.v[2], a.nom.v[2], f.nom.ba[2], a.nom.ba[2], c.nom.v[0] - f.nom.v[0]
+            f.nom.p_m[2], a.nom.p_m[2], f.nom.v_mps[2], a.nom.v_mps[2], f.nom.ba_mps2[2], a.nom.ba_mps2[2], c.nom.v_mps[0] - f.nom.v_mps[0]
         );
         assert!(dq > tol_q && dbg > tol_bg, "the control did not move: {dq:e} vs {tol_q:e}, {dbg:e} vs {tol_bg:e}");
     }
@@ -4020,11 +4020,11 @@ pub(crate) mod tests {
             let (mut sq, mut n, mut vmax) = (0.0f64, 0u32, 0.0f64);
             for _ in 0..60_000_000 / PERIOD_US {
                 let mut s = w.step();
-                s.imu1.reading.accel_ms2 = rest_force(tilt.0, tilt.1, off);
+                s.imu1.reading.accel_mps2 = rest_force(tilt.0, tilt.1, off);
                 f.set_armed(w.t_us() >= 20_000_000);
                 let nav = f.update(&s);
                 if w.t_us() >= 30_000_000 {
-                    let e = f64::from(nav.velocity_ms[2]);
+                    let e = f64::from(nav.velocity_mps[2]);
                     sq += e * e;
                     vmax = vmax.max(e.abs());
                     n += 1;
@@ -4056,7 +4056,7 @@ pub(crate) mod tests {
                 let armed = w.t_us() >= 4_000_000;
                 f.set_armed(armed);
                 m.set_armed(armed);
-                f.nom.bg[2] = 0.05;
+                f.nom.bg_rads[2] = 0.05;
                 let (nf, nm) = (f.update(&s), m.update(&s));
                 let checked = aligned;
                 aligned = nf.valid.tilt;
@@ -4102,7 +4102,7 @@ pub(crate) mod tests {
         while w.t_us() < secs * 1_000_000 {
             let mut s = w.step();
             match out.len() {
-                20_000 => s.imu1.reading.accel_ms2[1] = f32::NAN,
+                20_000 => s.imu1.reading.accel_mps2[1] = f32::NAN,
                 24_000 => s.imu1.t_us = out.last().unwrap().imu1.t_us,
                 30_000 => {
                     for _ in 0..15 {
@@ -4119,17 +4119,17 @@ pub(crate) mod tests {
 
     fn g1_finite(s: &Sensors) -> bool {
         let r = &s.imu1.reading;
-        r.gyro_rads.iter().chain(&r.accel_ms2).all(|v| v.is_finite())
+        r.gyro_rads.iter().chain(&r.accel_mps2).all(|v| v.is_finite())
     }
 
     fn g1_nav_bits(n: &NavState) -> Vec<u32> {
-        let mut v: Vec<u32> = n.attitude.iter().chain(&n.rates_rads).chain(&n.velocity_ms).chain(&n.position_m).map(|x| x.to_bits()).collect();
+        let mut v: Vec<u32> = n.attitude_quat.iter().chain(&n.rates_rads).chain(&n.velocity_mps).chain(&n.position_m).map(|x| x.to_bits()).collect();
         v.push(n.t_us as u32);
         v.push((n.t_us >> 32) as u32);
         let f = n.valid;
         v.extend([f.tilt, f.heading, f.rates, f.velocity_ne, f.velocity_d, f.position_ne, f.position_d].map(u32::from));
         match n.sigma {
-            Some(s) => v.extend([s.tilt_rad, s.heading_rad, s.velocity_ne_ms, s.velocity_d_ms, s.position_ne_m, s.position_d_m].map(f32::to_bits)),
+            Some(s) => v.extend([s.tilt_rad, s.heading_rad, s.velocity_ne_mps, s.velocity_d_mps, s.position_ne_m, s.position_d_m].map(f32::to_bits)),
             None => v.push(u32::MAX),
         }
         v
@@ -4138,10 +4138,10 @@ pub(crate) mod tests {
     fn g1_bits<const R: usize>(e: &EskfN<R>) -> Vec<u32> {
         let n = &e.nom;
         let (bg, ba) = e.biases();
-        let mut v: Vec<u32> = n.q.iter().chain(&n.v).chain(&n.p).chain(&n.bg).chain(&n.ba).chain(&n.dvel).chain(&e.hold_ne).chain(&e.rates_lpf).chain(&bg).chain(&ba).map(|x| x.to_bits()).collect();
+        let mut v: Vec<u32> = n.q_quat.iter().chain(&n.v_mps).chain(&n.p_m).chain(&n.bg_rads).chain(&n.ba_mps2).chain(&n.dvel_mps).chain(&e.hold_ne).chain(&e.rates_lpf).chain(&bg).chain(&ba).map(|x| x.to_bits()).collect();
         v.extend(e.p.iter().flatten().map(|x| x.to_bits()));
         v.extend(e.sigmas().map(f32::to_bits));
-        v.push(n.dt_sum.to_bits());
+        v.push(n.dt_sum_s.to_bits());
         v
     }
 
@@ -4226,7 +4226,7 @@ pub(crate) mod tests {
             f.set_armed(armed(s));
             if k == k0 {
                 assert_eq!(f.stats().reinits, 0);
-                f.nom.bg[0] = f32::NAN;
+                f.nom.bg_rads[0] = f32::NAN;
             }
             let (resets, reinits) = (f.stats().gps_resets, f.stats().reinits);
             f.update(s);
@@ -4257,7 +4257,7 @@ pub(crate) mod tests {
             if ring.len() == R {
                 order.push(ring.pop_front().unwrap());
             }
-            ring.push_back(ImuEntry { t_us: now, gyro: r.gyro_rads, accel: r.accel_ms2 });
+            ring.push_back(ImuEntry { t_us: now, gyro: r.gyro_rads, accel: r.accel_mps2 });
         }
         while let Some(e) = ring.front().copied() {
             if e.t_us.saturating_add(pre.delay_us()) > now {
@@ -4276,11 +4276,11 @@ pub(crate) mod tests {
             if pre.tilt_aligned {
                 n0::nominal_step(&mut nom, &e.gyro, &e.accel, dt_us as f32 * 1e-6);
                 if Some(e.t_us) == req {
-                    snap = Some((e.t_us, nom.q, nom.v, nom.p));
+                    snap = Some((e.t_us, nom.q_quat, nom.v_mps, nom.p_m));
                 }
             }
         }
-        ((nom.q, nom.v, nom.p), snap, order.len())
+        ((nom.q_quat, nom.v_mps, nom.p_m), snap, order.len())
     }
 
     fn g1_snap_bits(s: Option<(u64, [f32; 4], [f32; 3], [f32; 3])>) -> Option<(u64, Vec<u32>)> {
@@ -4370,36 +4370,36 @@ pub(crate) mod tests {
                 fusion_steps += usize::from(fused > 0);
                 continue;
             };
-            let pred = normalized(qmul(&r.dq, &before.0));
+            let pred = normalized(qmul(&r.dq_quat, &before.0));
             for i in 0..4 {
                 assert!(fabsf(pred[i] - after.0[i]) <= 2e-6, "step {k}: q {pred:?} against {:?}", after.0);
             }
-            assert!(fabsf(r.dq.iter().map(|x| x * x).sum::<f32>() - 1.0) <= 2e-6);
+            assert!(fabsf(r.dq_quat.iter().map(|x| x * x).sum::<f32>() - 1.0) <= 2e-6);
             for i in 0..3 {
-                for (b, a, dx) in [(before.1[i], after.1[i], r.dv[i]), (before.2[i], after.2[i], r.dp[i])] {
+                for (b, a, dx) in [(before.1[i], after.1[i], r.dv_mps[i]), (before.2[i], after.2[i], r.dp_m[i])] {
                     assert!(fabsf(a - (b + dx)) <= 8.0 * f32::EPSILON * fabsf(a).max(fabsf(b)).max(1.0), "step {k}: axis {i}: {b} + {dx} against {a}");
                 }
             }
             let kind = if yaw > 0 {
-                assert!(fabsf(r.dq[1]) <= 1e-6 && fabsf(r.dq[2]) <= 1e-6, "step {k}: yaw dq {:?}", r.dq);
-                assert!(r.dq[3] != 0.0 && r.dv == [0.0; 3] && r.dp == [0.0; 3], "step {k}: {r:?}");
+                assert!(fabsf(r.dq_quat[1]) <= 1e-6 && fabsf(r.dq_quat[2]) <= 1e-6, "step {k}: yaw dq {:?}", r.dq_quat);
+                assert!(r.dq_quat[3] != 0.0 && r.dv_mps == [0.0; 3] && r.dp_m == [0.0; 3], "step {k}: {r:?}");
                 0
             } else if gps > 0 {
-                assert!(fabsf(r.dq[1]) + fabsf(r.dq[2]) + fabsf(r.dq[3]) <= 3e-6, "step {k}: GPS reset moved the attitude {:?}", r.dq);
-                assert!(r.dp[2] == 0.0 && r.dv[2] == 0.0, "step {k}: {r:?}");
+                assert!(fabsf(r.dq_quat[1]) + fabsf(r.dq_quat[2]) + fabsf(r.dq_quat[3]) <= 3e-6, "step {k}: GPS reset moved the attitude {:?}", r.dq_quat);
+                assert!(r.dp_m[2] == 0.0 && r.dv_mps[2] == 0.0, "step {k}: {r:?}");
                 1
             } else if height > 0 {
-                assert!(fabsf(r.dq[1]) + fabsf(r.dq[2]) + fabsf(r.dq[3]) <= 3e-6 && r.dp[0] == 0.0 && r.dp[1] == 0.0 && r.dv[0] == 0.0 && r.dv[1] == 0.0, "step {k}: {r:?}");
-                assert!(r.dp[2] != 0.0, "step {k}: a height reset that moved nothing");
+                assert!(fabsf(r.dq_quat[1]) + fabsf(r.dq_quat[2]) + fabsf(r.dq_quat[3]) <= 3e-6 && r.dp_m[0] == 0.0 && r.dp_m[1] == 0.0 && r.dv_mps[0] == 0.0 && r.dv_mps[1] == 0.0, "step {k}: {r:?}");
+                assert!(r.dp_m[2] != 0.0, "step {k}: a height reset that moved nothing");
                 if !pre.armed {
                     assert!(after.1[2] == 0.0, "step {k}: v_D {} after a disarmed height reset", after.1[2]);
                 } else if pre.armed {
-                    assert!(r.dv[2] == 0.0, "step {k}: {r:?}");
+                    assert!(r.dv_mps[2] == 0.0, "step {k}: {r:?}");
                 }
                 2
             } else {
-                assert!(r.dq[0] < 0.9999 || r.dq[0] > 1.0001 || fabsf(r.dq[1]) + fabsf(r.dq[2]) > 1e-4, "step {k}: the realignment moved no tilt {:?}", r.dq);
-                assert!(after.1[0] == 0.0 && after.1[1] == 0.0 && r.dv[2] == 0.0 && r.dp == [0.0; 3], "step {k}: {r:?}");
+                assert!(r.dq_quat[0] < 0.9999 || r.dq_quat[0] > 1.0001 || fabsf(r.dq_quat[1]) + fabsf(r.dq_quat[2]) > 1e-4, "step {k}: the realignment moved no tilt {:?}", r.dq_quat);
+                assert!(after.1[0] == 0.0 && after.1[1] == 0.0 && r.dv_mps[2] == 0.0 && r.dp_m == [0.0; 3], "step {k}: {r:?}");
                 3
             };
             kinds[kind].push(k);
@@ -4477,7 +4477,7 @@ pub(crate) mod tests {
         let poke = stream.iter().position(|s| s.imu1.t_us >= 14_900_000).unwrap();
         let (kinds, _) = g1_run_resets(&mut f, &stream, |_| false, |k, f| {
             if k == poke {
-                f.nom.v[2] = 1.5;
+                f.nom.v_mps[2] = 1.5;
             }
         });
         println!("g1-e disarmed ImuBaro: height resets at {:?}", kinds[2]);
@@ -4516,39 +4516,39 @@ pub(crate) mod tests {
         for j in (ATT..ATT + 3).chain(VEL..VEL + 2).chain(GYRO_BIAS..GYRO_BIAS + 3) {
             assert!(f.p[vd][j] != 0.0 && f.p[vd][j].is_finite(), "P[{vd}][{j}] = {}", f.p[vd][j]);
         }
-        let r = t.nav_gps_vd_sigma_ms * t.nav_gps_vd_sigma_ms;
+        let r = t.nav_gps_vd_sigma_mps * t.nav_gps_vd_sigma_mps;
         let innov = 0.3f32;
-        assert!(innov * innov <= t.nav_gate_sigma * t.nav_gate_sigma * (f.p[vd][vd] + r), "the innovation is outside the gate");
-        let job = |e: &Eskf| (e.nom.v[2] + innov, e.vd_s);
+        assert!(innov * innov <= t.nav_gate_sigma_ratio * t.nav_gate_sigma_ratio * (f.p[vd][vd] + r), "the innovation is outside the gate");
+        let job = |e: &Eskf| (e.nom.v_mps[2] + innov, e.vd_s);
         let mut a = f.clone();
         a.events = [None; EVENTS];
         a.vd_job(job(&f));
         let ev = vd_events(&a);
-        assert!(ev.len() == 1 && ev[0].ok == code::FUSED && fabsf(ev[0].inn - innov) < 1e-5, "{ev:?}");
-        assert_eq!(a.nom.q.map(f32::to_bits), f.nom.q.map(f32::to_bits), "attitude");
-        assert_eq!(a.nom.bg.map(f32::to_bits), f.nom.bg.map(f32::to_bits), "gyro bias");
-        assert_eq!([a.nom.v[0].to_bits(), a.nom.v[1].to_bits()], [f.nom.v[0].to_bits(), f.nom.v[1].to_bits()], "v_N, v_E");
-        assert_eq!([a.nom.p[0].to_bits(), a.nom.p[1].to_bits()], [f.nom.p[0].to_bits(), f.nom.p[1].to_bits()], "p_N, p_E");
-        assert_eq!([a.nom.ba[0].to_bits(), a.nom.ba[1].to_bits()], [f.nom.ba[0].to_bits(), f.nom.ba[1].to_bits()], "b_a,x, b_a,y");
+        assert!(ev.len() == 1 && ev[0].ok == code::FUSED && fabsf(ev[0].inn_meas - innov) < 1e-5, "{ev:?}");
+        assert_eq!(a.nom.q_quat.map(f32::to_bits), f.nom.q_quat.map(f32::to_bits), "attitude");
+        assert_eq!(a.nom.bg_rads.map(f32::to_bits), f.nom.bg_rads.map(f32::to_bits), "gyro bias");
+        assert_eq!([a.nom.v_mps[0].to_bits(), a.nom.v_mps[1].to_bits()], [f.nom.v_mps[0].to_bits(), f.nom.v_mps[1].to_bits()], "v_N, v_E");
+        assert_eq!([a.nom.p_m[0].to_bits(), a.nom.p_m[1].to_bits()], [f.nom.p_m[0].to_bits(), f.nom.p_m[1].to_bits()], "p_N, p_E");
+        assert_eq!([a.nom.ba_mps2[0].to_bits(), a.nom.ba_mps2[1].to_bits()], [f.nom.ba_mps2[0].to_bits(), f.nom.ba_mps2[1].to_bits()], "b_a,x, b_a,y");
         for i in (0..N).filter(|&i| outside(i)) {
             for j in (0..N).filter(|&j| outside(j)) {
                 assert_eq!(a.p[i][j].to_bits(), f.p[i][j].to_bits(), "P[{i}][{j}]");
             }
         }
-        let moved = [a.nom.p[2] != f.nom.p[2], a.nom.v[2] != f.nom.v[2], a.nom.ba[2] != f.nom.ba[2]];
+        let moved = [a.nom.p_m[2] != f.nom.p_m[2], a.nom.v_mps[2] != f.nom.v_mps[2], a.nom.ba_mps2[2] != f.nom.ba_mps2[2]];
         assert!(moved.iter().all(|m| *m), "D, v_D, b_a,z moved: {moved:?}");
         let sym = (0..N).all(|i| (0..N).all(|j| a.p[i][j].to_bits() == a.p[j][i].to_bits())) && (0..N).all(|i| a.p[i][i] >= 0.0);
         assert!(sym && a.finite());
         let mut c = f.clone();
         c.baro_full_gain = true;
         c.vd_job(job(&f));
-        let dq = (0..4).fold(0.0f32, |m, i| m.max(fabsf(c.nom.q[i] - f.nom.q[i])));
-        let tol_q = 100.0 * f32::EPSILON * f.nom.q.iter().fold(0.0f32, |m, v| m.max(fabsf(*v)));
-        let dbg = (0..3).fold(0.0f32, |m, i| m.max(fabsf(c.nom.bg[i] - f.nom.bg[i])));
-        let tol_bg = 100.0 * f32::EPSILON * f.nom.bg.iter().fold(0.0f32, |m, v| m.max(fabsf(*v)));
+        let dq = (0..4).fold(0.0f32, |m, i| m.max(fabsf(c.nom.q_quat[i] - f.nom.q_quat[i])));
+        let tol_q = 100.0 * f32::EPSILON * f.nom.q_quat.iter().fold(0.0f32, |m, v| m.max(fabsf(*v)));
+        let dbg = (0..3).fold(0.0f32, |m, i| m.max(fabsf(c.nom.bg_rads[i] - f.nom.bg_rads[i])));
+        let tol_bg = 100.0 * f32::EPSILON * f.nom.bg_rads.iter().fold(0.0f32, |m, v| m.max(fabsf(*v)));
         println!(
             "v1: masked: D {:e} -> {:e}, vD {:e} -> {:e}, ba_z {:e} -> {:e}, the rest bit-identical; full gain (control): max |dq| {dq:e} (tolerance {tol_q:e}), max |dbg| {dbg:e} (tolerance {tol_bg:e})",
-            f.nom.p[2], a.nom.p[2], f.nom.v[2], a.nom.v[2], f.nom.ba[2], a.nom.ba[2]
+            f.nom.p_m[2], a.nom.p_m[2], f.nom.v_mps[2], a.nom.v_mps[2], f.nom.ba_mps2[2], a.nom.ba_mps2[2]
         );
         assert!(dq > tol_q && dbg > tol_bg, "the control did not move: {dq:e} vs {tol_q:e}, {dbg:e} vs {tol_bg:e}");
     }
@@ -4651,7 +4651,7 @@ pub(crate) mod tests {
                 for e in vd_events(&f).iter().filter(|e| e.ok == code::FUSED) {
                     if w.t_us() >= 15_000_000 {
                         let a = w.a[2];
-                        sxy += a * f64::from(e.inn);
+                        sxy += a * f64::from(e.inn_meas);
                         sxx += a * a;
                         n += 1;
                     }
@@ -4700,7 +4700,7 @@ pub(crate) mod tests {
                     bad += usize::from(nav.valid.velocity_d || nav.valid.position_d);
                     fused_dropped += f.stats().gps_vd_fused - fused;
                 }
-                vert.push((nav.position_m[2], nav.velocity_ms[2]));
+                vert.push((nav.position_m[2], nav.velocity_mps[2]));
             }
             (last_aid.unwrap(), drop.expect("the flags never dropped"), bad, fused_dropped, vert)
         };
@@ -4720,19 +4720,19 @@ pub(crate) mod tests {
         let mut w = World::new(&t);
         w.gps_vel = true;
         run(&mut f, &mut w, 20.0, |s| s >= 5.0, |_, _, _| {});
-        let r = t.nav_gps_vd_sigma_ms * t.nav_gps_vd_sigma_ms;
+        let r = t.nav_gps_vd_sigma_mps * t.nav_gps_vd_sigma_mps;
         let s = f.p[VEL + 2][VEL + 2] + r;
-        let edge = t.nav_gate_sigma * sqrtf(s);
+        let edge = t.nav_gate_sigma_ratio * sqrtf(s);
         let (before, gated) = (bits(&f), f.stats().gps_vd_gated);
         for sign in [1.0f32, -1.0] {
             let mut a = f.clone();
             a.events = [None; EVENTS];
-            a.vd_job((a.nom.v[2] + sign * 1.001 * edge, a.vd_s));
+            a.vd_job((a.nom.v_mps[2] + sign * 1.001 * edge, a.vd_s));
             assert_eq!(bits(&a), before);
             assert_eq!((a.stats().gps_vd_gated, vd_events(&a)[0].ok), (gated + 1, code::GATED));
         }
         let mut a = f.clone();
-        a.vd_job((a.nom.v[2] + 0.999 * edge, a.vd_s));
+        a.vd_job((a.nom.v_mps[2] + 0.999 * edge, a.vd_s));
         assert!(bits(&a) != before && a.stats().gps_vd_fused == f.stats().gps_vd_fused + 1, "just inside the gate was rejected");
         let run = |bias: f64| {
             let (mut on, mut off) = (Eskf::with_gps_vd(&t).unwrap(), Eskf::with_aiding(&t, Aiding::ImuBaro).unwrap());
@@ -4755,7 +4755,7 @@ pub(crate) mod tests {
                 off.set_armed(ts >= 5.0);
                 let (aid, reinit, resets) = (on.last_baro_aid_us, on.baro_reinit, on.stats().height_resets);
                 let (a, b) = (on.update(&s), off.update(&s));
-                worst = worst.max(fabsf(a.position_m[2] - b.position_m[2])).max(fabsf(a.velocity_ms[2] - b.velocity_ms[2]));
+                worst = worst.max(fabsf(a.position_m[2] - b.position_m[2])).max(fabsf(a.velocity_mps[2] - b.velocity_mps[2]));
                 bad += usize::from((a.valid.velocity_d, a.valid.position_d) != (b.valid.velocity_d, b.valid.position_d));
                 if vd_events(&on).iter().any(|e| e.ok != code::SCREENED) {
                     bad += usize::from(on.last_reset().is_some() || on.last_baro_aid_us != aid || on.baro_reinit != reinit || on.stats().height_resets != resets);
@@ -4945,7 +4945,7 @@ pub(crate) mod tests {
         let run = |old: bool| {
             let (mut f, mut w) = vd_warm(&t, 20, old);
             f.vd_no_finite_check = old;
-            f.nom.v[2] = f32::NAN;
+            f.nom.v_mps[2] = f32::NAN;
             let fused = f.stats().gps_vd_fused;
             while w.t_us() < 40_000_000 {
                 let s = w.step();

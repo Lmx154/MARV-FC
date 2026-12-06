@@ -1,4 +1,4 @@
-use fw_core::calib::{ACCEL_OFFSET_MAX_MSS, GYRO_FULL_SCALE_RADS, IMUS};
+use fw_core::calib::{ACCEL_OFFSET_MAX_MPS2, GYRO_FULL_SCALE_RADS, IMUS};
 use fw_core::params::{Apply, ParamDef};
 use fw_core::rotation::{self, Rotation};
 use mavlink_device::marv::MarvDevice;
@@ -45,8 +45,8 @@ const fn acc(name: &'static str, device: u8) -> ParamDef {
         name,
         device,
         0.0,
-        -ACCEL_OFFSET_MAX_MSS,
-        ACCEL_OFFSET_MAX_MSS,
+        -ACCEL_OFFSET_MAX_MPS2,
+        ACCEL_OFFSET_MAX_MPS2,
         Apply::Live,
     )
     .with_calibration()

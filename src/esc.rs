@@ -41,7 +41,7 @@ const READ_ATTEMPTS: u32 = 64;
 const DEFAULT_POLES: i32 = fw_flight::step::NOTCH_POLES_DEFAULT;
 
 const _: () = assert!(
-    fw_core::admission::LEVELS_PER_PERCENT * 100.0 == dshot::Throttle::MAX_LEVEL as f32
+    fw_core::admission::LEVELS_COUNT_PER_PCT * 100.0 == dshot::Throttle::MAX_LEVEL as f32
         && fw_core::esc::TEST_CAP >= dshot::Throttle::MIN_LEVEL
         && fw_core::esc::TEST_CAP <= dshot::Throttle::MAX_LEVEL
 );

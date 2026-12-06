@@ -12,20 +12,20 @@ pub fn usable(f1_hz: Option<f32>) -> Option<f32> {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Coef {
-    pub(crate) b0: f32,
-    pub(crate) b1: f32,
-    pub(crate) a2: f32,
-    pub(crate) w: f32,
+    pub(crate) b0_norm: f32,
+    pub(crate) b1_norm: f32,
+    pub(crate) a2_norm: f32,
+    pub(crate) w_frac: f32,
 }
 
 pub(crate) fn coef(sin_w: f32, cos_w: f32, q: f32, w: f32) -> Coef {
     let alpha = sin_w / (2.0 * q);
     let inv = 1.0 / (1.0 + alpha);
     Coef {
-        b0: inv,
-        b1: -2.0 * cos_w * inv,
-        a2: (1.0 - alpha) * inv,
-        w,
+        b0_norm: inv,
+        b1_norm: -2.0 * cos_w * inv,
+        a2_norm: (1.0 - alpha) * inv,
+        w_frac: w,
     }
 }
 
@@ -82,13 +82,13 @@ impl Bank {
                         y2: v,
                     };
                 }
-                let y = c.b0 * v + c.b1 * d.x1 + c.b0 * d.x2 - c.b1 * d.y1 - c.a2 * d.y2;
+                let y = c.b0_norm * v + c.b1_norm * d.x1 + c.b0_norm * d.x2 - c.b1_norm * d.y1 - c.a2_norm * d.y2;
                 d.x2 = d.x1;
                 d.x1 = v;
                 d.y2 = d.y1;
                 d.y1 = y;
-                if c.w > 0.0 {
-                    v += c.w * (y - v);
+                if c.w_frac > 0.0 {
+                    v += c.w_frac * (y - v);
                 }
             }
         }
@@ -114,12 +114,12 @@ pub struct Notch {
 impl Notch {
     pub fn new(tuning: &Tuning, fs_hz: f32) -> Self {
         let rad_per_hz = core::f32::consts::TAU / fs_hz;
-        let max_hz = tuning.notch_max_fs * fs_hz;
+        let max_hz = tuning.notch_max_fs_frac * fs_hz;
         let trig = |hz: f32| (libm::sinf(rad_per_hz * hz), libm::cosf(rad_per_hz * hz));
         let lo_trig = trig(tuning.notch_min_hz);
         let mut n = Notch {
             harmonics: tuning.notch_harmonics.clamp(1, HARMONICS),
-            q: tuning.notch_q,
+            q: tuning.notch_q_ratio,
             min_hz: tuning.notch_min_hz,
             fade_hz: tuning.notch_fade_hz,
             max_hz,
@@ -156,7 +156,7 @@ impl Notch {
         for (row, h) in self.coefs.iter_mut().zip(1usize..).take(self.harmonics) {
             for (c, (f, (s1, c1))) in row.iter_mut().zip(line) {
                 let Some(f) = f else {
-                    c.w = 0.0;
+                    c.w_frac = 0.0;
                     continue;
                 };
                 let fc = h as f32 * f;
@@ -208,7 +208,7 @@ mod tests {
     fn coef_magnitude(c: &Coef, f_hz: f64) -> f64 {
         let w = core::f64::consts::TAU * f_hz / f64::from(FS);
         let z = |k: f64| (libm::cos(k * w), -libm::sin(k * w));
-        let (b0, b1, a2) = (f64::from(c.b0), f64::from(c.b1), f64::from(c.a2));
+        let (b0, b1, a2) = (f64::from(c.b0_norm), f64::from(c.b1_norm), f64::from(c.a2_norm));
         let (z1, z2) = (z(1.0), z(2.0));
         let num = (b0 + b1 * z1.0 + b0 * z2.0, b1 * z1.1 + b0 * z2.1);
         let den = (1.0 + b1 * z1.0 + a2 * z2.0, b1 * z1.1 + a2 * z2.1);
@@ -269,7 +269,7 @@ mod tests {
                 let w = (fc * core::f64::consts::TAU / f64::from(FS)) as f64;
                 let alpha = w.sin() / 10.0;
                 let want = (1.0 / (1.0 + alpha), -2.0 * w.cos() / (1.0 + alpha), (1.0 - alpha) / (1.0 + alpha));
-                let got = (f64::from(row[0].b0), f64::from(row[0].b1), f64::from(row[0].a2));
+                let got = (f64::from(row[0].b0_norm), f64::from(row[0].b1_norm), f64::from(row[0].a2_norm));
                 for (g, w) in [(got.0, want.0), (got.1, want.1), (got.2, want.2)] {
                     assert!((g - w).abs() <= 1e-4 * w.abs().max(1e-2), "f1 {f1} h {h}: {g} vs {w}");
                 }
@@ -281,7 +281,7 @@ mod tests {
     fn the_weight_of_each_harmonic_rises_over_ten_hertz_from_fifty() {
         let mut n = notch();
         n.set_rotor_hz([Some(16.0), Some(20.0), Some(27.5), None]);
-        let w = |n: &Notch, h: usize| n.coefs[h].map(|c| c.w);
+        let w = |n: &Notch, h: usize| n.coefs[h].map(|c| c.w_frac);
         assert_eq!(w(&n, 0), [0.0, 0.0, 0.0, 0.0]);
         assert_eq!(w(&n, 1), [0.0, 0.0, 0.5, 0.0]);
         assert_eq!(w(&n, 2), [0.0, 1.0, 1.0, 0.0]);
@@ -298,8 +298,8 @@ mod tests {
         for (row, old) in n.coefs.iter().zip(before.iter()) {
             assert_eq!(row[0], old[0], "line 0 is as before");
             for l in 1..LINES {
-                assert_eq!((row[l].b0, row[l].b1, row[l].a2), (old[l].b0, old[l].b1, old[l].a2), "line {l} centre");
-                assert_eq!(row[l].w, 0.0, "line {l} weight");
+                assert_eq!((row[l].b0_norm, row[l].b1_norm, row[l].a2_norm), (old[l].b0_norm, old[l].b1_norm, old[l].a2_norm), "line {l} centre");
+                assert_eq!(row[l].w_frac, 0.0, "line {l} weight");
             }
         }
     }
@@ -349,7 +349,7 @@ mod tests {
     fn a_new_notch_has_every_weight_zero_and_every_centre_the_lowest() {
         let n = notch();
         let w0 = core::f32::consts::TAU * Tuning::DEFAULT.notch_min_hz / FS;
-        let lowest = coef(libm::sinf(w0), libm::cosf(w0), Tuning::DEFAULT.notch_q, 0.0);
+        let lowest = coef(libm::sinf(w0), libm::cosf(w0), Tuning::DEFAULT.notch_q_ratio, 0.0);
         for row in &n.coefs {
             for c in row {
                 assert_eq!(*c, lowest);
@@ -398,7 +398,7 @@ mod tests {
     fn a_stage_mixes_its_notched_output_with_its_input_by_its_weight() {
         let mut n = Notch::new(&Tuning { notch_harmonics: 1, ..Tuning::DEFAULT }, FS);
         n.set_rotor_hz([Some(55.0), None, None, None]);
-        assert_eq!(n.coefs[0][0].w, 0.5);
+        assert_eq!(n.coefs[0][0].w_frac, 0.5);
         let got = gain(&mut n, 55.0);
         assert!((got - 0.5).abs() <= 2e-3, "{got}");
     }

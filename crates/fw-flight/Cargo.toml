@@ -38,6 +38,7 @@ restart-bench = []
 
 [package.metadata.marv]
 comment-free = true
+unit-names = true
 forbidden-deps = ["embassy-time", "embassy-sync", "defmt"]
 
 [lints]

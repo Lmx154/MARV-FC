@@ -1,6 +1,7 @@
 use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
 use fw_core::battery::{CELL_KNOWN_OK, Config, Level, Monitor, Notices, Sample as Volts};
+use fw_flight::step::PackReading;
 use mavlink_device::dialect::MavSeverity;
 
 use crate::device::{BATT, Reading, Sample};
@@ -21,7 +22,7 @@ static EVENT_VOLTS: AtomicU32 = AtomicU32::new(0);
 pub struct Event {
     pub level: u8,
     pub act: u8,
-    pub volts: f32,
+    pub pack_v: f32,
     pub cells: u8,
 }
 
@@ -36,14 +37,14 @@ pub fn event(seen: &mut u32) -> Option<Event> {
         level: word as u8,
         act: (word >> 8) as u8,
         cells: (word >> 16) as u8,
-        volts: f32::from_bits(EVENT_VOLTS.load(Ordering::Relaxed)),
+        pack_v: f32::from_bits(EVENT_VOLTS.load(Ordering::Relaxed)),
     })
 }
 
 pub struct Watch {
     monitor: Monitor,
     descent_seen: u8,
-    pack: Option<fw_core::xcore::TripleWriter<'static, Option<(f32, u64)>>>,
+    pack: Option<fw_core::xcore::TripleWriter<'static, Option<PackReading>>>,
 }
 
 impl Watch {
@@ -65,7 +66,7 @@ impl Watch {
                 t_us,
                 ..
             }) => Some(Volts {
-                volts: voltage_v,
+                pack_v: voltage_v,
                 t_ms: t_us / 1000,
             }),
             _ => None,
@@ -74,13 +75,13 @@ impl Watch {
             self.pack = crate::flight::FLIGHT_PACK_V.take_writer();
         }
         if let (Some(w), Some(Sample { reading: Reading::Batt { voltage_v, .. }, t_us, .. })) = (self.pack.as_mut(), latest) {
-            w.write(Some((voltage_v, t_us)));
+            w.write(Some(PackReading { pack_v: voltage_v, t_us }));
         }
         let update = self.monitor.step(&cfg, now_us / 1000, armed, sample);
         let known_ok = if self.monitor.known_not_critical() { CELL_KNOWN_OK } else { 0 };
         CELL.store(update.cell | known_ok, Ordering::Relaxed);
         if let Some(level) = update.rose {
-            self.rose(level, update.volts, &cfg);
+            self.rose(level, update.pack_v, &cfg);
         }
         let n = update.notices;
         if n.contains(Notices::NO_DATA) {

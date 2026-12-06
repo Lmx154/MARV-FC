@@ -26,7 +26,7 @@ fn handshake() -> &'static Handshake {
 
 fn rc(t: u64, arm: bool, throttle: f32) -> RcSample {
     RcSample {
-        sticks: Sticks { roll: 0.0, pitch: 0.0, throttle, yaw: 0.0 },
+        sticks: Sticks { roll_norm: 0.0, pitch_norm: 0.0, throttle_norm: throttle, yaw_norm: 0.0 },
         arm,
         switch6: Switch3::High,
         source: fw_core::rc::RcSource::Receiver,
@@ -156,14 +156,14 @@ fn n_no_command_in_any_state_disarms_or_stops_the_motors() {
             }
             let mut n = nav_at(pos[2], valid);
             n.position_m = pos;
-            n.velocity_ms = vel;
+            n.velocity_mps = vel;
             cell.set(n);
             let report = (quiet == 0 && !rng.chance(100)).then(|| RcSample {
                 sticks: Sticks {
-                    roll: rng.unit() - 0.5,
-                    pitch: rng.unit() - 0.5,
-                    throttle: if f.gate.armed() { 0.3 + 0.6 * rng.unit() } else { 0.0 },
-                    yaw: rng.unit() - 0.5,
+                    roll_norm: rng.unit() - 0.5,
+                    pitch_norm: rng.unit() - 0.5,
+                    throttle_norm: if f.gate.armed() { 0.3 + 0.6 * rng.unit() } else { 0.0 },
+                    yaw_norm: rng.unit() - 0.5,
                 },
                 arm,
                 switch6: Switch3::High,

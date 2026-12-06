@@ -2,16 +2,16 @@ use crate::gnc::{Estimator, NavSigma, NavState, Sensors};
 use crate::mahony::{DT_MAX_US, Mahony};
 use crate::quat::down_in_body;
 use crate::tuning::Tuning;
-use fw_core::calib::GRAVITY_MSS;
+use fw_core::calib::GRAVITY_MPS2;
 use fw_core::sample::BaroSample;
 
 pub const ISA_P0_PA: f32 = 101_325.0;
 pub const ISA_T0_K: f32 = 288.15;
 pub const ISA_LAPSE_K_M: f32 = 0.0065;
-pub const ISA_GAS_CONSTANT: f32 = 287.052_87;
+pub const ISA_GAS_CONSTANT_J_PER_KG_K: f32 = 287.052_87;
 
 pub fn isa_height_m(pressure_pa: f32) -> f32 {
-    let exponent = ISA_LAPSE_K_M * ISA_GAS_CONSTANT / GRAVITY_MSS;
+    let exponent = ISA_LAPSE_K_M * ISA_GAS_CONSTANT_J_PER_KG_K / GRAVITY_MPS2;
     ISA_T0_K / ISA_LAPSE_K_M * (1.0 - libm::powf(pressure_pa / ISA_P0_PA, exponent))
 }
 
@@ -36,8 +36,8 @@ pub struct VertKf {
     aid_timeout_us: u64,
     vrw: f32,
     ba_rw: f32,
-    p0_vel_ms: f32,
-    p0_ba_ms2: f32,
+    p0_vel_mps: f32,
+    p0_ba_mps2: f32,
 }
 
 impl VertKf {
@@ -58,12 +58,12 @@ impl VertKf {
             predict_us: tuning.nav_predict_us,
             baro_delay_us: tuning.nav_baro_delay_us,
             baro_sigma_m: tuning.nav_baro_sigma_m,
-            gate_sigma: tuning.nav_gate_sigma,
+            gate_sigma: tuning.nav_gate_sigma_ratio,
             aid_timeout_us: tuning.nav_aid_timeout_us,
-            vrw: tuning.nav_vrw,
-            ba_rw: tuning.nav_ba_rw,
-            p0_vel_ms: tuning.nav_p0_vel_ms,
-            p0_ba_ms2: tuning.nav_p0_ba_ms2,
+            vrw: tuning.nav_vrw_mps_per_sqrt_s,
+            ba_rw: tuning.nav_ba_rw_mps2_per_sqrt_s,
+            p0_vel_mps: tuning.nav_p0_vel_mps,
+            p0_ba_mps2: tuning.nav_p0_ba_mps2,
         }
     }
 
@@ -141,8 +141,8 @@ impl VertKf {
         self.x_d_vd_bd = [-h_b, 0.0, 0.0];
         self.p = [[0.0; 3]; 3];
         self.p[0][0] = sb * sb;
-        self.p[1][1] = self.p0_vel_ms * self.p0_vel_ms;
-        self.p[2][2] = self.p0_ba_ms2 * self.p0_ba_ms2;
+        self.p[1][1] = self.p0_vel_mps * self.p0_vel_mps;
+        self.p[2][2] = self.p0_ba_mps2 * self.p0_ba_mps2;
         self.init = true;
         self.t_prev_us = t_us;
         self.since_predict_us = 0;
@@ -158,7 +158,7 @@ impl VertKf {
         let down = down_in_body(q);
         let f_d: f32 = down.iter().zip(f).map(|(d, v)| d * v).sum();
         let [d, vd, bd] = self.x_d_vd_bd;
-        let a_d = f_d + GRAVITY_MSS - bd;
+        let a_d = f_d + GRAVITY_MPS2 - bd;
         self.x_d_vd_bd = [d + vd * dt + 0.5 * a_d * dt * dt, vd + a_d * dt, bd];
 
         self.since_predict_us += dt_us;
@@ -276,16 +276,16 @@ impl Estimator for MahonyBaro {
         let v = &mut self.vert;
         v.step(
             nav.t_us,
-            nav.attitude,
+            nav.attitude_quat,
             nav.valid.tilt,
-            sensors.imu1.reading.accel_ms2,
+            sensors.imu1.reading.accel_mps2,
             sensors.baro.as_ref(),
             self.armed,
         );
         let aided = nav.valid.tilt && v.aided(nav.t_us);
         if v.init {
             nav.position_m[2] = v.x_d_vd_bd[0];
-            nav.velocity_ms[2] = v.x_d_vd_bd[1];
+            nav.velocity_mps[2] = v.x_d_vd_bd[1];
         }
         nav.valid.velocity_d = aided;
         nav.valid.position_d = aided;
@@ -297,8 +297,8 @@ impl Estimator for MahonyBaro {
         nav.sigma = Some(NavSigma {
             tilt_rad: f32::INFINITY,
             heading_rad: f32::INFINITY,
-            velocity_ne_ms: f32::INFINITY,
-            velocity_d_ms: sigma_v,
+            velocity_ne_mps: f32::INFINITY,
+            velocity_d_mps: sigma_v,
             position_ne_m: f32::INFINITY,
             position_d_m: sigma_d,
         });
@@ -321,10 +321,10 @@ mod tests {
 
     const PERIOD_US: u64 = 1_250;
     const BARO_EVERY: u64 = 16;
-    const LEVEL: [f32; 3] = [0.0, 0.0, -GRAVITY_MSS];
+    const LEVEL: [f32; 3] = [0.0, 0.0, -GRAVITY_MPS2];
 
     fn pressure_at(height_m: f64) -> f32 {
-        let e = f64::from(GRAVITY_MSS) / (f64::from(ISA_LAPSE_K_M) * f64::from(ISA_GAS_CONSTANT));
+        let e = f64::from(GRAVITY_MPS2) / (f64::from(ISA_LAPSE_K_M) * f64::from(ISA_GAS_CONSTANT_J_PER_KG_K));
         let t0 = f64::from(ISA_T0_K);
         let t = t0 - f64::from(ISA_LAPSE_K_M) * height_m;
         (f64::from(ISA_P0_PA) * (t / t0).powf(e)) as f32
@@ -341,7 +341,7 @@ mod tests {
             imu1: ImuSample {
                 reading: ImuReading {
                     gyro_rads,
-                    accel_ms2,
+                    accel_mps2: accel_ms2,
                     temperature_c: 0.0,
                 },
                 t_us,
@@ -383,15 +383,15 @@ mod tests {
 
     fn check_finite(nav: &NavState) {
         let values = nav
-            .attitude
+            .attitude_quat
             .iter()
             .chain(&nav.rates_rads)
-            .chain(&nav.velocity_ms)
+            .chain(&nav.velocity_mps)
             .chain(&nav.position_m);
         assert!(values.into_iter().all(|v| v.is_finite()), "{nav:?}");
         let s = nav.sigma.expect("MahonyBaro always gives sigmas");
         assert!(
-            !nav.valid.velocity_d || s.velocity_d_ms.is_finite(),
+            !nav.valid.velocity_d || s.velocity_d_mps.is_finite(),
             "{nav:?}"
         );
         assert!(
@@ -401,7 +401,7 @@ mod tests {
         assert!(!nav.valid.heading && !nav.valid.velocity_ne && !nav.valid.position_ne);
         assert_eq!((s.tilt_rad, s.heading_rad), (f32::INFINITY, f32::INFINITY));
         assert_eq!(
-            (s.velocity_ne_ms, s.position_ne_m),
+            (s.velocity_ne_mps, s.position_ne_m),
             (f32::INFINITY, f32::INFINITY)
         );
     }
@@ -432,7 +432,7 @@ mod tests {
             Mahony::new(&tuning),
         );
         let same = |a: &NavState, b: &NavState| {
-            a.attitude.map(f32::to_bits) == b.attitude.map(f32::to_bits)
+            a.attitude_quat.map(f32::to_bits) == b.attitude_quat.map(f32::to_bits)
                 && a.rates_rads.map(f32::to_bits) == b.rates_rads.map(f32::to_bits)
                 && a.valid.tilt == b.valid.tilt
                 && a.valid.rates == b.valid.rates
@@ -526,7 +526,7 @@ mod tests {
     }
 
     fn step_fault_with(t: &Tuning, armed: bool, climb_ms: f64) -> (MahonyBaro, Vec<NavState>, u64, f32) {
-        let step_m = f64::from(4.0 * t.nav_gate_sigma * t.nav_baro_sigma_m);
+        let step_m = f64::from(4.0 * t.nav_gate_sigma_ratio * t.nav_baro_sigma_m);
         let mut e = MahonyBaro::new(t);
         e.set_armed(armed);
         let k0 = 10_000_000 / PERIOD_US;
@@ -591,7 +591,7 @@ mod tests {
                 .position(|w| (w[1].position_m[2] - w[0].position_m[2]).abs() > 1.0)
                 .unwrap()
                 + 1;
-            let (before, at) = (navs[i - 1].velocity_ms[2], navs[i].velocity_ms[2]);
+            let (before, at) = (navs[i - 1].velocity_mps[2], navs[i].velocity_mps[2]);
             std::println!("a8: armed {armed}: vD {before} m/s before the reset, {at} m/s after");
             assert!((before + 1.0).abs() < 0.1, "vD before {before}");
             if armed {
@@ -646,14 +646,14 @@ mod tests {
         let n = drive(&mut e, k0 + BARO_EVERY, 1, |_| Some(pressure_at(1.0)))[0];
         let h_b = isa_height_m(pressure_at(1.0)) - isa_height_m(pressure_at(0.0));
         assert!(
-            n.valid.position_d && n.position_m[2] == -h_b && n.velocity_ms[2] == 0.0,
+            n.valid.position_d && n.position_m[2] == -h_b && n.velocity_mps[2] == 0.0,
             "{n:?}"
         );
         let mut last = None;
         for k in 0..=k0 + BARO_EVERY {
             last = Some(m.update(&sensors(k * PERIOD_US, [0.0; 3], LEVEL, None)));
         }
-        assert_eq!(last.unwrap().attitude, n.attitude);
+        assert_eq!(last.unwrap().attitude_quat, n.attitude_quat);
     }
 
     #[test]
@@ -686,10 +686,10 @@ mod tests {
         assert_eq!(v.x_d_vd_bd, [0.0; 3]);
         assert_eq!(v.last_baro(), (0.0, sigma2));
         assert_eq!(v.p[0][0], sigma2);
-        assert_eq!(v.p[1][1], t.nav_p0_vel_ms * t.nav_p0_vel_ms);
-        assert_eq!(v.p[2][2], t.nav_p0_ba_ms2 * t.nav_p0_ba_ms2);
+        assert_eq!(v.p[1][1], t.nav_p0_vel_mps * t.nav_p0_vel_mps);
+        assert_eq!(v.p[2][2], t.nav_p0_ba_mps2 * t.nav_p0_ba_mps2);
         assert_eq!(v.bias_d(), 0.0);
-        assert!((v.bias_d_sigma() - t.nav_p0_ba_ms2).abs() < 1e-6);
+        assert!((v.bias_d_sigma() - t.nav_p0_ba_mps2).abs() < 1e-6);
     }
 
     #[test]
@@ -707,7 +707,7 @@ mod tests {
     #[test]
     fn a_height_reset_zeroes_the_d_row_and_column_and_reports_its_change_and_variance() {
         let t = Tuning::DEFAULT;
-        let step_m = f64::from(4.0 * t.nav_gate_sigma * t.nav_baro_sigma_m);
+        let step_m = f64::from(4.0 * t.nav_gate_sigma_ratio * t.nav_baro_sigma_m);
         let r = t.nav_baro_sigma_m * t.nav_baro_sigma_m;
         let mut e = MahonyBaro::new(&t);
         let (mut k, mut d_before) = (0, 0.0);

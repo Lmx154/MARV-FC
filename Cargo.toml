@@ -9,6 +9,7 @@ license = "MIT"
 
 [package.metadata.marv]
 comment-free = true
+unit-names = true
 [workspace]
 members = ["crates/fw-core", "crates/fw-flight", "crates/fw-settings"]
 resolver = "3"

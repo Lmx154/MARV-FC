@@ -128,7 +128,7 @@ pub fn mag_frame() -> (
             _ => None,
         };
         let none = fw_settings::mag::Calibration::NONE;
-        let ([dx, dy, dz], [xy, xz, yz]) = (none.diag, none.odiag);
+        let ([dx, dy, dz], [xy, xz, yz]) = (none.diag_ratio, none.odiag_ratio);
         let offsets_ut = [
             fw_settings::mag::OFF_X,
             fw_settings::mag::OFF_Y,
@@ -151,8 +151,8 @@ pub fn mag_frame() -> (
             fw_settings::mag::orientation(orientation),
             fw_settings::mag::Calibration {
                 offsets_ut,
-                diag: [term(0, dx), term(1, dy), term(2, dz)],
-                odiag: [term(3, xy), term(4, xz), term(5, yz)],
+                diag_ratio: [term(0, dx), term(1, dy), term(2, dz)],
+                odiag_ratio: [term(3, xy), term(4, xz), term(5, yz)],
             },
             fw_settings::mag::expected_from_store(params),
         )

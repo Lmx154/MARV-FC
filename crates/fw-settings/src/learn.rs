@@ -69,7 +69,7 @@ pub fn saved<const N: usize>(p: &Params<N>) -> Saved {
     Saved {
         version: int(0),
         card: int(1),
-        kf: match get(2) {
+        kf_n_per_rads2: match get(2) {
             Some(ParamValue::F32(v)) => v,
             _ => 0.0,
         },
@@ -78,7 +78,7 @@ pub fn saved<const N: usize>(p: &Params<N>) -> Saved {
 }
 
 pub fn put<const N: usize>(p: &mut Params<N>, s: &Saved) -> Result<(), &'static str> {
-    let values = [ParamValue::I32(s.version), ParamValue::I32(s.card), ParamValue::F32(s.kf)];
+    let values = [ParamValue::I32(s.version), ParamValue::I32(s.card), ParamValue::F32(s.kf_n_per_rads2)];
     let knots = s.pairs.iter().flatten().map(|&v| ParamValue::I32(v));
     for (def, value) in crate::TABLE.iter().skip(AT).zip(values.into_iter().chain(knots)) {
         let ok = mavlink_device::ParamName::new(def.name).ok().map(|name| p.load(&name, value));
@@ -114,7 +114,7 @@ mod tests {
     fn put_and_saved_round_trip_and_defaults_are_nothing_saved() {
         let mut p = Params::<{ crate::COUNT }>::new(&crate::TABLE).unwrap();
         assert_eq!(saved(&p), Saved::NONE);
-        let mut s = Saved { version: learn_store::VERSION, card: learn_store::card_hash(), kf: 3.93e-6, ..Saved::NONE };
+        let mut s = Saved { version: learn_store::VERSION, card: learn_store::card_hash(), kf_n_per_rads2: 3.93e-6, ..Saved::NONE };
         s.set_knot(1, 6, 0xF7FF);
         s.set_knot(1, 7, 0xFFFF);
         s.set_knot(3, 16, 0x1001);
@@ -160,8 +160,8 @@ mod tests {
             Box::leak(defs.into_boxed_slice())
         };
         let floats = saved(&Params::<{ crate::COUNT }>::new(defs(true)).unwrap());
-        assert_eq!((floats.version, floats.card, floats.kf, floats.pairs), (0, 0, 0.5, [[0; PAIRS]; MOTORS]));
+        assert_eq!((floats.version, floats.card, floats.kf_n_per_rads2, floats.pairs), (0, 0, 0.5, [[0; PAIRS]; MOTORS]));
         let ints = saved(&Params::<{ crate::COUNT }>::new(defs(false)).unwrap());
-        assert_eq!((ints.version, ints.card, ints.kf), (7, 7, 0.0));
+        assert_eq!((ints.version, ints.card, ints.kf_n_per_rads2), (7, 7, 0.0));
     }
 }

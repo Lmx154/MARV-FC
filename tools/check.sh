@@ -10,7 +10,9 @@ Usage: tools/check.sh [res|arch] [--negative]
 Every gate that needs no hardware, stopping at the first failing step:
   0. docs         README.md is the only tracked Markdown, at most 60 lines, and links only to tracked files
   1. comments     tools/comments.py: no comment token in a crate that declares [package.metadata.marv] comment-free; every
-                  `// SAFETY: MARV-S-<n>` in a tracked .rs file is a table of tools/safety.toml and every table is used
+                  `// SAFETY: MARV-S-<n>` in a tracked .rs file is a table of tools/safety.toml and every table is used;
+                  then tools/units.py: in a crate that declares unit-names, every pub float field, const and static ends
+                  in a unit suffix of tools/units.toml, and no float field or const ends in _ms, _mss or _ms2
   2. host-clippy  cargo host-clippy -p fw-core -p fw-flight -p fw-settings -- -D warnings
   3. firmware-clippy  cargo clippy --release --bin marv-v2-firmware -- -D warnings; then the examples that must not compile,
                   each failing cargo check --release --example with its error: motor_command_negative E0451 (a motor
@@ -45,7 +47,11 @@ interrupt-save gate).
                      a FAIL line for each of the seven and none for the strings; a file holding only `// SAFETY: MARV-S-001` exits 0;
                      a file with a syntax error exits 2; a file holding `// SAFETY: MARV-S-999999` exits 1 with a FAIL line naming it;
                      --register a copy of tools/safety.toml with one extra unused table exits 1 with a FAIL line naming it
-  lint-contracts     cargo clippy --release --example lint_negative exits 101 naming allow_attributes_without_reason and
+  units              tools/units.py --file on a temporary file of a pub f32 field without a suffix, a private f32 field
+                     ending in _ms, a pub f32 field ending in _m and a pub u32 field ending in _ms: exits 1 with a FAIL
+                     line for each of the first two and none for the others; a file with a syntax error exits 2;
+                     --vocabulary a file with an empty meaning exits 2
+  lint-contracts    cargo clippy --release --example lint_negative exits 101 naming allow_attributes_without_reason and
                      disallowed_methods (a suppression without a reason, a flash erase and program outside the guard)
   then (also on failure) the default ELF is built again, so the release ELF is never left a negative-control build
 Nothing is flashed. Exit 0 only if every step gave the required result.
@@ -137,6 +143,7 @@ if [ -z "$selector" ]; then
     done
     echo "== step 1: comments"
     python3 tools/comments.py || fail "comments"
+    python3 tools/units.py || fail "comments: units"
     echo "== step 2: host-clippy"
     cargo host-clippy -p fw-core -p fw-flight -p fw-settings -- -D warnings || fail "host-clippy"
     echo "== step 3: firmware-clippy"
@@ -265,6 +272,22 @@ if [ "$negative" -eq 1 ] && [ -z "$selector" ]; then
     cat "$work/check-comments-broken.log"
     echo "negative comments: comments.py --file exit $status (1 required), FAIL lines $failing (7 required), naming a string $strings (0 required); only a safety identifier: exit $safety (0 required); a syntax error: exit $broken (2 required); an unknown id: exit $unknown (1 required), FAIL lines naming it $unknown_named (1 required); an unused id: exit $unused (1 required), FAIL lines naming it $unused_named (1 required)"
     { [ "$status" -eq 1 ] && [ "$failing" -eq 7 ] && [ "$strings" -eq 0 ] && [ "$safety" -eq 0 ] && [ "$broken" -eq 2 ] && [ "$unknown" -eq 1 ] && [ "$unknown_named" -eq 1 ] && [ "$unused" -eq 1 ] && [ "$unused_named" -eq 1 ]; } || fail "negative control comments"
+    echo "== negative control: units"
+    printf 'pub struct S {\n    pub speed: f32,\n    v_ms: f32,\n    pub alt_m: f32,\n    pub timeout_ms: u32,\n}\n' >"$work/units-negative.rs"
+    python3 tools/units.py --file "$work/units-negative.rs" >"$work/check-units.log" 2>&1
+    status=$?
+    grep '^FAIL units: ' "$work/check-units.log"
+    failing="$(grep -c '^FAIL units: ' "$work/check-units.log")"
+    no_suffix="$(grep -c '^FAIL units: speed: f32 | ' "$work/check-units.log")"
+    forbidden="$(grep -c '^FAIL units: v_ms: f32 | ' "$work/check-units.log")"
+    printf 'pub struct S {\n    pub speed: f32\n' >"$work/units-broken.rs"
+    python3 tools/units.py --file "$work/units-broken.rs" >"$work/check-units-broken.log" 2>&1
+    broken=$?
+    printf '[suffix]\nm = ""\n' >"$work/units-empty.toml"
+    python3 tools/units.py --file "$work/units-negative.rs" --vocabulary "$work/units-empty.toml" >"$work/check-units-vocabulary.log" 2>&1
+    vocabulary=$?
+    echo "negative units: units.py --file exit $status (1 required), FAIL lines $failing (2 required), naming the field without a suffix $no_suffix and the float _ms $forbidden (1 and 1 required); a syntax error: exit $broken (2 required); an empty meaning: exit $vocabulary (2 required)"
+    { [ "$status" -eq 1 ] && [ "$failing" -eq 2 ] && [ "$no_suffix" -eq 1 ] && [ "$forbidden" -eq 1 ] && [ "$broken" -eq 2 ] && [ "$vocabulary" -eq 2 ]; } || fail "negative control units"
     echo "== negative control: lint-contracts"
     cargo clippy --release --example lint_negative -- -D warnings >"$work/check-lint-contracts.log" 2>&1
     status=$?

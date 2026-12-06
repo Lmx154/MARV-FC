@@ -1,6 +1,6 @@
 #![allow(clippy::indexing_slicing, clippy::needless_range_loop, reason = "fixed-size filter arrays indexed by constants and bounded loops")]
 
-use fw_core::calib::GRAVITY_MSS;
+use fw_core::calib::GRAVITY_MPS2;
 use libm::{cosf, sinf, sqrtf};
 
 pub const N: usize = 15;
@@ -15,21 +15,21 @@ pub type Cov = [[f32; N]; N];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Nominal {
-    pub q: [f32; 4],
-    pub v: [f32; 3],
-    pub p: [f32; 3],
-    pub bg: [f32; 3],
-    pub ba: [f32; 3],
-    pub dvel: [f32; 3],
-    pub dt_sum: f32,
+    pub q_quat: [f32; 4],
+    pub v_mps: [f32; 3],
+    pub p_m: [f32; 3],
+    pub bg_rads: [f32; 3],
+    pub ba_mps2: [f32; 3],
+    pub dvel_mps: [f32; 3],
+    pub dt_sum_s: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Noise {
-    pub gyro: f32,
-    pub accel: f32,
-    pub gyro_bias: f32,
-    pub accel_bias: f32,
+    pub gyro_rad2_per_s: f32,
+    pub accel_m2_per_s3: f32,
+    pub gyro_bias_rad2_per_s3: f32,
+    pub accel_bias_m2_per_s5: f32,
 }
 
 #[inline(always)]
@@ -66,9 +66,9 @@ fn dot3(a: &[f32; 3], b: &[f32; 3]) -> f32 {
 #[inline(never)]
 pub fn nominal_step(n: &mut Nominal, gyro: &[f32; 3], accel: &[f32; 3], dt: f32) {
     let da = [
-        (gyro[0] - n.bg[0]) * dt,
-        (gyro[1] - n.bg[1]) * dt,
-        (gyro[2] - n.bg[2]) * dt,
+        (gyro[0] - n.bg_rads[0]) * dt,
+        (gyro[1] - n.bg_rads[1]) * dt,
+        (gyro[2] - n.bg_rads[2]) * dt,
     ];
     let angle = sqrtf(dot3(&da, &da));
     let (s, c) = if angle > 1e-6 {
@@ -77,17 +77,17 @@ pub fn nominal_step(n: &mut Nominal, gyro: &[f32; 3], accel: &[f32; 3], dt: f32)
     } else {
         (0.5, 1.0)
     };
-    n.q = normalized(qmul(&n.q, &[c, da[0] * s, da[1] * s, da[2] * s]));
-    let f = [accel[0] - n.ba[0], accel[1] - n.ba[1], accel[2] - n.ba[2]];
-    let r = rotation(&n.q);
-    let a = [dot3(&r[0], &f), dot3(&r[1], &f), dot3(&r[2], &f) + GRAVITY_MSS];
+    n.q_quat = normalized(qmul(&n.q_quat, &[c, da[0] * s, da[1] * s, da[2] * s]));
+    let f = [accel[0] - n.ba_mps2[0], accel[1] - n.ba_mps2[1], accel[2] - n.ba_mps2[2]];
+    let r = rotation(&n.q_quat);
+    let a = [dot3(&r[0], &f), dot3(&r[1], &f), dot3(&r[2], &f) + GRAVITY_MPS2];
     for i in 0..3 {
-        let v0 = n.v[i];
-        n.v[i] = v0 + a[i] * dt;
-        n.p[i] += 0.5 * (v0 + n.v[i]) * dt;
-        n.dvel[i] += f[i] * dt;
+        let v0 = n.v_mps[i];
+        n.v_mps[i] = v0 + a[i] * dt;
+        n.p_m[i] += 0.5 * (v0 + n.v_mps[i]) * dt;
+        n.dvel_mps[i] += f[i] * dt;
     }
-    n.dt_sum += dt;
+    n.dt_sum_s += dt;
 }
 
 #[inline(always)]
@@ -107,10 +107,10 @@ fn blocks(q: &[f32; 4], dvel: &[f32; 3], dt: f32) -> ([[f32; 3]; 3], [[f32; 3]; 
 #[inline(always)]
 fn add_q(p: &mut Cov, dt: f32, noise: &Noise) {
     for i in 0..3 {
-        p[ATT + i][ATT + i] += noise.gyro * dt;
-        p[VEL + i][VEL + i] += noise.accel * dt;
-        p[GYRO_BIAS + i][GYRO_BIAS + i] += noise.gyro_bias * dt;
-        p[ACCEL_BIAS + i][ACCEL_BIAS + i] += noise.accel_bias * dt;
+        p[ATT + i][ATT + i] += noise.gyro_rad2_per_s * dt;
+        p[VEL + i][VEL + i] += noise.accel_m2_per_s3 * dt;
+        p[GYRO_BIAS + i][GYRO_BIAS + i] += noise.gyro_bias_rad2_per_s3 * dt;
+        p[ACCEL_BIAS + i][ACCEL_BIAS + i] += noise.accel_bias_m2_per_s5 * dt;
     }
 }
 
@@ -193,12 +193,12 @@ pub fn covariance_predict_dense(p: &mut Cov, q: &[f32; 4], dvel: &[f32; 3], dt: 
 #[inline(always)]
 fn inject(n: &mut Nominal, dx: &[f32; N]) {
     let dq = [1.0, 0.5 * dx[ATT], 0.5 * dx[ATT + 1], 0.5 * dx[ATT + 2]];
-    n.q = normalized(qmul(&dq, &n.q));
+    n.q_quat = normalized(qmul(&dq, &n.q_quat));
     for i in 0..3 {
-        n.v[i] += dx[VEL + i];
-        n.p[i] += dx[POS + i];
-        n.bg[i] += dx[GYRO_BIAS + i];
-        n.ba[i] += dx[ACCEL_BIAS + i];
+        n.v_mps[i] += dx[VEL + i];
+        n.p_m[i] += dx[POS + i];
+        n.bg_rads[i] += dx[GYRO_BIAS + i];
+        n.ba_mps2[i] += dx[ACCEL_BIAS + i];
     }
 }
 
@@ -268,7 +268,7 @@ mod tests {
         }
     }
 
-    const NOISE: Noise = Noise { gyro: 1e-6, accel: 2.5e-3, gyro_bias: 1e-8, accel_bias: 9e-6 };
+    const NOISE: Noise = Noise { gyro_rad2_per_s: 1e-6, accel_m2_per_s3: 2.5e-3, gyro_bias_rad2_per_s3: 1e-8, accel_bias_m2_per_s5: 9e-6 };
 
     fn random_p(rng: &mut Rng) -> Cov {
         let scale = [0.05f32, 0.05, 0.1, 0.3, 0.3, 0.3, 3.0, 3.0, 5.0, 1e-3, 1e-3, 1e-3, 0.03, 0.03, 0.03];
@@ -295,13 +295,13 @@ mod tests {
     fn random_nominal(rng: &mut Rng) -> Nominal {
         let q = normalized([1.0 + rng.next(), rng.next(), rng.next(), rng.next()]);
         Nominal {
-            q,
-            v: [rng.next() * 5.0, rng.next() * 5.0, rng.next()],
-            p: [rng.next() * 50.0, rng.next() * 50.0, rng.next() * 10.0],
-            bg: [rng.next() * 0.01, rng.next() * 0.01, rng.next() * 0.01],
-            ba: [rng.next() * 0.2, rng.next() * 0.2, rng.next() * 0.2],
-            dvel: [rng.next() * 0.03, rng.next() * 0.03, -0.098 + rng.next() * 0.03],
-            dt_sum: 0.01,
+            q_quat: q,
+            v_mps: [rng.next() * 5.0, rng.next() * 5.0, rng.next()],
+            p_m: [rng.next() * 50.0, rng.next() * 50.0, rng.next() * 10.0],
+            bg_rads: [rng.next() * 0.01, rng.next() * 0.01, rng.next() * 0.01],
+            ba_mps2: [rng.next() * 0.2, rng.next() * 0.2, rng.next() * 0.2],
+            dvel_mps: [rng.next() * 0.03, rng.next() * 0.03, -0.098 + rng.next() * 0.03],
+            dt_sum_s: 0.01,
         }
     }
 
@@ -329,8 +329,8 @@ mod tests {
             let p0 = random_p(&mut rng);
             let dt = 0.01 * (1.0 + 0.1 * rng.next());
             let (mut a, mut b) = (p0, p0);
-            covariance_predict(&mut a, &n.q, &n.dvel, dt, &NOISE);
-            covariance_predict_dense(&mut b, &n.q, &n.dvel, dt, &NOISE);
+            covariance_predict(&mut a, &n.q_quat, &n.dvel_mps, dt, &NOISE);
+            covariance_predict_dense(&mut b, &n.q_quat, &n.dvel_mps, dt, &NOISE);
             worst = worst.max(assert_close(flat(&a), flat(&b), 1e-4, "P"));
             for i in 0..N {
                 for j in 0..N {
@@ -379,9 +379,9 @@ mod tests {
         assert_close(flat(p), flat(&pt), 1e-4, "P");
         let mut nt = *n0;
         inject(&mut nt, &dx);
-        assert_close(&n.q, &nt.q, 1e-5, "q");
-        let got: [f32; 12] = core::array::from_fn(|i| [n.v, n.p, n.bg, n.ba][i / 3][i % 3]);
-        let want: [f32; 12] = core::array::from_fn(|i| [nt.v, nt.p, nt.bg, nt.ba][i / 3][i % 3]);
+        assert_close(&n.q_quat, &nt.q_quat, 1e-5, "q");
+        let got: [f32; 12] = core::array::from_fn(|i| [n.v_mps, n.p_m, n.bg_rads, n.ba_mps2][i / 3][i % 3]);
+        let want: [f32; 12] = core::array::from_fn(|i| [nt.v_mps, nt.p_m, nt.bg_rads, nt.ba_mps2][i / 3][i % 3]);
         assert_close(&got, &want, 1e-5, "state");
     }
 
@@ -419,7 +419,7 @@ mod tests {
     }
 
     fn nominal_at_rest() -> Nominal {
-        Nominal { q: [1.0, 0.0, 0.0, 0.0], v: [0.0; 3], p: [0.0; 3], bg: [0.0; 3], ba: [0.0; 3], dvel: [0.0; 3], dt_sum: 0.0 }
+        Nominal { q_quat: [1.0, 0.0, 0.0, 0.0], v_mps: [0.0; 3], p_m: [0.0; 3], bg_rads: [0.0; 3], ba_mps2: [0.0; 3], dvel_mps: [0.0; 3], dt_sum_s: 0.0 }
     }
 
     #[test]
@@ -480,10 +480,10 @@ mod tests {
         let mut p = [[0.0f32; N]; N];
         covariance_predict(&mut p, &[1.0, 0.0, 0.0, 0.0], &[0.0; 3], 0.01, &NOISE);
         for i in 0..3 {
-            assert_eq!(p[ATT + i][ATT + i], NOISE.gyro * 0.01);
-            assert_eq!(p[VEL + i][VEL + i], NOISE.accel * 0.01);
-            assert_eq!(p[GYRO_BIAS + i][GYRO_BIAS + i], NOISE.gyro_bias * 0.01);
-            assert_eq!(p[ACCEL_BIAS + i][ACCEL_BIAS + i], NOISE.accel_bias * 0.01);
+            assert_eq!(p[ATT + i][ATT + i], NOISE.gyro_rad2_per_s * 0.01);
+            assert_eq!(p[VEL + i][VEL + i], NOISE.accel_m2_per_s3 * 0.01);
+            assert_eq!(p[GYRO_BIAS + i][GYRO_BIAS + i], NOISE.gyro_bias_rad2_per_s3 * 0.01);
+            assert_eq!(p[ACCEL_BIAS + i][ACCEL_BIAS + i], NOISE.accel_bias_m2_per_s5 * 0.01);
             assert_eq!(p[POS + i][POS + i], 0.0);
         }
     }
@@ -491,22 +491,22 @@ mod tests {
     #[test]
     fn nominal_step_integrates_rate_and_gravity() {
         let mut n = Nominal {
-            q: [1.0, 0.0, 0.0, 0.0],
-            v: [0.0; 3],
-            p: [0.0; 3],
-            bg: [0.0; 3],
-            ba: [0.0; 3],
-            dvel: [0.0; 3],
-            dt_sum: 0.0,
+            q_quat: [1.0, 0.0, 0.0, 0.0],
+            v_mps: [0.0; 3],
+            p_m: [0.0; 3],
+            bg_rads: [0.0; 3],
+            ba_mps2: [0.0; 3],
+            dvel_mps: [0.0; 3],
+            dt_sum_s: 0.0,
         };
         let dt = 1.0 / 803.5;
         for _ in 0..803 {
-            nominal_step(&mut n, &[0.0, 0.0, 1.0], &[0.0, 0.0, -GRAVITY_MSS], dt);
+            nominal_step(&mut n, &[0.0, 0.0, 1.0], &[0.0, 0.0, -GRAVITY_MPS2], dt);
         }
-        nominal_step(&mut n, &[0.0, 0.0, 1.0], &[0.0, 0.0, -GRAVITY_MSS], 0.5 * dt);
-        let yaw = 2.0 * libm::atan2f(n.q[3], n.q[0]);
+        nominal_step(&mut n, &[0.0, 0.0, 1.0], &[0.0, 0.0, -GRAVITY_MPS2], 0.5 * dt);
+        let yaw = 2.0 * libm::atan2f(n.q_quat[3], n.q_quat[0]);
         assert!((yaw - 1.0).abs() < 1e-4, "yaw {yaw}");
-        assert!(n.v.iter().chain(&n.p).all(|x| x.abs() < 1e-4), "{:?} {:?}", n.v, n.p);
-        assert!((n.dt_sum - 1.0).abs() < 1e-4);
+        assert!(n.v_mps.iter().chain(&n.p_m).all(|x| x.abs() < 1e-4), "{:?} {:?}", n.v_mps, n.p_m);
+        assert!((n.dt_sum_s - 1.0).abs() < 1e-4);
     }
 }

@@ -29,7 +29,7 @@ const READ_ATTEMPTS: u32 = 64;
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ImuReading {
     pub gyro_rads: [f32; 3],
-    pub accel_ms2: [f32; 3],
+    pub accel_mps2: [f32; 3],
     pub temperature_c: f32,
 }
 
@@ -781,7 +781,7 @@ mod tests {
             } else {
                 fake.waiting = fake.toggle_waiting && !fake.waiting;
                 Ok(ImuReading {
-                    accel_ms2: [0.0, 0.0, 9.81],
+                    accel_mps2: [0.0, 0.0, 9.81],
                     ..ImuReading::default()
                 })
             }

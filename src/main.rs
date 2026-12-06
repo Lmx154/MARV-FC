@@ -390,7 +390,7 @@ pub fn push_highres_imu(now_us: u64, out: &mut Outgoing<'_>) -> bool {
     };
     let Reading::Imu {
         gyro_rads: [xgyro, ygyro, zgyro],
-        accel_ms2: [xacc, yacc, zacc],
+        accel_mps2: [xacc, yacc, zacc],
         temperature_c,
     } = sample.reading
     else {
@@ -460,7 +460,7 @@ pub fn push_scaled_imu2(now_us: u64, out: &mut Outgoing<'_>) -> bool {
     };
     let Reading::Imu {
         gyro_rads: [xgyro, ygyro, zgyro],
-        accel_ms2: [xacc, yacc, zacc],
+        accel_mps2: [xacc, yacc, zacc],
         temperature_c,
     } = sample.reading
     else {

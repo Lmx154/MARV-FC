@@ -11,10 +11,10 @@ pub const TIER_DEBOUNCE_US: u64 = 1_000_000;
 
 pub const D_MAX_M: f32 = 10.0;
 
-pub const SPEED_XY_CAP_MS: f32 = Tuning::DEFAULT.pilot_speed_xy_ms;
+pub const SPEED_XY_CAP_MPS: f32 = Tuning::DEFAULT.pilot_speed_xy_mps;
 
 pub fn speed_limit_xy_ms(in_force_ms: f32) -> f32 {
-    in_force_ms.min(SPEED_XY_CAP_MS)
+    in_force_ms.min(SPEED_XY_CAP_MPS)
 }
 
 pub fn track_fault_m(in_force_ms: f32) -> f32 {
@@ -115,7 +115,7 @@ pub struct Inputs {
     pub tier: Tier,
     pub position_ne_m: [f32; 2],
     pub position_ne_valid: bool,
-    pub velocity_ne_ms: [f32; 2],
+    pub velocity_ne_mps: [f32; 2],
     pub velocity_ne_valid: bool,
     pub position_d_m: f32,
     pub position_d_valid: bool,
@@ -128,7 +128,7 @@ pub struct Inputs {
     pub battery_critical: bool,
     pub battery_low: bool,
     pub track_error_m: Option<f32>,
-    pub speed_xy_ms: f32,
+    pub speed_xy_mps: f32,
     pub td_held: bool,
     pub restart: bool,
 }
@@ -319,7 +319,7 @@ pub struct Output {
     pub takeover_descent: bool,
     pub arm_off_holds: bool,
     pub disarm: bool,
-    pub speed_limit_xy_ms: f32,
+    pub speed_limit_xy_mps: f32,
     pub reason: Option<Reason>,
     pub arm_stop_ground: Option<bool>,
 }
@@ -427,7 +427,7 @@ impl HandsOff {
             self.source = i.crsf.map(|r| r.source);
         }
         self.ever_airborne = i.armed && (self.ever_airborne || i.airborne || i.lifted);
-        let x = track_fault_m(i.speed_xy_ms);
+        let x = track_fault_m(i.speed_xy_mps);
         if !i.armed {
             self.track_fault = false;
         } else if self.track_covered && i.airborne && i.track_error_m.is_some_and(|d| d.is_nan() || d > x) {
@@ -487,10 +487,10 @@ impl HandsOff {
             takeover_descent: self.state == State::Takeover && self.descent,
             arm_off_holds: self.mavlink_flight() && hands_off && i.crsf.is_some_and(|r| !r.arm && r.mission),
             disarm: self.state == State::Stop && was != State::Stop && i.armed,
-            speed_limit_xy_ms: if hands_off {
-                speed_limit_xy_ms(i.speed_xy_ms)
+            speed_limit_xy_mps: if hands_off {
+                speed_limit_xy_ms(i.speed_xy_mps)
             } else {
-                i.speed_xy_ms
+                i.speed_xy_mps
             },
             reason: self.reason,
             arm_stop_ground: (self.state == State::Stop
@@ -513,10 +513,10 @@ impl HandsOff {
             self.anchor = None;
             self.anchor_pending = false;
         }
-        let [vn, ve] = i.velocity_ne_ms;
-        let finite = i.position_ne_m.iter().chain(i.velocity_ne_ms.iter()).all(|v| v.is_finite());
+        let [vn, ve] = i.velocity_ne_mps;
+        let finite = i.position_ne_m.iter().chain(i.velocity_ne_mps.iter()).all(|v| v.is_finite());
         if self.anchor_pending && i.position_ne_valid && i.velocity_ne_valid && finite {
-            self.anchor = Some((i.position_ne_m, (vn * vn + ve * ve) / (2.0 * Tuning::GUIDANCE_ACC_MS2)));
+            self.anchor = Some((i.position_ne_m, (vn * vn + ve * ve) / (2.0 * Tuning::GUIDANCE_ACC_MPS2)));
             self.anchor_pending = false;
         }
     }
@@ -857,7 +857,7 @@ impl HandsOff {
         if next == State::Return {
             let present = self.home_d.map_or(0.0, |d| d - i.position_d_m);
             let alt_max = i.mission.alt_max_m;
-            let cap = if alt_max.is_finite() && alt_max > 0.0 { alt_max } else { fw_core::mission::ALT_MAX_DEFAULT };
+            let cap = if alt_max.is_finite() && alt_max > 0.0 { alt_max } else { fw_core::mission::ALT_MAX_DEFAULT_M };
             self.return_height_m = Some(
                 i.mission
                     .return_height_m
@@ -1032,16 +1032,16 @@ mod tests {
     const HOME_D: f32 = -0.5;
 
     const CENTRED: Sticks = Sticks {
-        roll: 0.0,
-        pitch: 0.0,
-        throttle: 0.5,
-        yaw: 0.0,
+        roll_norm: 0.0,
+        pitch_norm: 0.0,
+        throttle_norm: 0.5,
+        yaw_norm: 0.0,
     };
     const FULL: Sticks = Sticks {
-        roll: 1.0,
-        pitch: 1.0,
-        throttle: 1.0,
-        yaw: 1.0,
+        roll_norm: 1.0,
+        pitch_norm: 1.0,
+        throttle_norm: 1.0,
+        yaw_norm: 1.0,
     };
 
     fn mission() -> MissionFacts {
@@ -1051,7 +1051,7 @@ mod tests {
             z_within_limits: true,
             max_waypoint_distance_m: Some(100.0),
             return_height_m: Some(20.0),
-            alt_max_m: fw_core::mission::ALT_MAX_DEFAULT,
+            alt_max_m: fw_core::mission::ALT_MAX_DEFAULT_M,
         }
     }
 
@@ -1078,7 +1078,7 @@ mod tests {
                 tier: Tier::T3,
                 position_ne_m: HOME_NE,
                 position_ne_valid: true,
-                velocity_ne_ms: [0.0, 0.0],
+                velocity_ne_mps: [0.0, 0.0],
                 velocity_ne_valid: true,
                 position_d_m: HOME_D,
                 position_d_valid: true,
@@ -1091,7 +1091,7 @@ mod tests {
                 battery_critical: false,
                 battery_low: false,
                 track_error_m: None,
-                speed_xy_ms: Tuning::DEFAULT.pilot_speed_xy_ms,
+                speed_xy_mps: Tuning::DEFAULT.pilot_speed_xy_mps,
                 td_held: true,
                 lifted: false,
                 restart: false,
@@ -1611,7 +1611,7 @@ mod tests {
             z_within_limits: true,
             max_waypoint_distance_m: None,
             return_height_m: None,
-            alt_max_m: fw_core::mission::ALT_MAX_DEFAULT,
+            alt_max_m: fw_core::mission::ALT_MAX_DEFAULT_M,
         };
         let t = r.now() + LINK_LOSS_US + 1;
         assert_eq!(r.at(t).return_height_m, Some(10.0));
@@ -1634,7 +1634,7 @@ mod tests {
         assert_eq!(enter(Some(60.0), 50.0, 55.0), Some(55.0), "present above both: kept");
         assert_eq!(enter(Some(20.0), 50.0, 10.0), Some(20.0), "within the limit: unchanged");
         for bad in [f32::NAN, 0.0, -5.0, f32::INFINITY] {
-            assert_eq!(enter(Some(60.0), bad, 10.0), Some(fw_core::mission::ALT_MAX_DEFAULT), "limit {bad}: the default");
+            assert_eq!(enter(Some(60.0), bad, 10.0), Some(fw_core::mission::ALT_MAX_DEFAULT_M), "limit {bad}: the default");
         }
         assert_eq!(enter(None, 50.0, 10.0), Some(10.0), "no mission: present");
         assert_eq!(enter(Some(f32::NAN), 50.0, 10.0), Some(10.0), "a non-finite return height: present");
@@ -2969,7 +2969,7 @@ mod tests {
                 z_within_limits: !rng.chance(100),
                 max_waypoint_distance_m: rng.pick(&[None, Some(100.0), Some(999.0), Some(1500.0)]),
                 return_height_m: rng.pick(&[None, Some(5.0), Some(30.0)]),
-                alt_max_m: fw_core::mission::ALT_MAX_DEFAULT,
+                alt_max_m: fw_core::mission::ALT_MAX_DEFAULT_M,
             };
         }
         i.last_waypoint_reached = rng.chance(5);
@@ -3008,7 +3008,7 @@ mod tests {
 
     #[test]
     fn h12_exactly_x_does_not_trip_a_hair_above_and_not_a_number_do() {
-        let x = track_fault_m(Tuning::DEFAULT.pilot_speed_xy_ms);
+        let x = track_fault_m(Tuning::DEFAULT.pilot_speed_xy_mps);
         let above = f32::from_bits(x.to_bits() + 1);
         for (d, trips) in [
             (0.0, false),
@@ -3118,7 +3118,7 @@ mod tests {
     fn hold_from(ne: [f32; 2], v: [f32; 2]) -> Rig {
         let mut r = Rig::pilot();
         r.i.position_ne_m = ne;
-        r.i.velocity_ne_ms = v;
+        r.i.velocity_ne_mps = v;
         let t = r.last_report() + LOSS + 1;
         assert_eq!(r.heartbeat(t).state, State::Hold);
         r
@@ -3138,7 +3138,7 @@ mod tests {
         let mut r = Rig::auto();
         assert_eq!(r.h.anchor(), None);
         r.i.position_ne_m = [40.0, 10.0];
-        r.i.velocity_ne_ms = [0.0, 3.0];
+        r.i.velocity_ne_mps = [0.0, 3.0];
         assert_eq!(r.cmd(Command::Pause).state, State::Hold);
         assert_eq!(r.h.anchor(), Some(([40.0, 10.0], 1.5)));
         let mut r = Rig::auto();
@@ -3181,7 +3181,7 @@ mod tests {
         assert_eq!(r.step().demand, Demand::Position);
         assert_eq!(r.h.anchor(), a);
         r.i.position_ne_m = [13.0, 10.0];
-        r.i.velocity_ne_ms = [2.0, 0.0];
+        r.i.velocity_ne_mps = [2.0, 0.0];
         let t = r.now() + 1_000;
         assert_eq!(r.report(t, Switch3::Low).state, State::Takeover);
         assert_eq!(r.h.anchor(), a);
@@ -3193,7 +3193,7 @@ mod tests {
         assert_eq!(r.report(t, Switch3::High).state, State::Pilot, "hand-back");
         assert_eq!(r.h.anchor(), None);
         r.i.position_ne_m = [30.0, 10.0];
-        r.i.velocity_ne_ms = [0.0, 0.0];
+        r.i.velocity_ne_mps = [0.0, 0.0];
         let t = r.last_report() + LOSS + 1;
         assert_eq!(r.heartbeat(t).state, State::Hold);
         assert_eq!(r.h.anchor(), Some(([30.0, 10.0], 0.0)));
@@ -3201,7 +3201,7 @@ mod tests {
 
     #[test]
     fn h13_exactly_x_plus_b_does_not_trip_one_ulp_over_and_not_a_number_do() {
-        let bound = track_fault_m(Tuning::DEFAULT.pilot_speed_xy_ms) + 1.5;
+        let bound = track_fault_m(Tuning::DEFAULT.pilot_speed_xy_mps) + 1.5;
         assert_eq!(bound, 6.5);
         let over = f32::from_bits(bound.to_bits() + 1);
         for (n, trips) in [(bound, false), (-bound, false), (over, true), (-over, true), (f32::INFINITY, true), (f32::NAN, true)] {
@@ -3238,7 +3238,7 @@ mod tests {
             |r| r.i.position_ne_valid = false,
             |r| r.i.velocity_ne_valid = false,
             |r| r.i.position_ne_m = [f32::NAN, 0.0],
-            |r| r.i.velocity_ne_ms = [f32::INFINITY, 0.0],
+            |r| r.i.velocity_ne_mps = [f32::INFINITY, 0.0],
         ];
         for (k, bad) in cases.into_iter().enumerate() {
             let mut r = Rig::pilot();
@@ -3256,7 +3256,7 @@ mod tests {
             r.i.position_ne_valid = true;
             r.i.velocity_ne_valid = true;
             r.i.position_ne_m = [26.0, 0.0];
-            r.i.velocity_ne_ms = [1.2, 0.0];
+            r.i.velocity_ne_mps = [1.2, 0.0];
             r.i.tier = Tier::T3;
             let out = r.step();
             assert_eq!((out.state, out.demand), (State::Hold, Demand::Position), "case {k}");
@@ -3280,20 +3280,20 @@ mod tests {
             ];
             for (name, rig, want) in rigs {
                 let mut r = rig();
-                r.i.speed_xy_ms = v;
-                assert_eq!(r.step().speed_limit_xy_ms, want, "{name} {v}");
+                r.i.speed_xy_mps = v;
+                assert_eq!(r.step().speed_limit_xy_mps, want, "{name} {v}");
             }
             let mut r = Rig::new();
-            r.i.speed_xy_ms = v;
-            assert_eq!(r.step().speed_limit_xy_ms, v, "stop {v}");
+            r.i.speed_xy_mps = v;
+            assert_eq!(r.step().speed_limit_xy_mps, v, "stop {v}");
             for (d, trips) in [(x, false), (f32::from_bits(x.to_bits() + 1), true)] {
                 let mut r = Rig::hold();
-                r.i.speed_xy_ms = v;
+                r.i.speed_xy_mps = v;
                 r.i.track_error_m = Some(d);
                 r.step();
                 assert_eq!(r.h.track_fault(), trips, "target distance {v} {d}");
                 let mut r = hold_from([0.0, 0.0], [0.0, 0.0]);
-                r.i.speed_xy_ms = v;
+                r.i.speed_xy_mps = v;
                 r.i.position_ne_m = [d, 0.0];
                 r.step();
                 assert_eq!(r.h.track_fault(), trips, "anchor distance {v} {d}");

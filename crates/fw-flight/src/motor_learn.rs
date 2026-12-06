@@ -4,35 +4,35 @@ pub const KNOTS: usize = 17;
 pub const KNOT_STEP: u16 = 125;
 pub const LEVEL_TOP: u16 = 2000;
 pub const CARD_LINE_V: f32 = 15.4;
-pub const VENDOR_SPEED: f32 = 2126.0;
+pub const VENDOR_SPEED_RADS: f32 = 2126.0;
 pub const VENDOR_V: f32 = 16.8;
 pub const PRIOR_KNEE_LEVEL: u16 = 615;
 pub const ESC_HZ: f32 = 201.0;
-pub const W_CAP: f32 = 30.0 * ESC_HZ;
-pub const W_COVERED: f32 = 200.0;
+pub const W_CAP_COUNT: f32 = 30.0 * ESC_HZ;
+pub const W_COVERED_COUNT: f32 = 200.0;
 pub const ERPM_FRESH_US: u64 = 10_000;
 pub const STEADY_BAND: u16 = 20;
 pub const STEADY_US: u64 = 60_000;
-pub const RATIO_MIN: f32 = 0.5;
-pub const RATIO_MAX: f32 = 1.5;
-pub const CLAMP_LO: f32 = 0.7;
-pub const CLAMP_HI: f32 = 1.15;
+pub const MIN_RATIO: f32 = 0.5;
+pub const MAX_RATIO: f32 = 1.5;
+pub const CLAMP_LO_RATIO: f32 = 0.7;
+pub const CLAMP_HI_RATIO: f32 = 1.15;
 pub const FAULT_FRAC: f32 = 0.15;
-pub const PLATEAU_SHORT: f32 = 0.08;
+pub const PLATEAU_SHORT_FRAC: f32 = 0.08;
 pub const PLATEAU_US: u64 = 100_000;
 pub const KF_TAU_S: f32 = 10.0;
-pub const KF_BOUND: f32 = 0.12;
+pub const KF_BOUND_FRAC: f32 = 0.12;
 
 const HIST: usize = 128;
 
 const _: () = assert!((KNOTS as u16 - 1) * KNOT_STEP == LEVEL_TOP, "the knots span the command levels 0 to LEVEL_TOP");
-const _: () = assert!(W_COVERED >= 0.99 * ESC_HZ && W_COVERED <= 1.01 * ESC_HZ, "a covered knot is one second of ESC samples");
+const _: () = assert!(W_COVERED_COUNT >= 0.99 * ESC_HZ && W_COVERED_COUNT <= 1.01 * ESC_HZ, "a covered knot is one second of ESC samples");
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LiveMap {
-    pub theta: [[f32; KNOTS]; 4],
-    pub w: [[f32; KNOTS]; 4],
-    pub kf: f32,
+    pub theta_rads_per_v: [[f32; KNOTS]; 4],
+    pub w_count: [[f32; KNOTS]; 4],
+    pub kf_n_per_rads2: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -47,7 +47,7 @@ impl Prior {
             *v = if (i as u16 * KNOT_STEP) <= PRIOR_KNEE_LEVEL {
                 line
             } else {
-                line.min(VENDOR_SPEED / VENDOR_V)
+                line.min(VENDOR_SPEED_RADS / VENDOR_V)
             };
         }
         Prior(k)
@@ -71,10 +71,10 @@ pub fn hat(level: u16) -> (usize, f32) {
 pub struct Inputs {
     pub t_us: u64,
     pub cmd: [u16; 4],
-    pub omega: [f32; 4],
+    pub omega_rads: [f32; 4],
     pub omega_t_us: [u64; 4],
     pub new_omega: [bool; 4],
-    pub volts: f32,
+    pub pack_v: f32,
     pub volts_valid: bool,
     pub lifted: bool,
     pub blind: bool,
@@ -87,8 +87,8 @@ pub struct PlateauEvent {
     pub motor: usize,
     pub t_us: u64,
     pub level: u16,
-    pub omega: f32,
-    pub predicted: f32,
+    pub omega_rads: f32,
+    pub predicted_rads: f32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -162,7 +162,7 @@ impl Learner {
     }
 
     pub fn covered(&self, m: usize, k: usize) -> bool {
-        self.m[m].w[k] >= W_COVERED
+        self.m[m].w[k] >= W_COVERED_COUNT
     }
 
     pub fn level_covered(&self, m: usize, level: u16) -> bool {
@@ -187,7 +187,7 @@ impl Learner {
     }
 
     pub fn live_map(&self) -> LiveMap {
-        LiveMap { theta: self.m.map(|mo| mo.theta), w: self.m.map(|mo| mo.w), kf: self.kf_hat }
+        LiveMap { theta_rads_per_v: self.m.map(|mo| mo.theta), w_count: self.m.map(|mo| mo.w), kf_n_per_rads2: self.kf_hat }
     }
 
     pub fn start_knot(&mut self, m: usize, k: usize, theta: f32, w: f32) {
@@ -255,7 +255,7 @@ impl Learner {
         self.hist_c[self.hist_head] = inp.cmd;
         self.hist_head = (self.hist_head + 1) % HIST;
         self.hist_n = (self.hist_n + 1).min(HIST);
-        let fresh = |m: usize| now.saturating_sub(inp.omega_t_us[m]) < ERPM_FRESH_US && inp.omega[m] > 0.0;
+        let fresh = |m: usize| now.saturating_sub(inp.omega_t_us[m]) < ERPM_FRESH_US && inp.omega_rads[m] > 0.0;
         #[expect(clippy::needless_range_loop, reason = "the index also selects the sibling arrays `omega_t_us`, `omega` and `cmd`")]
         for m in 0..4 {
             let c = inp.cmd[m];
@@ -263,14 +263,14 @@ impl Learner {
                 self.m[m].short_since = None;
                 continue;
             }
-            let pred = self.predict(m, c, inp.volts);
-            let ratio = inp.omega[m] / pred;
-            if !(RATIO_MIN..=RATIO_MAX).contains(&ratio) {
+            let pred = self.predict(m, c, inp.pack_v);
+            let ratio = inp.omega_rads[m] / pred;
+            if !(MIN_RATIO..=MAX_RATIO).contains(&ratio) {
                 self.m[m].short_since = None;
                 continue;
             }
             let covered = self.level_covered(m, c);
-            let short = ratio < 1.0 - PLATEAU_SHORT;
+            let short = ratio < 1.0 - PLATEAU_SHORT_FRAC;
             let steady = covered && short && self.steady(m, now);
             let mo = &mut self.m[m];
             if !covered {
@@ -282,15 +282,15 @@ impl Learner {
                 let since = *mo.short_since.get_or_insert(now);
                 if now - since > PLATEAU_US && !mo.plateau {
                     mo.plateau = true;
-                    events[m] = Some(PlateauEvent { motor: m, t_us: now, level: c, omega: inp.omega[m], predicted: pred });
+                    events[m] = Some(PlateauEvent { motor: m, t_us: now, level: c, omega_rads: inp.omega_rads[m], predicted_rads: pred });
                 }
             } else {
                 mo.short_since = None;
                 mo.plateau = false;
             }
             if inp.new_omega[m] && inp.lifted && !inp.blind && !inp.touchdown && self.steady(m, now) {
-                self.m[m].last_predicted_measured_rads = (pred, inp.omega[m]);
-                self.learn(m, c, inp.omega[m] / inp.volts);
+                self.m[m].last_predicted_measured_rads = (pred, inp.omega_rads[m]);
+                self.learn(m, c, inp.omega_rads[m] / inp.pack_v);
             }
         }
         self.kf_step(inp, now);
@@ -301,7 +301,7 @@ impl Learner {
         let (k, a) = hat(level);
         let phi = [1.0 - a, a];
         let mo = &mut self.m[m];
-        let lambda = 1.0 - 1.0 / W_CAP;
+        let lambda = 1.0 - 1.0 / W_CAP_COUNT;
         let err = y - (phi[0] * mo.theta[k] + phi[1] * mo.theta[k + 1]);
         for (j, &p) in phi.iter().enumerate() {
             if p <= 0.0 {
@@ -316,7 +316,7 @@ impl Learner {
                 continue;
             }
             let i = k + j;
-            let mut v = mo.theta[i].max(CLAMP_LO * self.prior.0[i]).min(CLAMP_HI * self.prior.0[i]);
+            let mut v = mo.theta[i].max(CLAMP_LO_RATIO * self.prior.0[i]).min(CLAMP_HI_RATIO * self.prior.0[i]);
             if i > 0 {
                 v = v.max(mo.theta[i - 1]);
             }
@@ -331,13 +331,13 @@ impl Learner {
     fn kf_step(&mut self, inp: &Inputs, now: u64) {
         let dt = self.last_t_us.map_or(0.0, |t| now.saturating_sub(t) as f32 * 1e-6);
         self.last_t_us = Some(now);
-        let all = (0..4).all(|m| now.saturating_sub(inp.omega_t_us[m]) < ERPM_FRESH_US && inp.omega[m] > 0.0);
+        let all = (0..4).all(|m| now.saturating_sub(inp.omega_t_us[m]) < ERPM_FRESH_US && inp.omega_rads[m] > 0.0);
         if !(all && inp.lifted && !inp.blind && !inp.touchdown && inp.hover_ok && dt > 0.0 && dt < 0.1) {
             return;
         }
-        let s: f32 = inp.omega.iter().map(|w| w * w).sum();
+        let s: f32 = inp.omega_rads.iter().map(|w| w * w).sum();
         let raw = self.mg_n / s;
-        let (lo, hi) = (self.kf_card * (1.0 - KF_BOUND), self.kf_card * (1.0 + KF_BOUND));
+        let (lo, hi) = (self.kf_card * (1.0 - KF_BOUND_FRAC), self.kf_card * (1.0 + KF_BOUND_FRAC));
         let alpha = dt / (KF_TAU_S + dt);
         self.kf_hat = (self.kf_hat + alpha * (raw - self.kf_hat)).max(lo).min(hi);
     }
@@ -363,10 +363,10 @@ mod tests {
         Inputs {
             t_us,
             cmd: [level; 4],
-            omega: [w; 4],
+            omega_rads: [w; 4],
             omega_t_us: [t_us; 4],
             new_omega: [true; 4],
-            volts,
+            pack_v: volts,
             volts_valid: true,
             lifted: true,
             blind: false,
@@ -446,7 +446,7 @@ mod tests {
         let mut l = learner();
         let t = run(&mut l, 0, 20000, |t| inp(t, 500, 1.1, 15.0));
         let w = l.weights(0)[4];
-        assert!(w <= W_CAP + 1.0 && w > 0.95 * W_CAP, "{w}");
+        assert!(w <= W_CAP_COUNT + 1.0 && w > 0.95 * W_CAP_COUNT, "{w}");
         run(&mut l, t, 20000, |t| inp(t, 500, 1.0, 15.0));
         let want = prior().0[4];
         assert!((l.theta(0)[4] - want).abs() < 0.02 * want, "{} vs {want}", l.theta(0)[4]);
@@ -542,8 +542,8 @@ mod tests {
         let mut t = 0;
         for _ in 0..1000 {
             let mut i = inp(t, 500, 1.0, 15.0);
-            let w0 = i.omega[0];
-            i.omega = [0.8 * w0, 0.8 * w0, 0.8 * w0, 1.15 * w0];
+            let w0 = i.omega_rads[0];
+            i.omega_rads = [0.8 * w0, 0.8 * w0, 0.8 * w0, 1.15 * w0];
             l.update(&i);
             t += 5_000;
         }
@@ -590,7 +590,7 @@ mod tests {
         assert_eq!(n, 4, "one event per motor, once");
         let e0 = ev[0].unwrap();
         assert_eq!(e0.level, 800);
-        assert!(e0.omega < 0.91 * e0.predicted);
+        assert!(e0.omega_rads < 0.91 * e0.predicted_rads);
         assert_eq!(plateau_run(0.05, 400, true).1, 0);
     }
 
@@ -685,7 +685,7 @@ mod tests {
             let mut i = inp(t, level, ratio, 15.0);
             i.lifted = false;
             n += l.update(&i).iter().flatten().count();
-            run_ms = if ratio < 1.0 - PLATEAU_SHORT { run_ms + 5 } else { 0 };
+            run_ms = if ratio < 1.0 - PLATEAU_SHORT_FRAC { run_ms + 5 } else { 0 };
             longest = longest.max(run_ms);
         };
         for j in 0..=20u16 {
@@ -731,7 +731,7 @@ mod tests {
         let mut t = 0;
         for _ in 0..8000 {
             let mut i = inp(t, 500, 1.0, 15.0);
-            i.omega = [w; 4];
+            i.omega_rads = [w; 4];
             l.update(&i);
             t += 5_000;
         }
@@ -741,7 +741,7 @@ mod tests {
         let mut t = 0;
         for _ in 0..20000 {
             let mut i = inp(t, 500, 1.0, 15.0);
-            i.omega = [w; 4];
+            i.omega_rads = [w; 4];
             l.update(&i);
             t += 5_000;
         }
@@ -750,7 +750,7 @@ mod tests {
         let mut t = 0;
         for _ in 0..2000 {
             let mut i = inp(t, 500, 1.0, 15.0);
-            i.omega = [w; 4];
+            i.omega_rads = [w; 4];
             i.hover_ok = false;
             l.update(&i);
             t += 5_000;
@@ -783,7 +783,7 @@ mod tests {
             let level = k as u16 * KNOT_STEP;
             let span = (f32::from(level) - f32::from(LEVEL_MIN)) / (f32::from(LEVEL_MAX) - f32::from(LEVEL_MIN));
             let line = (SPEED_AT_LEVEL_MIN + span * (MAX_ROTOR_SPEED - SPEED_AT_LEVEL_MIN)) / CARD_LINE_V;
-            let want = if level <= PRIOR_KNEE_LEVEL { line } else { line.min(VENDOR_SPEED / VENDOR_V) };
+            let want = if level <= PRIOR_KNEE_LEVEL { line } else { line.min(VENDOR_SPEED_RADS / VENDOR_V) };
             assert!((v / want - 1.0).abs() < 1e-4, "knot {k}: {v} vs {want}");
         }
     }

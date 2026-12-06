@@ -73,10 +73,10 @@ const MAP_EVERY: u32 = 64;
 
 pub static FLIGHT_RC: TripleBuffer<RcSample> = TripleBuffer::new(RcSample {
     sticks: fw_core::rc::Sticks {
-        roll: 0.0,
-        pitch: 0.0,
-        throttle: 0.0,
-        yaw: 0.0,
+        roll_norm: 0.0,
+        pitch_norm: 0.0,
+        throttle_norm: 0.0,
+        yaw_norm: 0.0,
     },
     arm: false,
     switch6: fw_core::rc::Switch3::Low,

@@ -2,7 +2,7 @@ use core::f32::consts::PI;
 
 use crate::rotation::Rotation;
 
-pub const GRAVITY_MSS: f32 = 9.806_65;
+pub const GRAVITY_MPS2: f32 = 9.806_65;
 
 pub const GYRO_SAMPLES: u32 = 125;
 
@@ -12,11 +12,11 @@ pub const GYRO_FULL_SCALE_RADS: f32 = 2000.0 * PI / 180.0;
 
 pub const ACCEL_WINDOW: u32 = 50;
 
-pub const ACCEL_CONVERGENCE_MSS: f32 = 0.05;
+pub const ACCEL_CONVERGENCE_MPS2: f32 = 0.05;
 
 pub const ACCEL_WINDOWS: u32 = 20;
 
-pub const ACCEL_OFFSET_MAX_MSS: f32 = GRAVITY_MSS;
+pub const ACCEL_OFFSET_MAX_MPS2: f32 = GRAVITY_MPS2;
 
 pub const IMUS: usize = 2;
 
@@ -101,19 +101,19 @@ fn add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ImuOffsets {
     pub gyro_rads: [f32; 3],
-    pub accel_ms2: [f32; 3],
+    pub accel_mps2: [f32; 3],
 }
 
 impl ImuOffsets {
     pub const ZERO: Self = Self {
         gyro_rads: [0.0; 3],
-        accel_ms2: [0.0; 3],
+        accel_mps2: [0.0; 3],
     };
 
     pub fn remove(&self, gyro_rads: [f32; 3], accel_ms2: [f32; 3]) -> ([f32; 3], [f32; 3]) {
         (
             sub(gyro_rads, self.gyro_rads),
-            sub(accel_ms2, self.accel_ms2),
+            sub(accel_ms2, self.accel_mps2),
         )
     }
 
@@ -144,7 +144,7 @@ impl ImuOffsets {
     pub fn restore(&self, gyro_rads: [f32; 3], accel_ms2: [f32; 3]) -> ([f32; 3], [f32; 3]) {
         (
             add(gyro_rads, self.gyro_rads),
-            add(accel_ms2, self.accel_ms2),
+            add(accel_ms2, self.accel_mps2),
         )
     }
 }
@@ -224,10 +224,10 @@ impl GyroCal {
     }
 }
 
-pub const BODY_GRAVITY_MSS: [f32; 3] = [0.0, 0.0, -GRAVITY_MSS];
+pub const BODY_GRAVITY_MPS2: [f32; 3] = [0.0, 0.0, -GRAVITY_MPS2];
 
 pub fn board_gravity(board: Rotation) -> [f32; 3] {
-    board.rotate_inverse(BODY_GRAVITY_MSS)
+    board.rotate_inverse(BODY_GRAVITY_MPS2)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -269,11 +269,11 @@ impl AccelCal {
         self.windows += 1;
         let diff = self.last.map(|last| sub(last, average));
         if let (Some(last), Some(d)) = (self.last, diff)
-            && d.iter().map(|x| x * x).sum::<f32>() < ACCEL_CONVERGENCE_MSS * ACCEL_CONVERGENCE_MSS
+            && d.iter().map(|x| x * x).sum::<f32>() < ACCEL_CONVERGENCE_MPS2 * ACCEL_CONVERGENCE_MPS2
         {
             let mean = add(last, average).map(|x| 0.5 * x);
             let offset = sub(mean, self.expected);
-            self.done = Some(if offset.iter().all(|o| o.abs() <= ACCEL_OFFSET_MAX_MSS) {
+            self.done = Some(if offset.iter().all(|o| o.abs() <= ACCEL_OFFSET_MAX_MPS2) {
                 Ok(offset)
             } else {
                 Err(Failure::OffsetTooLarge)
@@ -554,7 +554,7 @@ mod tests {
         assert_eq!(MAG_RADIUS_MAX_UT, 95.0);
         assert_eq!(GYRO_SAMPLES, 125);
         assert_eq!(ACCEL_WINDOW * ACCEL_WINDOWS, 1000);
-        assert_eq!(ACCEL_OFFSET_MAX_MSS, 9.806_65);
+        assert_eq!(ACCEL_OFFSET_MAX_MPS2, 9.806_65);
     }
 
     #[test]
@@ -562,7 +562,7 @@ mod tests {
         let mut run = Run::start(Kind::Gyro, [true, true], Rotation::None).unwrap();
         let out = feed(&mut run, |seq| {
             let n = if seq % 2 == 0 { 0.001 } else { -0.001 };
-            (BIAS.map(|b| b + n), BODY_GRAVITY_MSS)
+            (BIAS.map(|b| b + n), BODY_GRAVITY_MPS2)
         });
         let Outcome::Done([Some(a), Some(b)]) = out else {
             panic!("{out:?}");
@@ -615,9 +615,9 @@ mod tests {
         g.push(8, BIAS);
         g.push(8, BIAS);
         assert_eq!(g.count(), 2);
-        let mut a = AccelCal::new(BODY_GRAVITY_MSS);
+        let mut a = AccelCal::new(BODY_GRAVITY_MPS2);
         for _ in 0..(ACCEL_WINDOW * 3) {
-            a.push(3, [0.0, 0.0, -GRAVITY_MSS]);
+            a.push(3, [0.0, 0.0, -GRAVITY_MPS2]);
         }
         assert_eq!(a.windows(), 0);
         let mut run = Run::start(Kind::Gyro, [true, true], Rotation::None).unwrap();
@@ -632,7 +632,7 @@ mod tests {
 
     #[test]
     fn the_level_accel_offset_is_the_mean_minus_body_gravity_on_z() {
-        let mean = [0.15, -0.21, -GRAVITY_MSS + 0.08];
+        let mean = [0.15, -0.21, -GRAVITY_MPS2 + 0.08];
         let mut run = Run::start(Kind::Accel, [true, true], Rotation::None).unwrap();
         let out = feed(&mut run, |seq| {
             let n = if seq % 2 == 0 { 0.01 } else { -0.01 };
@@ -643,7 +643,7 @@ mod tests {
         };
         assert!(close(a, [0.15, -0.21, 0.08], 1e-4), "{a:?}");
         assert_eq!(a, b);
-        let mut cal = AccelCal::new(BODY_GRAVITY_MSS);
+        let mut cal = AccelCal::new(BODY_GRAVITY_MPS2);
         for seq in 0..(2 * ACCEL_WINDOW) {
             cal.push(seq, mean);
         }
@@ -654,10 +654,10 @@ mod tests {
     #[test]
     fn the_accel_convergence_limit_is_ardupilots() {
         for (step, converges) in [(0.049f32, true), (0.051, false)] {
-            let mut cal = AccelCal::new(BODY_GRAVITY_MSS);
+            let mut cal = AccelCal::new(BODY_GRAVITY_MPS2);
             for seq in 0..(ACCEL_WINDOW * ACCEL_WINDOWS + 10) {
                 let w = (seq / ACCEL_WINDOW) as f32;
-                cal.push(seq, [w * step, 0.0, -GRAVITY_MSS]);
+                cal.push(seq, [w * step, 0.0, -GRAVITY_MPS2]);
             }
             if converges {
                 assert!(matches!(cal.result(), Some(Ok(_))), "{step}");
@@ -749,7 +749,7 @@ mod tests {
         let board = Rotation::Yaw90;
         let off = ImuOffsets {
             gyro_rads: GYRO_OFF,
-            accel_ms2: ACCEL_OFF,
+            accel_mps2: ACCEL_OFF,
         };
         let (gyro, accel) = ([0.3, -0.7, 1.1], [1.0, -2.0, 3.0]);
         let (pg, pa) = off.publish(MOUNT, board, gyro, accel);
@@ -791,11 +791,11 @@ mod tests {
 
     #[test]
     fn the_accel_reference_is_the_body_gravity_in_the_board_frame() {
-        assert_eq!(board_gravity(Rotation::None), [0.0, 0.0, -GRAVITY_MSS]);
-        assert_eq!(board_gravity(Rotation::Roll180), [0.0, 0.0, GRAVITY_MSS]);
+        assert_eq!(board_gravity(Rotation::None), [0.0, 0.0, -GRAVITY_MPS2]);
+        assert_eq!(board_gravity(Rotation::Roll180), [0.0, 0.0, GRAVITY_MPS2]);
         assert!(close(
             board_gravity(Rotation::Yaw90),
-            [0.0, 0.0, -GRAVITY_MSS],
+            [0.0, 0.0, -GRAVITY_MPS2],
             1e-6
         ));
         assert_eq!(
@@ -808,7 +808,7 @@ mod tests {
     fn offsets_are_removed_and_restored() {
         let off = ImuOffsets {
             gyro_rads: BIAS,
-            accel_ms2: [0.1, -0.2, 0.3],
+            accel_mps2: [0.1, -0.2, 0.3],
         };
         let (g, a) = off.remove([0.1, 0.2, 0.3], [1.0, 2.0, 3.0]);
         assert!(close(g, [0.088, 0.234, 0.295], 1e-6));
@@ -991,10 +991,10 @@ mod tests {
     #[test]
     fn accel_converges_on_the_length_of_the_difference_and_offsets_the_mean_of_the_two_averages() {
         let drive = |step: [f32; 3]| {
-            let mut cal = AccelCal::new(BODY_GRAVITY_MSS);
+            let mut cal = AccelCal::new(BODY_GRAVITY_MPS2);
             for seq in 0..(ACCEL_WINDOW * 2) {
                 let w = (seq / ACCEL_WINDOW) as f32;
-                cal.push(seq, [w * step[0], w * step[1], -GRAVITY_MSS + w * step[2]]);
+                cal.push(seq, [w * step[0], w * step[1], -GRAVITY_MPS2 + w * step[2]]);
             }
             cal
         };
@@ -1013,7 +1013,7 @@ mod tests {
     #[test]
     fn the_accel_offset_limit_is_per_axis_and_inclusive_at_gravity() {
         let run = |sample: [f32; 3]| {
-            let mut cal = AccelCal::new(BODY_GRAVITY_MSS);
+            let mut cal = AccelCal::new(BODY_GRAVITY_MPS2);
             for seq in 0..(2 * ACCEL_WINDOW) {
                 cal.push(seq, sample);
             }
@@ -1021,12 +1021,12 @@ mod tests {
         };
         assert_eq!(
             run([0.0, 0.0, 0.0]),
-            Some(Ok([0.0, 0.0, GRAVITY_MSS]))
+            Some(Ok([0.0, 0.0, GRAVITY_MPS2]))
         );
         for axis in 0..3 {
-            for (excess, ok) in [(GRAVITY_MSS - 0.01, true), (GRAVITY_MSS + 0.01, false)] {
+            for (excess, ok) in [(GRAVITY_MPS2 - 0.01, true), (GRAVITY_MPS2 + 0.01, false)] {
                 for sign in [1.0, -1.0] {
-                    let mut sample = BODY_GRAVITY_MSS;
+                    let mut sample = BODY_GRAVITY_MPS2;
                     sample[axis] += sign * excess;
                     let result = run(sample);
                     if ok {

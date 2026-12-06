@@ -8,7 +8,7 @@ use core::cell::Cell;
 use fw_core::rc::RcSource;
 use std::vec::Vec;
 
-const REST: [f32; 3] = [0.0, 0.0, -GRAVITY_MSS];
+const REST: [f32; 3] = [0.0, 0.0, -GRAVITY_MPS2];
 
 const NE_ALTITUDE: Valid = Valid { position_ne: true, ..ALTITUDE };
 
@@ -26,7 +26,7 @@ fn band(k: u64) -> [f32; 3] {
 }
 
 fn g_frac(x: f32) -> [f32; 3] {
-    [0.0, 0.0, -x * GRAVITY_MSS]
+    [0.0, 0.0, -x * GRAVITY_MPS2]
 }
 
 struct Rig {
@@ -48,14 +48,14 @@ impl Rig {
 
     fn nav(&self, down_m: f32, v_d: f32) {
         let mut n = nav_at(down_m, self.valid);
-        n.velocity_ms[2] = v_d;
+        n.velocity_mps[2] = v_d;
         self.cell.set(n);
     }
 
     fn step_at(&mut self, t: u64, arm: Option<bool>, throttle: f32, f_ms2: [f32; 3]) -> StepOut {
         self.t = t;
         let rc = arm.map(|arm| RcSample {
-            sticks: Sticks { roll: 0.0, pitch: 0.0, throttle, yaw: 0.0 },
+            sticks: Sticks { roll_norm: 0.0, pitch_norm: 0.0, throttle_norm: throttle, yaw_norm: 0.0 },
             arm,
             switch6: self.switch6,
             source: self.source,
@@ -63,7 +63,7 @@ impl Rig {
             t_us: t,
         });
         let mut i = input(t, rc);
-        i.sensors.imu1.reading.accel_ms2 = f_ms2;
+        i.sensors.imu1.reading.accel_mps2 = f_ms2;
         self.f.step(&i)
     }
 
@@ -109,7 +109,7 @@ impl Rig {
 
     fn fall_nav(&self, stop: u64, t: u64) {
         let s = (t - stop) as f32 * 1e-6;
-        self.nav(STOP_D + 0.5 * GRAVITY_MSS * s * s, GRAVITY_MSS * s);
+        self.nav(STOP_D + 0.5 * GRAVITY_MPS2 * s * s, GRAVITY_MPS2 * s);
     }
 
     fn on_at(&mut self, stop: u64, t: u64, throttle: f32, f_ms2: [f32; 3]) -> StepOut {
@@ -145,7 +145,7 @@ fn log_346_trace_restarts_at_0_63_s_into_altitude_with_no_home() {
         let [x, _, z] = band(504);
         let f_x100 = (libm::sqrtf(x * x + z * z) * 100.0 + 0.5) as u32;
         assert_eq!(r.f.arm_note(), Some(ArmNote::Restart { t_ms: 630, f_x100, thr_x100: 74 }));
-        let mg = MASS * GRAVITY_MSS;
+        let mg = MASS * GRAVITY_MPS2;
         for k in 1..=80u64 {
             r.fall_nav(stop, r.t + DT_US);
             let o = r.step((k % 8 == 0).then_some(true), 0.74, band(504 + k));
@@ -351,7 +351,7 @@ fn raw_log_346_replay_restarts() {
         assert_eq!(notes, [(621_318_540, FallNote::On)], "{switch6:?}");
         assert!(o.armed && o.motors.throttles().is_some(), "{switch6:?}: restart");
         assert!(matches!(r.f.arm_note(), Some(ArmNote::Restart { t_ms: 629, thr_x100: 74, .. })), "{:?}", r.f.arm_note());
-        let mg = MASS * GRAVITY_MSS;
+        let mg = MASS * GRAVITY_MPS2;
         for k in 1..=80u64 {
             r.fall_nav(stop, r.t + DT_US);
             let o = r.step((k % 8 == 0).then_some(true), 0.741, band(k));

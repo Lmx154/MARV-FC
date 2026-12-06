@@ -11,8 +11,8 @@ use crate::gnc::{
 use crate::mahony::DT_MAX_US;
 use crate::motor_learn::{self, Learner, Prior};
 use crate::quat;
-use crate::tuning::{Gains, PILOT_SPEED_XY_MAX_MS, PILOT_SPEED_XY_MIN_MS, Tuning, full_thrust_n};
-use fw_core::calib::GRAVITY_MSS;
+use crate::tuning::{Gains, PILOT_SPEED_XY_MAX_MPS, PILOT_SPEED_XY_MIN_MPS, Tuning, full_thrust_n};
+use fw_core::calib::GRAVITY_MPS2;
 use fw_core::dflog::{self, FLIGHT_TYPES};
 use fw_core::esc::LINES;
 use fw_core::handshake::Handshake;
@@ -27,12 +27,19 @@ pub struct FlightInputs {
     pub sensors: Sensors,
     pub rc: Option<RcSample>,
     pub erpm: [Option<(u32, u64)>; LINES],
-    pub pack_v: Option<(f32, u64)>,
+    pub pack_v: Option<PackReading>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PackReading {
+    pub pack_v: f32,
+    pub t_us: u64,
 }
 
 pub const PACK_V_MAX_AGE_US: u64 = 500_000;
 
-pub const PACK_V_VALID: (f32, f32) = (10.0, 17.5);
+pub const PACK_VALID_MIN_V: f32 = 10.0;
+pub const PACK_VALID_MAX_V: f32 = 17.5;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StepOut {
@@ -45,7 +52,7 @@ pub struct StepOut {
     pub setpoint: Setpoint,
     pub demand: Result<ThrustTorque, Refused>,
     pub allocation: Option<Allocation>,
-    pub attitude_sp: [f32; 4],
+    pub attitude_sp_quat: [f32; 4],
     pub rate: RateLog,
 }
 
@@ -70,31 +77,31 @@ pub const NOTCH_POLES_RANGE: core::ops::RangeInclusive<i32> = 2..=64;
 
 const THROTTLE_CENTRE: f32 = 0.5;
 
-pub const LAND_SPEED_MS: f32 = 0.5;
+pub const LAND_SPEED_MPS: f32 = 0.5;
 
-pub const LAND_SPEED_HIGH_MS: f32 = 1.5;
+pub const LAND_SPEED_HIGH_MPS: f32 = 1.5;
 
 
 pub const LAND_ALT_LOW_M: f32 = 10.0;
 
-pub const LAND_RATE_ACC_MSS: f32 = 1.0;
+pub const LAND_RATE_ACC_MPS2: f32 = 1.0;
 
 const LAND_SLOW_MARGIN_M: f32 =
-    (LAND_SPEED_HIGH_MS * LAND_SPEED_HIGH_MS - LAND_SPEED_MS * LAND_SPEED_MS) / (2.0 * LAND_RATE_ACC_MSS);
+    (LAND_SPEED_HIGH_MPS * LAND_SPEED_HIGH_MPS - LAND_SPEED_MPS * LAND_SPEED_MPS) / (2.0 * LAND_RATE_ACC_MPS2);
 
-const HOME_VD_MAX_MS: f32 = LAND_SPEED_MS;
+const HOME_VD_MAX_MPS: f32 = LAND_SPEED_MPS;
 
-const _: () = assert!((LAND_SPEED_HIGH_MS + HOME_VD_MAX_MS) / LAND_RATE_ACC_MSS <= 2.0);
+const _: () = assert!((LAND_SPEED_HIGH_MPS + HOME_VD_MAX_MPS) / LAND_RATE_ACC_MPS2 <= 2.0);
 
-const HOME_WAIT_US: u64 = (guidance::LEG_CLIMB_MS / LAND_RATE_ACC_MSS * 1e6) as u64;
+const HOME_WAIT_US: u64 = (guidance::LEG_CLIMB_MPS / LAND_RATE_ACC_MPS2 * 1e6) as u64;
 
-pub const BLIND_BELOW_HOVER_MSS: f32 = 0.3;
+pub const BLIND_BELOW_HOVER_MPS2: f32 = 0.3;
 
-const BLIND_THROTTLE: f32 = THROTTLE_CENTRE * (1.0 - BLIND_BELOW_HOVER_MSS / GRAVITY_MSS);
+const BLIND_THROTTLE: f32 = THROTTLE_CENTRE * (1.0 - BLIND_BELOW_HOVER_MPS2 / GRAVITY_MPS2);
 
 const HOVER_TC_S: f32 = 10.0;
 
-const HOVER_VD_MAX_MS: f32 = 0.6;
+const HOVER_VD_MAX_MPS: f32 = 0.6;
 
 const HOVER_TAN_ROLL_MAX: f32 = 0.087_488_66;
 const HOVER_SIN_PITCH_MAX: f32 = 0.087_155_74;
@@ -145,7 +152,7 @@ const HOVER_VALID_US: u64 = 10_000_000;
 
 const TOUCHDOWN_ACCEL_LPF_HZ: f32 = 1.0;
 
-const TOUCHDOWN_ACCEL_MAX_MSS: f32 = 1.0;
+const TOUCHDOWN_ACCEL_MAX_MPS2: f32 = 1.0;
 
 const TOUCHDOWN_ROT_MAX_RADS: f32 = 20.0 * (core::f32::consts::PI / 180.0);
 
@@ -159,9 +166,9 @@ const CRASH_COS_LEAN_MIN: f32 = 0.965_925_8;
 
 const CRASH_COS_ERROR_MIN: f32 = 0.866_025_4;
 
-const CRASH_ACCEL_MAX_MSS: f32 = 3.0;
+const CRASH_ACCEL_MAX_MPS2: f32 = 3.0;
 
-const CRASH_SPEED_MAX_MS: f32 = 10.0;
+const CRASH_SPEED_MAX_MPS: f32 = 10.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CrashStatus {
@@ -186,7 +193,7 @@ pub const MISSION_OFF: GdnTargets = GdnTargets {
     return_m: 0.0,
     plan_id: 0,
     heights_ok: false,
-    alt_max_m: fw_core::mission::ALT_MAX_DEFAULT,
+    alt_max_m: fw_core::mission::ALT_MAX_DEFAULT_M,
 };
 
 fn home_to_waypoint_m(origin: &GeoPoint, home: &hands_off::Home, (lat_e7, lon_e7): (i32, i32)) -> f32 {
@@ -225,17 +232,17 @@ struct StickShaper {
     angle_max_rad: f32,
     pilot_y_rate_rads: f32,
     pilot_thrust_max_g: f32,
-    pilot_speed_up_ms: f32,
-    pilot_speed_dn_ms: f32,
-    pilot_thr_dz: f32,
+    pilot_speed_up_mps: f32,
+    pilot_speed_dn_mps: f32,
+    pilot_thr_dz_frac: f32,
     pilot_alt_lead_s: f32,
-    pilot_speed_xy_ms: f32,
-    pilot_xy_dz: f32,
-    pilot_y_dz: f32,
-    pilot_hold_speed_ms: f32,
+    pilot_speed_xy_mps: f32,
+    pilot_xy_dz_frac: f32,
+    pilot_y_dz_frac: f32,
+    pilot_hold_speed_mps: f32,
     target_d: Option<f32>,
     target_ne: Option<[f32; 2]>,
-    land_rate_d_ms: Option<f32>,
+    land_rate_d_mps: Option<f32>,
     brake_only: bool,
     descend: bool,
     t_prev_us: Option<u64>,
@@ -269,44 +276,44 @@ impl StickShaper {
 
     fn stick_rate_d(&self, throttle: f32) -> f32 {
         let thr = throttle.clamp(0.0, 1.0);
-        let low = THROTTLE_CENTRE - self.pilot_thr_dz;
-        let high = THROTTLE_CENTRE + self.pilot_thr_dz;
+        let low = THROTTLE_CENTRE - self.pilot_thr_dz_frac;
+        let high = THROTTLE_CENTRE + self.pilot_thr_dz_frac;
         if thr < low {
-            self.pilot_speed_dn_ms * (low - thr) / low
+            self.pilot_speed_dn_mps * (low - thr) / low
         } else if thr > high {
-            -self.pilot_speed_up_ms * (thr - high) / low
+            -self.pilot_speed_up_mps * (thr - high) / low
         } else {
             0.0
         }
     }
 
     fn altitude(&mut self, nav: &NavState, dt_s: f32) -> Setpoint {
-        let (attitude, heading_rate_rads, _) = self.attitude_setpoint(nav);
-        let (down_m, velocity_d_ms) = self.height_target(nav, dt_s);
+        let (attitude_quat, heading_rate_rads, _) = self.attitude_setpoint(nav);
+        let (down_m, velocity_d_mps) = self.height_target(nav, dt_s);
         Setpoint::Altitude {
-            attitude,
+            attitude_quat,
             heading_rate_rads,
             down_m,
-            velocity_d_ms,
+            velocity_d_mps,
         }
     }
 
     fn height_target(&mut self, nav: &NavState, dt_s: f32) -> (f32, f32) {
         let d = nav.position_m[2];
-        let throttle = if self.descend { 0.0 } else { self.sticks.throttle };
-        let v_ff = self.land_rate_d_ms.unwrap_or_else(|| self.stick_rate_d(throttle));
+        let throttle = if self.descend { 0.0 } else { self.sticks.throttle_norm };
+        let v_ff = self.land_rate_d_mps.unwrap_or_else(|| self.stick_rate_d(throttle));
         let target = match self.target_d {
             None => d,
             Some(target) => {
                 #[cfg(not(test))]
-                let seat = self.land_rate_d_ms.is_some();
+                let seat = self.land_rate_d_mps.is_some();
                 #[cfg(test)]
-                let seat = self.land_rate_d_ms.is_some() && !self.seat_off;
+                let seat = self.land_rate_d_mps.is_some() && !self.seat_off;
                 let target = if seat { target.max(d) } else { target };
                 let limit = if v_ff > 0.0 {
-                    self.pilot_speed_dn_ms
+                    self.pilot_speed_dn_mps
                 } else {
-                    self.pilot_speed_up_ms
+                    self.pilot_speed_up_mps
                 };
                 let within = libm::fabsf(d - target) < limit * self.pilot_alt_lead_s;
                 #[cfg(test)]
@@ -319,11 +326,11 @@ impl StickShaper {
     }
 
     fn stick_xy(&self, s: f32) -> f32 {
-        Self::dead_zone(s, self.pilot_xy_dz)
+        Self::dead_zone(s, self.pilot_xy_dz_frac)
     }
 
     fn heading_rate(&self, yaw: f32) -> f32 {
-        Self::dead_zone(yaw, self.pilot_y_dz) * self.pilot_y_rate_rads
+        Self::dead_zone(yaw, self.pilot_y_dz_frac) * self.pilot_y_rate_rads
     }
 
     fn dead_zone(s: f32, dz: f32) -> f32 {
@@ -335,22 +342,22 @@ impl StickShaper {
     }
 
     fn position(&mut self, nav: &NavState, dt_s: f32) -> Setpoint {
-        let (down_m, velocity_d_ms) = self.height_target(nav, dt_s);
-        let [w, _, _, z] = nav.attitude;
+        let (down_m, velocity_d_mps) = self.height_target(nav, dt_s);
+        let [w, _, _, z] = nav.attitude_quat;
         let psi = 2.0 * libm::atan2f(z, w);
-        let (mut sx, mut sy) = (self.stick_xy(self.sticks.pitch), self.stick_xy(self.sticks.roll));
+        let (mut sx, mut sy) = (self.stick_xy(self.sticks.pitch_norm), self.stick_xy(self.sticks.roll_norm));
         let n = libm::sqrtf(sx * sx + sy * sy);
         if n > 1.0 {
             sx /= n;
             sy /= n;
         }
         let (s, c) = (libm::sinf(psi), libm::cosf(psi));
-        let v = self.pilot_speed_xy_ms;
+        let v = self.pilot_speed_xy_mps;
         let v_ff = [v * (c * sx - s * sy), v * (s * sx + c * sy)];
         let [pn, pe, _] = nav.position_m;
-        let [vn, ve, _] = nav.velocity_ms;
+        let [vn, ve, _] = nav.velocity_mps;
         let brake = sx == 0.0 && sy == 0.0;
-        let stopped = libm::sqrtf(vn * vn + ve * ve) < self.pilot_hold_speed_ms;
+        let stopped = libm::sqrtf(vn * vn + ve * ve) < self.pilot_hold_speed_mps;
         #[cfg(test)]
         let stopped = stopped || self.capture_any_speed;
         self.target_ne = match self.target_ne {
@@ -362,20 +369,20 @@ impl StickShaper {
         let [tn, te] = self.target_ne.unwrap_or([pn, pe]);
         Setpoint::Position {
             position_m: [tn, te, down_m],
-            velocity_ms: [v_ff[0], v_ff[1], velocity_d_ms],
+            velocity_mps: [v_ff[0], v_ff[1], velocity_d_mps],
             heading_rad: psi,
-            heading_rate_rads: self.heading_rate(self.sticks.yaw),
-            accel_d_mss: 0.0,
-            accel_ne_mss: [0.0; 2],
+            heading_rate_rads: self.heading_rate(self.sticks.yaw_norm),
+            accel_d_mps2: 0.0,
+            accel_ne_mps2: [0.0; 2],
         }
     }
 
     fn attitude_setpoint(&self, nav: &NavState) -> ([f32; 4], f32, f32) {
         let Sticks {
-            roll,
-            pitch,
-            throttle,
-            yaw,
+            roll_norm: roll,
+            pitch_norm: pitch,
+            throttle_norm: throttle,
+            yaw_norm: yaw,
         } = self.sticks;
         let (vx, vy) = (self.angle_max_rad * roll, -self.angle_max_rad * pitch);
         let n = libm::sqrtf(vx * vx + vy * vy);
@@ -386,13 +393,13 @@ impl StickShaper {
         } else {
             [1.0, 0.0, 0.0, 0.0]
         };
-        let [w, _, _, z] = nav.attitude;
+        let [w, _, _, z] = nav.attitude_quat;
         let heading = if nav.valid.tilt {
             quat::normalise([w, 0.0, 0.0, z])
         } else {
             [1.0, 0.0, 0.0, 0.0]
         };
-        let hover = MASS * GRAVITY_MSS;
+        let hover = MASS * GRAVITY_MPS2;
         let full = full_thrust_n(self.pilot_thrust_max_g);
         let thrust_n = if throttle <= 0.5 {
             2.0 * throttle * hover
@@ -403,7 +410,7 @@ impl StickShaper {
     }
 
     fn throttle_for(&self, thrust_n: f32) -> f32 {
-        let hover = MASS * GRAVITY_MSS;
+        let hover = MASS * GRAVITY_MPS2;
         if thrust_n <= hover {
             thrust_n / (2.0 * hover)
         } else {
@@ -412,9 +419,9 @@ impl StickShaper {
     }
 
     fn angle(&self, nav: &NavState) -> Setpoint {
-        let (attitude, heading_rate_rads, thrust_n) = self.attitude_setpoint(nav);
+        let (attitude_quat, heading_rate_rads, thrust_n) = self.attitude_setpoint(nav);
         Setpoint::Attitude {
-            attitude,
+            attitude_quat,
             heading_rate_rads,
             thrust_n,
         }
@@ -457,14 +464,14 @@ pub struct Flight<E: Estimator, C: Controller, A: Allocator> {
     leg_home: bool,
     home_since_us: Option<u64>,
     track_error_m: Option<f32>,
-    accel_ef_mss: [f32; 3],
+    accel_ef_mps2: [f32; 3],
     still_us: u64,
     #[cfg(test)]
     still: bool,
     descent_prev: bool,
     quiet_us: u64,
     probe_us: Option<u64>,
-    land_rate_ms: Option<f32>,
+    land_rate_mps: Option<f32>,
     hover_n: f32,
     hover_us: u64,
     blind_us: u64,
@@ -519,25 +526,25 @@ impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
             gate: Gate::new(tuning, handshake),
             shaper: StickShaper {
                 sticks: Sticks {
-                    roll: 0.0,
-                    pitch: 0.0,
-                    throttle: 0.0,
-                    yaw: 0.0,
+                    roll_norm: 0.0,
+                    pitch_norm: 0.0,
+                    throttle_norm: 0.0,
+                    yaw_norm: 0.0,
                 },
                 angle_max_rad: tuning.angle_max_rad,
                 pilot_y_rate_rads: tuning.pilot_y_rate_rads,
                 pilot_thrust_max_g: tuning.pilot_thrust_max_g,
-                pilot_speed_up_ms: tuning.pilot_speed_up_ms,
-                pilot_speed_dn_ms: tuning.pilot_speed_dn_ms,
-                pilot_thr_dz: tuning.pilot_thr_dz,
+                pilot_speed_up_mps: tuning.pilot_speed_up_mps,
+                pilot_speed_dn_mps: tuning.pilot_speed_dn_mps,
+                pilot_thr_dz_frac: tuning.pilot_thr_dz_frac,
                 pilot_alt_lead_s: tuning.pilot_alt_lead_s,
-                pilot_speed_xy_ms: tuning.pilot_speed_xy_ms,
-                pilot_xy_dz: tuning.pilot_xy_dz,
-                pilot_y_dz: tuning.pilot_y_dz,
-                pilot_hold_speed_ms: tuning.pilot_hold_speed_ms,
+                pilot_speed_xy_mps: tuning.pilot_speed_xy_mps,
+                pilot_xy_dz_frac: tuning.pilot_xy_dz_frac,
+                pilot_y_dz_frac: tuning.pilot_y_dz_frac,
+                pilot_hold_speed_mps: tuning.pilot_hold_speed_mps,
                 target_d: None,
                 target_ne: None,
-                land_rate_d_ms: None,
+                land_rate_d_mps: None,
                 brake_only: false,
                 descend: false,
                 t_prev_us: None,
@@ -562,10 +569,10 @@ impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
             sure_lifted: SureLifted::new(),
             land_detect_us: tuning.land_detect_us,
             last_us: None,
-            ground_thrust_n: tuning.ground_thrust_g * MASS * GRAVITY_MSS,
+            ground_thrust_n: tuning.ground_thrust_g * MASS * GRAVITY_MPS2,
             floor_n: CardAllocator::new().collective_range().0,
             full_n: CardAllocator::new().collective_range().1,
-            speed_pending: tuning.pilot_speed_xy_ms,
+            speed_pending: tuning.pilot_speed_xy_mps,
             notch_pending: NOTCH_POLES_DEFAULT,
             notch: NOTCH_POLES_DEFAULT,
             gains_pending: Gains::of(tuning),
@@ -584,15 +591,15 @@ impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
             leg_home: false,
             home_since_us: None,
             track_error_m: None,
-            accel_ef_mss: [0.0; 3],
+            accel_ef_mps2: [0.0; 3],
             still_us: 0,
             descent_prev: false,
             #[cfg(test)]
             still: false,
             quiet_us: 0,
             probe_us: None,
-            land_rate_ms: None,
-            hover_n: MASS * GRAVITY_MSS,
+            land_rate_mps: None,
+            hover_n: MASS * GRAVITY_MPS2,
             hover_us: 0,
             blind_us: 0,
             blind_sum: 0.0,
@@ -639,7 +646,7 @@ impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
     }
 
     pub fn card_learner() -> Learner {
-        Learner::new(Prior::card(), marv_card::K_F, MASS * GRAVITY_MSS)
+        Learner::new(Prior::card(), marv_card::K_F, MASS * GRAVITY_MPS2)
     }
 
     pub fn set_learner(&mut self, learner: &'static mut Learner) {
@@ -663,7 +670,7 @@ impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
     }
 
     pub fn set_pilot_speed_xy(&mut self, ms: f32) -> bool {
-        let ok = (PILOT_SPEED_XY_MIN_MS..=PILOT_SPEED_XY_MAX_MS).contains(&ms);
+        let ok = (PILOT_SPEED_XY_MIN_MPS..=PILOT_SPEED_XY_MAX_MPS).contains(&ms);
         if ok {
             self.speed_pending = ms;
         }
@@ -717,7 +724,7 @@ impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
     }
 
     pub fn card_check_pct(&self) -> Option<u16> {
-        let r = self.hover_n / (MASS * GRAVITY_MSS);
+        let r = self.hover_n / (MASS * GRAVITY_MPS2);
         (self.hover_us >= HOVER_VALID_US && libm::fabsf(r - 1.0) > CARD_CHECK_FRAC).then(|| (r * 100.0 + 0.5).min(999.0) as u16)
     }
 
@@ -778,7 +785,7 @@ impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
     }
 
     pub fn speed_xy_in_force(&self) -> f32 {
-        self.shaper.pilot_speed_xy_ms
+        self.shaper.pilot_speed_xy_mps
     }
 
     pub fn gains_in_force(&self) -> Gains {
@@ -807,7 +814,7 @@ impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
         #[cfg(not(test))]
         let disarmed = !self.gate.armed();
         if disarmed {
-            self.shaper.pilot_speed_xy_ms = self.speed_pending;
+            self.shaper.pilot_speed_xy_mps = self.speed_pending;
             self.controller.set_speed_limit_xy(self.speed_pending);
             self.notch = self.notch_pending;
             self.gains = self.gains_pending;
@@ -846,15 +853,15 @@ impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
         self.estimator.set_armed(self.gate.armed());
         let reading = &inputs.sensors.imu1.reading;
         let finite = reading.gyro_rads.iter().all(|v| v.is_finite())
-            && reading.accel_ms2.iter().all(|v| v.is_finite());
+            && reading.accel_mps2.iter().all(|v| v.is_finite());
         let nav = if finite {
             self.estimator.update(&inputs.sensors)
         } else {
             NavState {
                 t_us,
-                attitude: [1.0, 0.0, 0.0, 0.0],
+                attitude_quat: [1.0, 0.0, 0.0, 0.0],
                 rates_rads: [0.0; 3],
-                velocity_ms: [0.0; 3],
+                velocity_mps: [0.0; 3],
                 position_m: [0.0; 3],
                 valid: Valid::NONE,
                 sigma: None,
@@ -897,7 +904,7 @@ impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
             tier,
             position_ne_m: [nav.position_m[0], nav.position_m[1]],
             position_ne_valid: nav.valid.position_ne,
-            velocity_ne_ms: [nav.velocity_ms[0], nav.velocity_ms[1]],
+            velocity_ne_mps: [nav.velocity_mps[0], nav.velocity_mps[1]],
             velocity_ne_valid: nav.valid.velocity_ne,
             position_d_m: nav.position_m[2],
             position_d_valid: nav.valid.position_d,
@@ -910,12 +917,12 @@ impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
             battery_critical,
             battery_low: self.battery_low,
             track_error_m: self.track_error_m,
-            speed_xy_ms: self.shaper.pilot_speed_xy_ms,
+            speed_xy_mps: self.shaper.pilot_speed_xy_mps,
             td_held: td_in,
             restart: self.restart_armed,
         });
         self.command_result = ho.command;
-        self.controller.set_speed_limit_xy(ho.speed_limit_xy_ms);
+        self.controller.set_speed_limit_xy(ho.speed_limit_xy_mps);
         let batt_on = batt_on && ho.state == State::Pilot;
         let selected = if ho.synthetic_sticks {
             Mode::Position
@@ -945,7 +952,7 @@ impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
         let hover_valid = self.hover_us >= HOVER_VALID_US;
         let blind_start = match self.blind_trim_n {
             Some(c) => self.shaper.throttle_for(c),
-            None if hover_valid => self.shaper.throttle_for(self.hover_n - MASS * BLIND_BELOW_HOVER_MSS),
+            None if hover_valid => self.shaper.throttle_for(self.hover_n - MASS * BLIND_BELOW_HOVER_MPS2),
             None => BLIND_THROTTLE,
         };
         let blind_throttle = match self.probe_us {
@@ -962,33 +969,33 @@ impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
         let high = ho
             .home
             .is_some_and(|h| nav.valid.position_d && h.d_m - nav.position_m[2] > LAND_ALT_LOW_M + LAND_SLOW_MARGIN_M);
-        let rate = if high { LAND_SPEED_HIGH_MS } else { LAND_SPEED_MS };
-        let v_d = nav.velocity_ms[2];
+        let rate = if high { LAND_SPEED_HIGH_MPS } else { LAND_SPEED_MPS };
+        let v_d = nav.velocity_mps[2];
         let start = if nav.valid.velocity_d && v_d.is_finite() {
-            v_d.max(-self.shaper.pilot_speed_up_ms).min(self.shaper.pilot_speed_dn_ms)
+            v_d.max(-self.shaper.pilot_speed_up_mps).min(self.shaper.pilot_speed_dn_mps)
         } else {
             rate
         };
-        self.land_rate_ms = (ho.landing || ho.takeover_descent).then(|| match self.land_rate_ms {
+        self.land_rate_mps = (ho.landing || ho.takeover_descent).then(|| match self.land_rate_mps {
             None => start,
             Some(v) => {
-                let dv = LAND_RATE_ACC_MSS * dt_us as f32 * 1e-6;
+                let dv = LAND_RATE_ACC_MPS2 * dt_us as f32 * 1e-6;
                 if libm::fabsf(rate - v) <= dv { rate } else { v + libm::copysignf(dv, rate - v) }
             }
         });
         let real = self.shaper.sticks;
         if ho.synthetic_sticks {
             self.shaper.sticks = Sticks {
-                roll: 0.0,
-                pitch: 0.0,
-                throttle: match ho.state {
+                roll_norm: 0.0,
+                pitch_norm: 0.0,
+                throttle_norm: match ho.state {
                     State::Blind => blind_throttle,
                     _ if mode == Mode::Angle && hover_valid => self.shaper.throttle_for(self.hover_n),
                     _ => THROTTLE_CENTRE,
                 },
-                yaw: 0.0,
+                yaw_norm: 0.0,
             };
-            self.shaper.land_rate_d_ms = self.land_rate_ms;
+            self.shaper.land_rate_d_mps = self.land_rate_mps;
             self.shaper.brake_only = ho.land_law == Some(LandLaw::Brake);
             if matches!(was, State::Pilot | State::Stop) {
                 self.shaper.target_ne = None;
@@ -1016,17 +1023,17 @@ impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
                     Some(hands_off::StartAt::KeptPlace) => self.legs.active(),
                     _ => 0,
                 };
-                let [w, _, _, z] = nav.attitude;
+                let [w, _, _, z] = nav.attitude_quat;
                 self.leg_heading_rad = 2.0 * libm::atan2f(z, w);
-                let speed = ho.speed_limit_xy_ms;
+                let speed = ho.speed_limit_xy_mps;
                 let entered = match (ho.home, self.estimator.origin()) {
                     (Some(h), _) if ho.state == State::Return => {
-                        let home = guidance::Home { ne: h.ne_m, d: h.d_m };
+                        let home = guidance::Home { ne_m: h.ne_m, d_m: h.d_m };
                         let h_r = ho.return_height_m.unwrap_or(f32::NAN);
                         self.legs.enter_return(nav.position_m, home, h_r, self.mission.radius_m, speed)
                     }
                     (Some(h), Some(origin)) => {
-                        let home = guidance::Home { ne: h.ne_m, d: h.d_m };
+                        let home = guidance::Home { ne_m: h.ne_m, d_m: h.d_m };
                         self.legs.enter(nav.position_m, home, &origin, &self.mission, start, speed)
                     }
                     _ => false,
@@ -1039,31 +1046,31 @@ impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
             let leg = self.legs.step(dt_us as f32 * 1e-6, nav.position_m, nav.valid.position_ne, lead_ok);
             let auto = ho.state == State::Auto;
             self.leg_done = auto && matches!(leg.phase, LegPhase::Done | LegPhase::Idle);
-            let v_d = nav.velocity_ms[2];
+            let v_d = nav.velocity_mps[2];
             if !auto && leg.phase == LegPhase::Home {
                 self.home_since_us.get_or_insert(t_us);
             }
             let waited = self.home_since_us.is_some_and(|t0| t_us.saturating_sub(t0) >= HOME_WAIT_US);
             #[cfg(test)]
             let waited = waited && !self.home_wait_off;
-            let settled = !(nav.valid.velocity_d && v_d.is_finite()) || libm::fabsf(v_d) < HOME_VD_MAX_MS || waited;
+            let settled = !(nav.valid.velocity_d && v_d.is_finite()) || libm::fabsf(v_d) < HOME_VD_MAX_MPS || waited;
             self.leg_home = !auto && (leg.phase == LegPhase::Idle || (leg.phase == LegPhase::Home && settled));
             if leg.phase != LegPhase::Idle && !leg.held && mode == Mode::Position {
                 self.shaper.target_ne = None;
                 self.shaper.target_d = Some(leg.down_m);
                 leg_e_m = Some(leg.e_m);
                 setpoint = Setpoint::Position {
-                    position_m: [leg.position_ne[0], leg.position_ne[1], leg.down_m],
-                    velocity_ms: [leg.velocity_ne[0], leg.velocity_ne[1], leg.velocity_d_ms],
+                    position_m: [leg.position_ne_m[0], leg.position_ne_m[1], leg.down_m],
+                    velocity_mps: [leg.velocity_ne_mps[0], leg.velocity_ne_mps[1], leg.velocity_d_mps],
                     heading_rad: self.leg_heading_rad,
                     heading_rate_rads: 0.0,
-                    accel_d_mss: leg.accel_d_mss,
-                    accel_ne_mss: leg.accel_ne,
+                    accel_d_mps2: leg.accel_d_mps2,
+                    accel_ne_mps2: leg.accel_ne_mps2,
                 };
             }
         }
         self.shaper.sticks = real;
-        self.shaper.land_rate_d_ms = None;
+        self.shaper.land_rate_d_mps = None;
         self.shaper.brake_only = false;
         self.track_error_m = match setpoint {
             _ if leg_e_m.is_some() => leg_e_m,
@@ -1092,7 +1099,7 @@ impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
                 ..RateLog::NONE
             };
         }
-        let attitude_sp = if matches!(setpoint, Setpoint::Position { .. }) && demand.is_ok() {
+        let attitude_sp_quat = if matches!(setpoint, Setpoint::Position { .. }) && demand.is_ok() {
             self.controller.attitude_setpoint()
         } else {
             [0.0; 4]
@@ -1105,7 +1112,7 @@ impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
         if ho.disarm {
             self.gate.stop(t_us, ho.arm_stop_ground);
         }
-        self.gate.fall_step(t_us, reading.accel_ms2);
+        self.gate.fall_step(t_us, reading.accel_mps2);
         let was_armed = self.gate.armed();
         let motors = self.gate.apply(t_us, rc, &nav, levels, ho.hands_off, ho.arm_off_holds);
         if !was_armed && self.gate.armed() {
@@ -1115,8 +1122,8 @@ impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
         let low = allocation.is_none_or(|a| a.saturation.thrust_low);
         let floor = low;
         self.lifted = self.gate.armed()
-            && (self.lifted || demand.is_ok_and(|d| d.thrust_n >= EVER_AIRBORNE_G * MASS * GRAVITY_MSS));
-        let high = demand.is_ok_and(|d| d.thrust_n >= EVER_AIRBORNE_G * MASS * GRAVITY_MSS);
+            && (self.lifted || demand.is_ok_and(|d| d.thrust_n >= EVER_AIRBORNE_G * MASS * GRAVITY_MPS2));
+        let high = demand.is_ok_and(|d| d.thrust_n >= EVER_AIRBORNE_G * MASS * GRAVITY_MPS2);
         self.sure_lifted.step(self.gate.armed(), self.lifted, high, dt_us);
         if !self.gate.armed() {
             self.airborne = false;
@@ -1138,20 +1145,20 @@ impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
         }
         let mut a_down = None;
         if finite {
-            let f = reading.accel_ms2;
-            let q = nav.attitude;
+            let f = reading.accel_mps2;
+            let q = nav.attitude_quat;
             let [_, n, e, d] = quat::mul(quat::mul(q, [0.0, f[0], f[1], f[2]]), quat::conj(q));
-            let a = [n, e, d + GRAVITY_MSS];
+            let a = [n, e, d + GRAVITY_MPS2];
             if a.iter().all(|v| v.is_finite()) {
                 a_down = Some(a[2]);
                 let dt_s = dt_us as f32 * 1e-6;
                 let lpf = |y: f32, x: f32| quat::pt1(y, x, dt_s, TOUCHDOWN_ACCEL_LPF_HZ);
-                let [yn, ye, yd] = self.accel_ef_mss;
-                self.accel_ef_mss = [lpf(yn, a[0]), lpf(ye, a[1]), lpf(yd, a[2])];
+                let [yn, ye, yd] = self.accel_ef_mps2;
+                self.accel_ef_mps2 = [lpf(yn, a[0]), lpf(ye, a[1]), lpf(yd, a[2])];
             }
         }
         let still = finite
-            && self.accel_ef_mss.iter().map(|v| v * v).sum::<f32>() <= TOUCHDOWN_ACCEL_MAX_MSS * TOUCHDOWN_ACCEL_MAX_MSS;
+            && self.accel_ef_mps2.iter().map(|v| v * v).sum::<f32>() <= TOUCHDOWN_ACCEL_MAX_MPS2 * TOUCHDOWN_ACCEL_MAX_MPS2;
         let [p_rads, q_rads, _] = nav.rates_rads;
         let level = finite
             && nav.valid.rates
@@ -1178,8 +1185,8 @@ impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
         }
         let q_sp = match setpoint {
             _ if demand.is_err() => None,
-            Setpoint::Attitude { attitude, .. } | Setpoint::Altitude { attitude, .. } => Some(attitude),
-            Setpoint::Position { .. } => Some(attitude_sp),
+            Setpoint::Attitude { attitude_quat, .. } | Setpoint::Altitude { attitude_quat, .. } => Some(attitude_quat),
+            Setpoint::Position { .. } => Some(attitude_sp_quat),
             Setpoint::Rates { .. } | Setpoint::Waypoint { .. } => None,
         };
         let watch = self.gate.armed()
@@ -1188,7 +1195,7 @@ impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
             && nav.valid.tilt
             && nav.valid.rates;
         let (lean, error, accel, speed) = if watch {
-            crash_terms(&nav, q_sp, self.accel_ef_mss)
+            crash_terms(&nav, q_sp, self.accel_ef_mps2)
         } else {
             (false, false, false, false)
         };
@@ -1208,9 +1215,9 @@ impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
                 self.blind_done = true;
                 if 2 * self.blind_finite >= self.blind_steps {
                     let a_m = self.blind_sum / self.blind_finite as f32;
-                    let mg = MASS * GRAVITY_MSS;
-                    let first = if hover_valid { self.hover_n } else { mg } - MASS * BLIND_BELOW_HOVER_MSS;
-                    let c = first - MASS * (BLIND_BELOW_HOVER_MSS - a_m);
+                    let mg = MASS * GRAVITY_MPS2;
+                    let first = if hover_valid { self.hover_n } else { mg } - MASS * BLIND_BELOW_HOVER_MPS2;
+                    let c = first - MASS * (BLIND_BELOW_HOVER_MPS2 - a_m);
                     self.blind_trim_n = c.is_finite().then(|| c.min(first).max(self.floor_n).min(self.full_n));
                 }
             }
@@ -1239,7 +1246,7 @@ impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
         }
         let mut hover_ok = false;
         if !self.gate.armed() {
-            self.hover_n = MASS * GRAVITY_MSS;
+            self.hover_n = MASS * GRAVITY_MPS2;
             self.hover_us = 0;
         } else if let Ok(d) = demand
             && d.thrust_n.is_finite()
@@ -1248,10 +1255,10 @@ impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
             && !td_in
             && ho.state != State::Blind
             && nav.valid.velocity_d
-            && libm::fabsf(nav.velocity_ms[2]) < HOVER_VD_MAX_MS
+            && libm::fabsf(nav.velocity_mps[2]) < HOVER_VD_MAX_MPS
             && nav.valid.tilt
         {
-            let [w, x, y, z] = nav.attitude;
+            let [w, x, y, z] = nav.attitude_quat;
             let cos_part = 1.0 - 2.0 * (x * x + y * y);
             let level = cos_part > 0.0
                 && libm::fabsf(2.0 * (w * x + y * z)) < HOVER_TAN_ROLL_MAX * cos_part
@@ -1259,7 +1266,7 @@ impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
             hover_ok = level;
             if level {
                 let dt_s = dt_us as f32 * 1e-6;
-                let mg = MASS * GRAVITY_MSS;
+                let mg = MASS * GRAVITY_MPS2;
                 let h = self.hover_n + dt_s / (dt_s + HOVER_TC_S) * (d.thrust_n - self.hover_n);
                 self.hover_n = h.clamp(HOVER_MIN_G * mg, HOVER_MAX_G * mg);
                 self.hover_us = self.hover_us.saturating_add(dt_us);
@@ -1279,7 +1286,7 @@ impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
             setpoint,
             demand,
             allocation,
-            attitude_sp,
+            attitude_sp_quat,
             rate,
         }
     }
@@ -1311,20 +1318,20 @@ impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
         }
         self.learn_volts = inputs
             .pack_v
-            .filter(|&(v, tv)| {
-                v.is_finite() && v > PACK_V_VALID.0 && v < PACK_V_VALID.1 && t_us.saturating_sub(tv) <= PACK_V_MAX_AGE_US
+            .filter(|&PackReading { pack_v: v, t_us: tv }| {
+                v.is_finite() && v > PACK_VALID_MIN_V && v < PACK_VALID_MAX_V && t_us.saturating_sub(tv) <= PACK_V_MAX_AGE_US
             })
-            .map(|(v, _)| v);
+            .map(|PackReading { pack_v: v, .. }| v);
         let Some(learner) = self.learner.as_deref_mut() else {
             return;
         };
         let events = learner.update(&motor_learn::Inputs {
             t_us,
             cmd,
-            omega,
+            omega_rads: omega,
             omega_t_us,
             new_omega,
-            volts: self.learn_volts.unwrap_or(0.0),
+            pack_v: self.learn_volts.unwrap_or(0.0),
             volts_valid: self.learn_volts.is_some(),
             lifted: self.sure_lifted.get(),
             blind,
@@ -1350,10 +1357,10 @@ fn pos_refusal(mode: Mode, valid: &Valid, airborne: bool) -> Option<hands_off::R
 
 fn altitude_covered(valid: &Valid) -> bool {
     let probe = Setpoint::Altitude {
-        attitude: [1.0, 0.0, 0.0, 0.0],
+        attitude_quat: [1.0, 0.0, 0.0, 0.0],
         heading_rate_rads: 0.0,
         down_m: 0.0,
-        velocity_d_ms: 0.0,
+        velocity_d_mps: 0.0,
     };
     valid.covers(&probe.requires())
 }
@@ -1361,11 +1368,11 @@ fn altitude_covered(valid: &Valid) -> bool {
 fn position_covered(valid: &Valid) -> bool {
     let probe = Setpoint::Position {
         position_m: [0.0; 3],
-        velocity_ms: [0.0; 3],
+        velocity_mps: [0.0; 3],
         heading_rad: 0.0,
         heading_rate_rads: 0.0,
-        accel_d_mss: 0.0,
-        accel_ne_mss: [0.0; 2],
+        accel_d_mps2: 0.0,
+        accel_ne_mps2: [0.0; 2],
     };
     valid.covers(&probe.requires())
 }
@@ -1375,15 +1382,15 @@ fn crash_terms(nav: &NavState, q_sp: Option<[f32; 4]>, accel_mss: [f32; 3]) -> (
         let a = [2.0 * (x * z + w * y), 2.0 * (y * z - w * x), w * w - x * x - y * y + z * z];
         (a, w * w + x * x + y * y + z * z)
     };
-    let (a, n) = axis(nav.attitude);
+    let (a, n) = axis(nav.attitude_quat);
     let lean = a[2] < CRASH_COS_LEAN_MIN * n;
     let error = q_sp.is_some_and(|q| {
         let (b, m) = axis(q);
         a[0] * b[0] + a[1] * b[1] + a[2] * b[2] < CRASH_COS_ERROR_MIN * n * m
     });
-    let accel = accel_mss.iter().map(|v| v * v).sum::<f32>() < CRASH_ACCEL_MAX_MSS * CRASH_ACCEL_MAX_MSS;
+    let accel = accel_mss.iter().map(|v| v * v).sum::<f32>() < CRASH_ACCEL_MAX_MPS2 * CRASH_ACCEL_MAX_MPS2;
     let speed = !(nav.valid.velocity_ne && nav.valid.velocity_d)
-        || nav.velocity_ms.iter().map(|v| v * v).sum::<f32>() < CRASH_SPEED_MAX_MS * CRASH_SPEED_MAX_MS;
+        || nav.velocity_mps.iter().map(|v| v * v).sum::<f32>() < CRASH_SPEED_MAX_MPS * CRASH_SPEED_MAX_MPS;
     (lean, error, accel, speed)
 }
 
@@ -1418,18 +1425,18 @@ pub fn encode_step(out: &StepOut, buf: &mut [u8]) -> usize {
     }
     let t = out.t_us;
     let valid = valid_bits(&out.nav.valid);
-    let (kind, attitude, sp_rates, thrust) = match out.setpoint {
+    let (kind, attitude_quat, sp_rates, thrust) = match out.setpoint {
         Setpoint::Rates {
             rates_rads,
             thrust_n,
         } => (0, [1.0, 0.0, 0.0, 0.0], rates_rads, thrust_n),
         Setpoint::Attitude {
-            attitude,
+            attitude_quat,
             heading_rate_rads,
             thrust_n,
-        } => (1, attitude, [0.0, 0.0, heading_rate_rads], thrust_n),
+        } => (1, attitude_quat, [0.0, 0.0, heading_rate_rads], thrust_n),
         Setpoint::Altitude { .. } => (2, [0.0; 4], [0.0; 3], 0.0),
-        Setpoint::Position { .. } => (3, out.attitude_sp, [0.0; 3], 0.0),
+        Setpoint::Position { .. } => (3, out.attitude_sp_quat, [0.0; 3], 0.0),
         Setpoint::Waypoint { .. } => (4, [0.0; 4], [0.0; 3], 0.0),
     };
     let demand = out.demand.unwrap_or(ThrustTorque {
@@ -1454,7 +1461,7 @@ pub fn encode_step(out: &StepOut, buf: &mut [u8]) -> usize {
     n += dflog::encode_nav(
         buf.get_mut(n..).unwrap_or_default(),
         t,
-        out.nav.attitude,
+        out.nav.attitude_quat,
         out.nav.rates_rads,
         valid,
     );
@@ -1462,7 +1469,7 @@ pub fn encode_step(out: &StepOut, buf: &mut [u8]) -> usize {
         buf.get_mut(n..).unwrap_or_default(),
         t,
         kind,
-        attitude,
+        attitude_quat,
         sp_rates,
         thrust,
     );
@@ -1780,21 +1787,21 @@ pub fn encode_spn(out: &StepOut, buf: &mut [u8]) -> usize {
     match out.setpoint {
         Setpoint::Altitude {
             down_m,
-            velocity_d_ms,
+            velocity_d_mps,
             ..
         } => dflog::encode_spn(
             buf,
             out.t_us,
             [0.0, 0.0, down_m],
-            [0.0, 0.0, velocity_d_ms],
+            [0.0, 0.0, velocity_d_mps],
             0.0,
         ),
         Setpoint::Position {
             position_m,
-            velocity_ms,
+            velocity_mps,
             heading_rad,
             ..
-        } => dflog::encode_spn(buf, out.t_us, position_m, velocity_ms, heading_rad),
+        } => dflog::encode_spn(buf, out.t_us, position_m, velocity_mps, heading_rad),
         _ => 0,
     }
 }
@@ -1834,8 +1841,8 @@ pub fn encode_nkf(
         [
             s.tilt_rad,
             s.heading_rad,
-            s.velocity_ne_ms,
-            s.velocity_d_ms,
+            s.velocity_ne_mps,
+            s.velocity_d_mps,
             s.position_ne_m,
             s.position_d_m,
         ]
@@ -1844,8 +1851,8 @@ pub fn encode_nkf(
         buf,
         nav.t_us,
         inst,
-        nav.attitude,
-        nav.velocity_ms,
+        nav.attitude_quat,
+        nav.velocity_mps,
         nav.position_m,
         valid_bits(&nav.valid),
     );
@@ -1875,7 +1882,7 @@ impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
     }
 
     pub fn sim_hover(&self) -> (f32, f32, bool, Option<f32>) {
-        (MASS * GRAVITY_MSS, self.hover_n, self.hover_us >= HOVER_VALID_US, self.blind_trim_n)
+        (MASS * GRAVITY_MPS2, self.hover_n, self.hover_us >= HOVER_VALID_US, self.blind_trim_n)
     }
 
     pub fn sim_td(&self) -> (u64, u64, bool) {
@@ -1917,13 +1924,13 @@ mod tests {
 
     #[test]
     fn collective_follows_the_capped_map() {
-        let hover = MASS * GRAVITY_MSS;
+        let hover = MASS * GRAVITY_MPS2;
         let physical = 4.0 * K_F * MAX_ROTOR_SPEED * MAX_ROTOR_SPEED;
         let nav = NavState {
             t_us: 0,
-            attitude: [1.0, 0.0, 0.0, 0.0],
+            attitude_quat: [1.0, 0.0, 0.0, 0.0],
             rates_rads: [0.0; 3],
-            velocity_ms: [0.0; 3],
+            velocity_mps: [0.0; 3],
             position_m: [0.0; 3],
             valid: Valid {
                 tilt: true,
@@ -1941,7 +1948,7 @@ mod tests {
                 &tuning,
                 &HANDSHAKE,
             );
-            flight.shaper.sticks.throttle = throttle;
+            flight.shaper.sticks.throttle_norm = throttle;
             match flight.shaper.angle(&nav) {
                 Setpoint::Attitude { thrust_n, .. } => thrust_n,
                 _ => panic!("not an attitude setpoint"),
@@ -1977,16 +1984,16 @@ mod tests {
 
         let level = |t_us: u64, gyro: [f32; 3]| {
             let mut i = inputs(t_us);
-            i.sensors.imu1.reading.accel_ms2 = [0.0, 0.0, -9.81];
+            i.sensors.imu1.reading.accel_mps2 = [0.0, 0.0, -9.81];
             i.sensors.imu1.reading.gyro_rads = gyro;
             i
         };
         let report = |t_us: u64, arm: bool| RcSample {
             sticks: Sticks {
-                roll: 0.0,
-                pitch: 0.0,
-                throttle: 0.0,
-                yaw: 0.0,
+                roll_norm: 0.0,
+                pitch_norm: 0.0,
+                throttle_norm: 0.0,
+                yaw_norm: 0.0,
             },
             arm,
             switch6: Switch3::Low,
@@ -2025,7 +2032,7 @@ mod tests {
         assert!(out.nav.valid.tilt);
         assert!(
             out.nav
-                .attitude
+                .attitude_quat
                 .iter()
                 .chain(&out.nav.rates_rads)
                 .all(|v| v.is_finite())
@@ -2061,7 +2068,7 @@ mod tests {
                     0.1 * libm::cosf(1.3 * x),
                     0.05 * libm::sinf(0.7 * x),
                 ];
-                i.sensors.imu1.reading.accel_ms2 = [
+                i.sensors.imu1.reading.accel_mps2 = [
                     0.3 * libm::sinf(0.9 * x),
                     -0.2 * libm::cosf(x),
                     -9.81 + 0.1 * libm::sinf(x),
@@ -2075,10 +2082,10 @@ mod tests {
                 };
                 i.rc = (n % 10 == 0).then_some(RcSample {
                     sticks: Sticks {
-                        roll: stick(1.1),
-                        pitch: stick(0.8),
-                        throttle: if n < 400 { 0.0 } else { 0.5 + stick(0.5) },
-                        yaw: stick(1.7),
+                        roll_norm: stick(1.1),
+                        pitch_norm: stick(0.8),
+                        throttle_norm: if n < 400 { 0.0 } else { 0.5 + stick(0.5) },
+                        yaw_norm: stick(1.7),
                     },
                     arm: n >= 200,
                     switch6: Switch3::Low,
@@ -2167,7 +2174,7 @@ mod tests {
             0.1 * libm::cosf(1.3 * x),
             0.05 * libm::sinf(0.7 * x),
         ];
-        i.sensors.imu1.reading.accel_ms2 = [
+        i.sensors.imu1.reading.accel_mps2 = [
             0.3 * libm::sinf(0.9 * x),
             -0.2 * libm::cosf(x),
             -9.81 + 0.1 * libm::sinf(x),
@@ -2181,10 +2188,10 @@ mod tests {
         };
         i.rc = (n % 10 == 0).then_some(RcSample {
             sticks: Sticks {
-                roll: stick(1.1),
-                pitch: stick(0.8),
-                throttle: if n < 400 { 0.0 } else { 0.5 + stick(0.5) },
-                yaw: stick(1.7),
+                roll_norm: stick(1.1),
+                pitch_norm: stick(0.8),
+                throttle_norm: if n < 400 { 0.0 } else { 0.5 + stick(0.5) },
+                yaw_norm: stick(1.7),
             },
             arm: n >= 200,
             switch6: Switch3::Low,
@@ -2250,7 +2257,7 @@ mod tests {
             out.demand,
             out.allocation,
             (
-                out.nav.attitude.map(f32::to_bits),
+                out.nav.attitude_quat.map(f32::to_bits),
                 out.nav.rates_rads.map(f32::to_bits)
             ),
             out.nav.t_us,
@@ -2311,7 +2318,7 @@ mod tests {
         use fw_core::sample::MagExpected;
         static H: [Handshake; 3] = [Handshake::new(), Handshake::new(), Handshake::new()];
         let mut other = Tuning::DEFAULT;
-        other.nav_gate_sigma *= 0.5;
+        other.nav_gate_sigma_ratio *= 0.5;
         other.nav_baro_sigma_m *= 3.0;
         other.nav_predict_us *= 2;
         let expected = Some(MagExpected {
@@ -2367,9 +2374,9 @@ mod tests {
         use crate::gnc::NavSigma;
         let mut nav = NavState {
             t_us: 0x0102_0304_0506,
-            attitude: [0.5, -0.5, 0.25, 0.75],
+            attitude_quat: [0.5, -0.5, 0.25, 0.75],
             rates_rads: [9.0; 3],
-            velocity_ms: [0.1, -0.2, 0.3],
+            velocity_mps: [0.1, -0.2, 0.3],
             position_m: [1.0, -2.0, 3.0],
             valid: Valid {
                 tilt: true,
@@ -2380,8 +2387,8 @@ mod tests {
             sigma: Some(NavSigma {
                 tilt_rad: 0.01,
                 heading_rad: 0.02,
-                velocity_ne_ms: 0.03,
-                velocity_d_ms: 0.04,
+                velocity_ne_mps: 0.03,
+                velocity_d_mps: 0.04,
                 position_ne_m: 0.05,
                 position_d_m: 0.06,
             }),
@@ -2398,7 +2405,7 @@ mod tests {
         assert_eq!(buf[3..11], time);
         assert_eq!(buf[11], 1);
         let q: [f32; 4] = core::array::from_fn(|k| f(&buf, 12 + 4 * k));
-        assert_eq!(q, nav.attitude);
+        assert_eq!(q, nav.attitude_quat);
         let vp: [f32; 6] = core::array::from_fn(|k| f(&buf, 28 + 4 * k));
         assert_eq!(vp, [0.1, -0.2, 0.3, 1.0, -2.0, 3.0]);
         assert_eq!(buf[52], 1 | 16 | 64);
@@ -2437,9 +2444,9 @@ mod tests {
             self.note(1);
             NavState {
                 t_us: sensors.imu1.t_us,
-                attitude: [1.0, 0.0, 0.0, 0.0],
+                attitude_quat: [1.0, 0.0, 0.0, 0.0],
                 rates_rads: [0.0; 3],
-                velocity_ms: [0.0; 3],
+                velocity_mps: [0.0; 3],
                 position_m: [0.0; 3],
                 valid: self.valid,
                 sigma: None,
@@ -2556,7 +2563,7 @@ mod tests {
         let mut flight = Flight::new(rec, rec, rec, &Tuning::DEFAULT, &HANDSHAKE);
         flight.hover_us = HOVER_VALID_US;
         for ratio in [10.0, 20.0, 1000.0] {
-            flight.hover_n = ratio * MASS * GRAVITY_MSS;
+            flight.hover_n = ratio * MASS * GRAVITY_MPS2;
             assert_eq!(flight.card_check_pct(), Some(999), "{ratio}");
         }
     }
@@ -2572,9 +2579,9 @@ mod tests {
             mode: Mode::Angle,
             nav: NavState {
                 t_us: 0x0102_0304_0506,
-                attitude: [0.5, -0.5, 0.25, 0.75],
+                attitude_quat: [0.5, -0.5, 0.25, 0.75],
                 rates_rads: [0.1, -0.2, 0.3],
-                velocity_ms: [9.0; 3],
+                velocity_mps: [9.0; 3],
                 position_m: [9.0; 3],
                 valid: Valid {
                     tilt: true,
@@ -2585,7 +2592,7 @@ mod tests {
                 sigma: None,
             },
             setpoint: Setpoint::Attitude {
-                attitude: [0.9, 0.1, -0.2, 0.3],
+                attitude_quat: [0.9, 0.1, -0.2, 0.3],
                 heading_rate_rads: 1.5,
                 thrust_n: 7.25,
             },
@@ -2605,7 +2612,7 @@ mod tests {
                     thrust_high: true,
                 },
             }),
-            attitude_sp: [0.0; 4],
+            attitude_sp_quat: [0.0; 4],
             rate: RateLog {
                 target_rads: [1.0, 2.0, 3.0],
                 p_nm: [0.5, 0.6, 0.7],
@@ -2625,7 +2632,7 @@ mod tests {
         let time = 0x0102_0304_0506u64.to_le_bytes();
         assert_eq!(buf[0..3], [0xA3, 0x95, 139]);
         assert_eq!(buf[3..11], time);
-        assert_eq!(fs(11, 4), out.nav.attitude);
+        assert_eq!(fs(11, 4), out.nav.attitude_quat);
         assert_eq!(fs(27, 3), out.nav.rates_rads);
         assert_eq!(buf[39], 1 | 4 | 64);
         assert_eq!(buf[40..43], [0xA3, 0x95, 140]);
@@ -2744,10 +2751,10 @@ mod tests {
             let t_us = sensors.imu1.t_us;
             let rc = (k % 10 == 0).then_some(RcSample {
                 sticks: Sticks {
-                    roll: 0.3,
-                    pitch: -0.2,
-                    throttle: if t_us < 3_000_000 { 0.0 } else { 0.5 },
-                    yaw: 0.1,
+                    roll_norm: 0.3,
+                    pitch_norm: -0.2,
+                    throttle_norm: if t_us < 3_000_000 { 0.0 } else { 0.5 },
+                    yaw_norm: 0.1,
                 },
                 arm: t_us >= 2_000_000,
                 switch6: Switch3::Low,
@@ -2837,7 +2844,7 @@ mod tests {
                 b.reading.pressure_pa = pressure_at(40.0 - world.p[2]);
             }
             let rc = (k % 10 == 0).then_some(RcSample {
-                sticks: Sticks { roll: 0.0, pitch: 0.0, throttle: if t_us < 3_000_000 { 0.0 } else { 0.5 }, yaw: 0.0 },
+                sticks: Sticks { roll_norm: 0.0, pitch_norm: 0.0, throttle_norm: if t_us < 3_000_000 { 0.0 } else { 0.5 }, yaw_norm: 0.0 },
                 arm: t_us >= 2_000_000,
                 switch6: Switch3::Middle,
                 source: fw_core::rc::RcSource::Crsf,
@@ -2859,7 +2866,7 @@ mod tests {
                 d: out.nav.position_m[2],
                 target: flight.shaper.target_d,
                 integrator: flight.controller.vertical_integrator(),
-                z_moved: z.last_reset().is_some_and(|r| r.dp[2] != 0.0 || r.dv[2] != 0.0),
+                z_moved: z.last_reset().is_some_and(|r| r.dp_m[2] != 0.0 || r.dv_mps[2] != 0.0),
                 z_reinits: z.stats().reinits,
             });
         }
@@ -2962,7 +2969,7 @@ mod tests {
             let sensors = world.step();
             let t_us = sensors.imu1.t_us;
             let rc = (k % 10 == 0).then_some(RcSample {
-                sticks: Sticks { roll: 0.0, pitch: 0.0, throttle: if t_us < 3_000_000 { 0.0 } else { 0.5 }, yaw: 0.0 },
+                sticks: Sticks { roll_norm: 0.0, pitch_norm: 0.0, throttle_norm: if t_us < 3_000_000 { 0.0 } else { 0.5 }, yaw_norm: 0.0 },
                 arm: t_us >= 2_000_000,
                 switch6: Switch3::High,
                 source: fw_core::rc::RcSource::Crsf,

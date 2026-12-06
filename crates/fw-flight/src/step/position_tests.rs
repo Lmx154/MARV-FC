@@ -15,9 +15,9 @@ const POSITION: Valid = Valid {
 fn pnav(n: f32, e: f32, d: f32, v: [f32; 3], yaw: f32, valid: Valid) -> NavState {
     NavState {
         t_us: 0,
-        attitude: [libm::cosf(yaw / 2.0), 0.0, 0.0, libm::sinf(yaw / 2.0)],
+        attitude_quat: [libm::cosf(yaw / 2.0), 0.0, 0.0, libm::sinf(yaw / 2.0)],
         rates_rads: [0.0; 3],
-        velocity_ms: v,
+        velocity_mps: v,
         position_m: [n, e, d],
         valid,
         sigma: None,
@@ -35,10 +35,10 @@ fn step_sticks(
         t_us,
         Some(RcSample {
             sticks: Sticks {
-                roll,
-                pitch,
-                throttle,
-                yaw,
+                roll_norm: roll,
+                pitch_norm: pitch,
+                throttle_norm: throttle,
+                yaw_norm: yaw,
             },
             arm,
             switch6,
@@ -65,7 +65,7 @@ fn arm(f: &mut TestFlight, t: &mut u64, switch6: Switch3, throttle: f32) -> Step
 fn accel_ne(q: [f32; 4]) -> [f32; 2] {
     let [w, x, y, z] = q;
     let col = [2.0 * (x * z + w * y), 2.0 * (y * z - w * x), w * w - x * x - y * y + z * z];
-    [-GRAVITY_MSS * col[0] / col[2], -GRAVITY_MSS * col[1] / col[2]]
+    [-GRAVITY_MPS2 * col[0] / col[2], -GRAVITY_MPS2 * col[1] / col[2]]
 }
 
 fn near(a: f32, b: f32, tol: f32) {
@@ -76,10 +76,10 @@ fn position_of(out: &StepOut) -> ([f32; 3], [f32; 3], f32) {
     match out.setpoint {
         Setpoint::Position {
             position_m,
-            velocity_ms,
+            velocity_mps,
             heading_rad,
             ..
-        } => (position_m, velocity_ms, heading_rad),
+        } => (position_m, velocity_mps, heading_rad),
         other => panic!("not Position: {other:?}"),
     }
 }
@@ -161,7 +161,7 @@ fn n1_control_ignoring_coverage_fails() {
 
 fn collective(cell: &Cell<NavState>, f: &TestFlight, frac: f32, ne: [f32; 2], vn: f32, valid: Valid) {
     let i = f.controller.vertical_integrator();
-    let vd = -(GRAVITY_MSS * (1.0 - frac) - i) / Tuning::DEFAULT.psc_velz_p;
+    let vd = -(GRAVITY_MPS2 * (1.0 - frac) - i) / Tuning::DEFAULT.psc_velz_p_per_s;
     cell.set(pnav(ne[0], ne[1], -2.0, [vn, 0.0, vd], 0.0, valid));
 }
 
@@ -447,7 +447,7 @@ fn n6d_run() -> (u32, f32) {
         }
         if out.mode == Mode::Position {
             in_position += 1;
-            let [w, x, y, z] = out.attitude_sp;
+            let [w, x, y, z] = out.attitude_sp_quat;
             peak = peak.max(libm::acosf((w * w - x * x - y * y + z * z).min(1.0)));
         } else {
             assert!(!f.airborne);
@@ -504,7 +504,7 @@ fn n2_failures(any_speed: bool) -> Vec<&'static str> {
     static H1: Handshake = Handshake::new();
     let h = if any_speed { &H1 } else { &H0 };
     let tuning = Tuning::DEFAULT;
-    let hold = tuning.pilot_hold_speed_ms;
+    let hold = tuning.pilot_hold_speed_mps;
     let mut bad = Vec::new();
     let mut check = |ok: bool, what: &'static str| {
         if !ok {
@@ -540,7 +540,7 @@ fn n2_failures(any_speed: bool) -> Vec<&'static str> {
     let (p, v, _) = position_of(&out);
     check(f.shaper.target_ne.is_none(), "released when the sticks move");
     check(p[0] == 13.0 && p[1] == 5.0, "unlocked: position error exactly 0");
-    check((v[0] - 0.5 * tuning.pilot_speed_xy_ms).abs() <= 1e-5 && v[1] == 0.0, "the velocity feed-forward");
+    check((v[0] - 0.5 * tuning.pilot_speed_xy_mps).abs() <= 1e-5 && v[1] == 0.0, "the velocity feed-forward");
     check(p.iter().chain(v.iter()).all(|x| x.is_finite()), "finite");
     cell.set(pnav(20.0, 5.0, -2.0, [3.0, 0.0, 0.0], 0.0, POSITION));
     t += DT_US;
@@ -647,7 +647,7 @@ fn the_targets_live_only_in_their_modes() {
 fn n5_frames_truth_table_four_headings_four_stick_directions() {
     static H: Handshake = Handshake::new();
     let tuning = Tuning::DEFAULT;
-    let v = tuning.pilot_speed_xy_ms;
+    let v = tuning.pilot_speed_xy_mps;
     let (n, s, e, w) = ([v, 0.0], [-v, 0.0], [0.0, v], [0.0, -v]);
     let table: [(&str, f32, [[f32; 2]; 4]); 4] = [
         ("north", 0.0, [n, s, e, w]),
@@ -668,7 +668,7 @@ fn n5_frames_truth_table_four_headings_four_stick_directions() {
             near(vff[1], want[k][1], 1e-4);
             near(libm::cosf(heading), libm::cosf(yaw), 1e-5);
             near(libm::sinf(heading), libm::sinf(yaw), 1e-5);
-            let a = accel_ne(out.attitude_sp);
+            let a = accel_ne(out.attitude_sp_quat);
             let (an, wn) = (libm::sqrtf(a[0] * a[0] + a[1] * a[1]), v);
             assert!(an > 1.0, "{name} {k}: |a| {an}");
             near((a[0] * want[k][0] + a[1] * want[k][1]) / (an * wn), 1.0, 1e-3);
@@ -680,7 +680,7 @@ fn n5_frames_truth_table_four_headings_four_stick_directions() {
 fn the_dead_zone_and_the_diagonal_scale() {
     static H: Handshake = Handshake::new();
     let tuning = Tuning::DEFAULT;
-    let dz = tuning.pilot_xy_dz;
+    let dz = tuning.pilot_xy_dz_frac;
     let cell = Cell::new(pnav(0.0, 0.0, -2.0, [0.0; 3], 0.0, POSITION));
     let mut t = 1_000;
     let mut f = airborne(&cell, &H, &tuning, &mut t);
@@ -693,9 +693,9 @@ fn the_dead_zone_and_the_diagonal_scale() {
     assert_eq!(ff(&mut f, &mut t, dz, -dz), (0.0, 0.0));
     assert!(f.shaper.target_ne.is_some());
     let (n, e) = ff(&mut f, &mut t, -(dz + 0.01), dz + 0.01);
-    assert!(n > 0.0 && n < 0.02 * tuning.pilot_speed_xy_ms && e < 0.0 && e > -0.02 * tuning.pilot_speed_xy_ms);
+    assert!(n > 0.0 && n < 0.02 * tuning.pilot_speed_xy_mps && e < 0.0 && e > -0.02 * tuning.pilot_speed_xy_mps);
     assert!(f.shaper.target_ne.is_none());
-    let v = tuning.pilot_speed_xy_ms;
+    let v = tuning.pilot_speed_xy_mps;
     let (n, _) = ff(&mut f, &mut t, 0.0, 1.0);
     near(n, v, 1e-5);
     let (n, _) = ff(&mut f, &mut t, 0.0, dz + 0.5 * (1.0 - dz));
@@ -708,11 +708,11 @@ fn the_dead_zone_and_the_diagonal_scale() {
 fn yaw_rates(dz: f32, yaw: f32) -> [f32; 3] {
     static H: Handshake = Handshake::new();
     let mut tuning = Tuning::DEFAULT;
-    tuning.pilot_y_dz = dz;
+    tuning.pilot_y_dz_frac = dz;
     let nav = pnav(0.0, 0.0, -2.0, [0.0; 3], 0.0, POSITION);
     let cell = Cell::new(nav);
     let mut f = flight(&cell, &H, &tuning);
-    f.shaper.sticks = Sticks { roll: 0.0, pitch: 0.0, throttle: HOVER, yaw };
+    f.shaper.sticks = Sticks { roll_norm: 0.0, pitch_norm: 0.0, throttle_norm: HOVER, yaw_norm: yaw };
     [Mode::Angle, Mode::Altitude, Mode::Position].map(|mode| {
         match f.shaper.setpoint(mode, &nav, 1_000) {
             Setpoint::Attitude { heading_rate_rads, .. }
@@ -726,7 +726,7 @@ fn yaw_rates(dz: f32, yaw: f32) -> [f32; 3] {
 #[test]
 fn the_yaw_dead_zone_is_the_same_in_every_mode() {
     let full = Tuning::DEFAULT.pilot_y_rate_rads;
-    let dz = Tuning::DEFAULT.pilot_y_dz;
+    let dz = Tuning::DEFAULT.pilot_y_dz_frac;
     for y in [0.025, -0.025, dz, -dz] {
         assert_eq!(yaw_rates(dz, y), [0.0; 3], "yaw {y}");
     }
@@ -844,8 +844,8 @@ fn the_speed_parameter_range_is_enforced_by_the_flight_core_too() {
     let tuning = Tuning::DEFAULT;
     let cell = Cell::new(nav_at(0.0, ALTITUDE));
     let mut f = flight(&cell, &H, &tuning);
-    assert_eq!((PILOT_SPEED_XY_MIN_MS, PILOT_SPEED_XY_MAX_MS), (3.0, 20.0));
-    assert_eq!(tuning.pilot_speed_xy_ms, 5.0);
+    assert_eq!((PILOT_SPEED_XY_MIN_MPS, PILOT_SPEED_XY_MAX_MPS), (3.0, 20.0));
+    assert_eq!(tuning.pilot_speed_xy_mps, 5.0);
     for ok in [3.0, 5.0, 12.5, 20.0] {
         assert!(f.set_pilot_speed_xy(ok), "{ok}");
         assert_eq!(f.speed_pending, ok);
@@ -866,7 +866,7 @@ fn latch_run(latch_off: bool) -> Vec<(&'static str, f32, f32)> {
     let mut seen = Vec::new();
     let mut t = 1_000;
     fn note(seen: &mut Vec<(&'static str, f32, f32)>, f: &TestFlight, what: &'static str) {
-        seen.push((what, f.shaper.pilot_speed_xy_ms, f.controller.speed_limit_xy()));
+        seen.push((what, f.shaper.pilot_speed_xy_mps, f.controller.speed_limit_xy()));
     }
     t += DT_US;
     step_sticks(&mut f, t, false, [0.0, 0.0, 0.0, 0.0], Switch3::Low);
@@ -948,14 +948,14 @@ fn the_log_in_position_spn_setp_kind_3_and_mot_code_3() {
     let setp = usize::from(dflog::NAV.length);
     assert_eq!(buf[setp + 11], 3);
     let q: Vec<f32> = (0..4).map(|i| f32_at(&buf[setp..], 12 + 4 * i)).collect();
-    assert_eq!(q, out.attitude_sp);
+    assert_eq!(q, out.attitude_sp_quat);
     assert!(q.iter().any(|x| *x != 0.0));
     let norm = q.iter().map(|x| x * x).sum::<f32>();
     near(norm, 1.0, 1e-5);
     assert_eq!(mot_mode_byte(&out), 3);
     t += DT_US;
     let out = step_sticks(&mut f, t, false, [0.0, 0.0, HOVER, 0.0], Switch3::Middle);
-    assert_eq!(out.attitude_sp, [0.0; 4]);
+    assert_eq!(out.attitude_sp_quat, [0.0; 4]);
     let n = encode_step(&out, &mut buf);
     assert_eq!(n, 40 + 44 + 29 + 29 + 59 + 40);
     assert_eq!(buf[setp + 11], 2);
@@ -977,9 +977,9 @@ fn the_position_tilt_setpoint_never_exceeds_the_limit() {
         let sticks = [libm::sinf(0.5 * s), libm::cosf(0.37 * s), HOVER, 0.0];
         let out = step_sticks(&mut f, t, false, sticks, Switch3::High);
         if out.mode == Mode::Position {
-            let [w, x, y, z] = out.attitude_sp;
+            let [w, x, y, z] = out.attitude_sp_quat;
             worst = worst.max(libm::acosf((w * w - x * x - y * y + z * z).min(1.0)));
-            assert!(out.attitude_sp.iter().all(|v| v.is_finite()));
+            assert!(out.attitude_sp_quat.iter().all(|v| v.is_finite()));
         }
     }
     std::println!("peak tilt setpoint {:.4} deg (limit {:.4})", worst.to_degrees(), tuning.angle_max_rad.to_degrees());

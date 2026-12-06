@@ -29,8 +29,8 @@ fn arm(f: &mut TestFlight, t: &mut u64, switch6: Switch3) {
 
 fn descent_target(out: &StepOut) -> (f32, f32) {
     match out.setpoint {
-        Setpoint::Altitude { down_m, velocity_d_ms, .. } => (down_m, velocity_d_ms),
-        Setpoint::Position { position_m, velocity_ms, .. } => (position_m[2], velocity_ms[2]),
+        Setpoint::Altitude { down_m, velocity_d_mps, .. } => (down_m, velocity_d_mps),
+        Setpoint::Position { position_m, velocity_mps, .. } => (position_m[2], velocity_mps[2]),
         other => panic!("neither Altitude nor Position: {other:?}"),
     }
 }
@@ -91,7 +91,7 @@ fn the_request_does_nothing_while_disarmed() {
 #[test]
 fn the_descent_lifts_angle_to_altitude_and_reads_the_throttle_stick_as_zero() {
     let tuning = Tuning::DEFAULT;
-    let (dn, lead) = (tuning.pilot_speed_dn_ms, tuning.pilot_alt_lead_s);
+    let (dn, lead) = (tuning.pilot_speed_dn_mps, tuning.pilot_alt_lead_s);
     let dt_s = DT_US as f32 * 1e-6;
     for stick in [0.0_f32, 0.5, 1.0] {
         let cell = Cell::new(nav_at(-2.0, ALTITUDE));
@@ -128,7 +128,7 @@ fn the_descent_lifts_angle_to_altitude_and_reads_the_throttle_stick_as_zero() {
 #[test]
 fn altitude_and_position_selected_descend_through_their_own_vertical_loop() {
     let tuning = Tuning::DEFAULT;
-    let dn = tuning.pilot_speed_dn_ms;
+    let dn = tuning.pilot_speed_dn_mps;
     for (switch, valid, want) in [
         (Switch3::Middle, ALTITUDE, Mode::Altitude),
         (Switch3::High, POSITION, Mode::Position),
@@ -283,7 +283,7 @@ fn only_a_change_while_the_descent_is_asked_for_cancels() {
         let out = step_rc(&mut f, t, true, 0.5, Switch3::Middle);
         assert_eq!(out.mode, Mode::Altitude);
         assert_eq!(f.batt_descent(), BattDescent::Descending);
-        assert_eq!(descent_target(&out).1, tuning.pilot_speed_dn_ms);
+        assert_eq!(descent_target(&out).1, tuning.pilot_speed_dn_mps);
     }
 }
 

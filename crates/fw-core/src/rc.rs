@@ -124,10 +124,10 @@ pub fn gps_frame_due(sample_t_us: Option<u64>, last_sent_us: Option<u64>) -> boo
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Sticks {
-    pub roll: f32,
-    pub pitch: f32,
-    pub throttle: f32,
-    pub yaw: f32,
+    pub roll_norm: f32,
+    pub pitch_norm: f32,
+    pub throttle_norm: f32,
+    pub yaw_norm: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

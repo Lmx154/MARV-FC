@@ -7,19 +7,19 @@ use libm::{hypotf, sqrtf};
 
 const LEG_MIN_M: f32 = 1e-3;
 
-pub const LEG_CLIMB_MS: f32 = 3.0;
-pub const LEG_DESCENT_MS: f32 = 1.5;
-pub const LEG_ACC_Z_MSS: f32 = 1.0;
-const _: () = assert!(LEG_ACC_Z_MSS == crate::step::LAND_RATE_ACC_MSS);
+pub const LEG_CLIMB_MPS: f32 = 3.0;
+pub const LEG_DESCENT_MPS: f32 = 1.5;
+pub const LEG_ACC_Z_MPS2: f32 = 1.0;
+const _: () = assert!(LEG_ACC_Z_MPS2 == crate::step::LAND_RATE_ACC_MPS2);
 pub const LAG_E_MAX_M: f32 = 2.0;
 pub const ARRIVAL_MARGIN_M: f32 = LAG_E_MAX_M + 1.0;
-pub const LEG_SPEED_MAX_MS: f32 = 6.8;
+pub const LEG_SPEED_MAX_MPS: f32 = 6.8;
 const LEG_SNAP_M: f32 = 1e-3;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Home {
-    pub ne: [f32; 2],
-    pub d: f32,
+    pub ne_m: [f32; 2],
+    pub d_m: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,12 +42,12 @@ pub enum LegEvent {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LegOut {
-    pub position_ne: [f32; 2],
-    pub velocity_ne: [f32; 2],
-    pub accel_ne: [f32; 2],
+    pub position_ne_m: [f32; 2],
+    pub velocity_ne_mps: [f32; 2],
+    pub accel_ne_mps2: [f32; 2],
     pub down_m: f32,
-    pub velocity_d_ms: f32,
-    pub accel_d_mss: f32,
+    pub velocity_d_mps: f32,
+    pub accel_d_mps2: f32,
     pub e_m: f32,
     pub active: u8,
     pub phase: LegPhase,
@@ -81,16 +81,16 @@ pub struct LegGuidance {
     wp_ned_m: [[f32; 3]; GDN_TARGETS],
     count: usize,
     radius_m: f32,
-    cruise_ms: f32,
+    cruise_mps: f32,
     idx: usize,
     phase: LegPhase,
     line: Line,
     home_ne: [f32; 2],
     s_m: f32,
-    v_ms: f32,
+    v_mps: f32,
     down_m: f32,
     down_goal_m: f32,
-    velocity_d_ms: f32,
+    velocity_d_mps: f32,
     e_m: f32,
     #[cfg(test)]
     lag_unsigned: bool,
@@ -110,16 +110,16 @@ impl LegGuidance {
             wp_ned_m: [[0.0; 3]; GDN_TARGETS],
             count: 0,
             radius_m: 0.0,
-            cruise_ms: 0.0,
+            cruise_mps: 0.0,
             idx: 0,
             phase: LegPhase::Idle,
             line: Line { start: [0.0; 2], end: [0.0; 2], len: 0.0, dir: [0.0; 2] },
             home_ne: [0.0; 2],
             s_m: 0.0,
-            v_ms: 0.0,
+            v_mps: 0.0,
             down_m: 0.0,
             down_goal_m: 0.0,
-            velocity_d_ms: 0.0,
+            velocity_d_mps: 0.0,
             e_m: 0.0,
             #[cfg(test)]
             lag_unsigned: false,
@@ -132,7 +132,7 @@ impl LegGuidance {
         let [pn, pe, pd] = position_m;
         let count = usize::from(mission.count).min(GDN_TARGETS);
         let start = usize::from(start);
-        let finite = [pn, pe, pd, home.ne[0], home.ne[1], home.d].iter().all(|x| x.is_finite());
+        let finite = [pn, pe, pd, home.ne_m[0], home.ne_m[1], home.d_m].iter().all(|x| x.is_finite());
         if !finite || start >= count {
             self.phase = LegPhase::Idle;
             return false;
@@ -140,15 +140,15 @@ impl LegGuidance {
         let mut d_prev = pd;
         for (dst, (&(lat_e7, lon_e7), &z)) in self.wp_ned_m.iter_mut().zip(mission.targets.iter().zip(mission.alts_m.iter())).take(count) {
             let [n, e, _] = ned_from_geo(origin, &GeoPoint { lat_e7, lon_e7, alt_mm: origin.alt_mm });
-            let d = home.d - z;
+            let d = home.d_m - z;
             let d = if d.is_finite() { d } else { d_prev };
             d_prev = d;
             *dst = [n, e, d];
         }
         self.count = count;
         self.radius_m = Self::radius(mission.radius_m, speed_ms);
-        self.cruise_ms = Self::cruise(speed_ms);
-        self.home_ne = home.ne;
+        self.cruise_mps = Self::cruise(speed_ms);
+        self.home_ne = home.ne_m;
         self.idx = start;
         let [n, e, d] = self.waypoint(start);
         self.line = Line::new([pn, pe], [n, e]);
@@ -159,16 +159,16 @@ impl LegGuidance {
 
     pub fn enter_return(&mut self, position_m: [f32; 3], home: Home, return_m: f32, radius_m: f32, speed_ms: f32) -> bool {
         let [pn, pe, pd] = position_m;
-        let finite = [pn, pe, pd, home.ne[0], home.ne[1], home.d].iter().all(|x| x.is_finite());
+        let finite = [pn, pe, pd, home.ne_m[0], home.ne_m[1], home.d_m].iter().all(|x| x.is_finite());
         if !finite {
             self.phase = LegPhase::Idle;
             return false;
         }
-        let d_r = home.d - return_m;
+        let d_r = home.d_m - return_m;
         let d_r = if d_r.is_finite() { d_r.min(pd) } else { pd };
         self.radius_m = Self::radius(radius_m, speed_ms);
-        self.cruise_ms = Self::cruise(speed_ms);
-        self.home_ne = home.ne;
+        self.cruise_mps = Self::cruise(speed_ms);
+        self.home_ne = home.ne_m;
         self.line = Line::new([pn, pe], [pn, pe]);
         self.begin(pd, d_r);
         self.phase = LegPhase::Climb;
@@ -192,7 +192,7 @@ impl LegGuidance {
     }
 
     pub fn lead_ok(&self, d_m: f32, lead_s: f32) -> bool {
-        let rate = if self.down_goal_m > self.down_m { LEG_DESCENT_MS } else { LEG_CLIMB_MS };
+        let rate = if self.down_goal_m > self.down_m { LEG_DESCENT_MPS } else { LEG_CLIMB_MPS };
         libm::fabsf(d_m - self.down_m) < rate * lead_s
     }
 
@@ -214,14 +214,14 @@ impl LegGuidance {
                     if self.idx + 1 >= self.count {
                         self.phase = LegPhase::Done;
                         self.s_m = self.line.len;
-                        self.v_ms = 0.0;
+                        self.v_mps = 0.0;
                     } else {
                         event = LegEvent::Arrived(self.active());
                         self.idx += 1;
                         let [n, e, d] = self.waypoint(self.idx);
                         self.line = Line::new(self.line.end, [n, e]);
                         self.s_m = self.line.project(veh);
-                        self.v_ms = 0.0;
+                        self.v_mps = 0.0;
                         self.down_goal_m = d;
                     }
                 }
@@ -231,14 +231,14 @@ impl LegGuidance {
                     self.phase = LegPhase::HomeLeg;
                     self.line = Line::new(self.line.end, self.home_ne);
                     self.s_m = 0.0;
-                    self.v_ms = 0.0;
+                    self.v_mps = 0.0;
                 }
             }
             LegPhase::HomeLeg => {
                 if Self::dist(veh, self.line.end) <= self.radius_m && stopped {
                     self.phase = LegPhase::Home;
                     self.s_m = self.line.len;
-                    self.v_ms = 0.0;
+                    self.v_mps = 0.0;
                 }
             }
             LegPhase::Idle | LegPhase::Done | LegPhase::Home => {}
@@ -254,49 +254,49 @@ impl LegGuidance {
         let dte = k * dt;
         let mut accel = 0.0;
         if self.s_m < self.line.len {
-            let (a, r) = (Tuning::GUIDANCE_ACC_MS2, self.line.len - self.s_m);
-            let brake = 0.5 * (sqrtf((a * a * dte * dte + 8.0 * a * r - 4.0 * a * dte * self.v_ms).max(0.0)) - a * dte);
-            let target_v = self.cruise_ms.min(brake.max(0.0));
+            let (a, r) = (Tuning::GUIDANCE_ACC_MPS2, self.line.len - self.s_m);
+            let brake = 0.5 * (sqrtf((a * a * dte * dte + 8.0 * a * r - 4.0 * a * dte * self.v_mps).max(0.0)) - a * dte);
+            let target_v = self.cruise_mps.min(brake.max(0.0));
             let max_dv = a * dte;
-            let v_new = self.v_ms + (target_v - self.v_ms).max(-max_dv).min(max_dv);
+            let v_new = self.v_mps + (target_v - self.v_mps).max(-max_dv).min(max_dv);
             if dt > 0.0 {
-                accel = (k * (v_new - self.v_ms) / dt).max(-a).min(a);
+                accel = (k * (v_new - self.v_mps) / dt).max(-a).min(a);
             }
-            let s_new = self.s_m + 0.5 * (self.v_ms + v_new) * dte;
-            (self.s_m, self.v_ms) = if s_new >= self.line.len - LEG_SNAP_M { (self.line.len, 0.0) } else { (s_new, v_new) };
+            let s_new = self.s_m + 0.5 * (self.v_mps + v_new) * dte;
+            (self.s_m, self.v_mps) = if s_new >= self.line.len - LEG_SNAP_M { (self.line.len, 0.0) } else { (s_new, v_new) };
         } else {
-            self.v_ms = 0.0;
+            self.v_mps = 0.0;
         }
-        let vel = [self.line.dir[0] * self.v_ms * k, self.line.dir[1] * self.v_ms * k];
+        let vel = [self.line.dir[0] * self.v_mps * k, self.line.dir[1] * self.v_mps * k];
         let acc = [self.line.dir[0] * accel, self.line.dir[1] * accel];
         let mut accel_d = 0.0;
         if lead_ok {
             let gap = self.down_goal_m - self.down_m;
             let sign = libm::copysignf(1.0, gap);
-            let (a, r, v) = (LEG_ACC_Z_MSS, libm::fabsf(gap), self.velocity_d_ms * sign);
-            let cap = if gap > 0.0 { LEG_DESCENT_MS } else { LEG_CLIMB_MS };
+            let (a, r, v) = (LEG_ACC_Z_MPS2, libm::fabsf(gap), self.velocity_d_mps * sign);
+            let cap = if gap > 0.0 { LEG_DESCENT_MPS } else { LEG_CLIMB_MPS };
             let brake = 0.5 * (sqrtf((a * a * dt * dt + 8.0 * a * r - 4.0 * a * dt * v).max(0.0)) - a * dt);
             let target_v = cap.min(brake.max(0.0));
             let max_dv = a * dt;
             let v_new = v + (target_v - v).max(-max_dv).min(max_dv);
             if dt > 0.0 {
-                accel_d = (sign * (v_new - v) / dt).max(-LEG_ACC_Z_MSS).min(LEG_ACC_Z_MSS);
+                accel_d = (sign * (v_new - v) / dt).max(-LEG_ACC_Z_MPS2).min(LEG_ACC_Z_MPS2);
             }
             let r_new = r - 0.5 * (v + v_new) * dt;
-            (self.down_m, self.velocity_d_ms) = if r_new <= LEG_SNAP_M { (self.down_goal_m, 0.0) } else { (self.down_goal_m - sign * r_new, sign * v_new) };
+            (self.down_m, self.velocity_d_mps) = if r_new <= LEG_SNAP_M { (self.down_goal_m, 0.0) } else { (self.down_goal_m - sign * r_new, sign * v_new) };
         } else {
-            self.velocity_d_ms = 0.0;
+            self.velocity_d_mps = 0.0;
         }
         self.e_m = Self::dist(veh, self.carrot_ne());
-        self.out(vel, acc, self.velocity_d_ms, accel_d, false, event)
+        self.out(vel, acc, self.velocity_d_mps, accel_d, false, event)
     }
 
     fn begin(&mut self, d: f32, d_goal: f32) {
         self.s_m = 0.0;
-        self.v_ms = 0.0;
+        self.v_mps = 0.0;
         self.down_m = d;
         self.down_goal_m = d_goal;
-        self.velocity_d_ms = 0.0;
+        self.velocity_d_mps = 0.0;
         self.e_m = 0.0;
     }
 
@@ -317,14 +317,14 @@ impl LegGuidance {
         }
     }
 
-    fn out(&self, velocity_ne: [f32; 2], accel_ne: [f32; 2], velocity_d_ms: f32, accel_d_mss: f32, held: bool, event: LegEvent) -> LegOut {
+    fn out(&self, velocity_ne: [f32; 2], accel_ne: [f32; 2], velocity_d_mps: f32, accel_d_mps2: f32, held: bool, event: LegEvent) -> LegOut {
         LegOut {
-            position_ne: self.carrot_ne(),
-            velocity_ne,
-            accel_ne,
+            position_ne_m: self.carrot_ne(),
+            velocity_ne_mps: velocity_ne,
+            accel_ne_mps2: accel_ne,
             down_m: self.down_m,
-            velocity_d_ms,
-            accel_d_mss,
+            velocity_d_mps,
+            accel_d_mps2,
             e_m: self.e_m,
             active: self.active(),
             phase: self.phase,
@@ -340,7 +340,7 @@ impl LegGuidance {
 
     #[allow(clippy::manual_clamp, reason = "not `clamp`: flight-core code, no panic path")]
     fn cruise(speed_ms: f32) -> f32 {
-        if speed_ms.is_finite() { speed_ms.max(0.0).min(LEG_SPEED_MAX_MS) } else { 0.0 }
+        if speed_ms.is_finite() { speed_ms.max(0.0).min(LEG_SPEED_MAX_MPS) } else { 0.0 }
     }
 
     fn dist(a: [f32; 2], b: [f32; 2]) -> f32 {

@@ -45,10 +45,10 @@ fn script(mut hook: impl FnMut(usize, &mut TestFlight)) -> Vec<Record> {
         cell.set(n);
         let rc = RcSample {
             sticks: Sticks {
-                roll: 0.4 * libm::sinf(x),
-                pitch: 0.1,
-                throttle: if f.gate.armed() { 0.5 } else { 0.0 },
-                yaw: 0.2 * libm::cosf(0.7 * x),
+                roll_norm: 0.4 * libm::sinf(x),
+                pitch_norm: 0.1,
+                throttle_norm: if f.gate.armed() { 0.5 } else { 0.0 },
+                yaw_norm: 0.2 * libm::cosf(0.7 * x),
             },
             arm: arm_switch(k),
             switch6: Switch3::Low,
@@ -199,12 +199,12 @@ fn drive(pid: &mut CascadedPid, steps: usize, mut hook: impl FnMut(usize, &mut C
             nav.rates_rads = [3.0 * libm::sinf(x) + noise, 2.0 * libm::cosf(1.3 * x), 1.5 * libm::sinf(0.5 * x) + noise];
             let sp = if k % 400 < 200 {
                 Setpoint::Attitude {
-                    attitude: [0.9, 0.3, 0.1, 0.2].map(|v| v / libm::sqrtf(0.9 * 0.9 + 0.3 * 0.3 + 0.1 * 0.1 + 0.2 * 0.2)),
+                    attitude_quat: [0.9, 0.3, 0.1, 0.2].map(|v| v / libm::sqrtf(0.9 * 0.9 + 0.3 * 0.3 + 0.1 * 0.1 + 0.2 * 0.2)),
                     heading_rate_rads: 1.0 * libm::sinf(x),
-                    thrust_n: MASS * GRAVITY_MSS,
+                    thrust_n: MASS * GRAVITY_MPS2,
                 }
             } else {
-                Setpoint::Rates { rates_rads: [4.0, -4.0, 40.0], thrust_n: MASS * GRAVITY_MSS }
+                Setpoint::Rates { rates_rads: [4.0, -4.0, 40.0], thrust_n: MASS * GRAVITY_MPS2 }
             };
             let d = pid.update(&nav, &sp, &sat);
             std::format!("{d:?} {:?}", pid.rate_log())
@@ -251,7 +251,7 @@ fn set_gains_leaves_the_integrators_and_the_filter_memories_alone() {
     assert_eq!(base, every);
 }
 
-const SCRIPT_GOLDEN: u64 = 0x65ad_e085_2fcf_c4b6;
+const SCRIPT_GOLDEN: u64 = 0xbf7c_d9ed_8ba9_c9be;
 
 #[test]
 fn the_script_digest_is_the_golden() {

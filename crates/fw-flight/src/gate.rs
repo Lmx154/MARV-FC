@@ -2,7 +2,7 @@
 use crate::gnc::{MotorLevels, NavState};
 use crate::quat::down_in_body;
 use crate::tuning::Tuning;
-use fw_core::calib::GRAVITY_MSS;
+use fw_core::calib::GRAVITY_MPS2;
 use fw_core::esc::LINES;
 use fw_core::handshake::Handshake;
 use fw_core::rc::{RcSample, RcSource};
@@ -114,7 +114,7 @@ pub struct Gate {
     source: Option<RcSource>,
     handshake: &'static Handshake,
     rc_fs_timeout_us: u64,
-    arm_thr_max: f32,
+    arm_thr_max_norm: f32,
     cos_angle_max: f32,
     stop_us: Option<u64>,
     fall: Fall,
@@ -135,7 +135,7 @@ impl Gate {
             source: None,
             handshake,
             rc_fs_timeout_us: tuning.rc_fs_timeout_us,
-            arm_thr_max: tuning.arm_thr_max,
+            arm_thr_max_norm: tuning.arm_thr_max_norm,
             cos_angle_max: libm::cosf(tuning.angle_max_rad),
             stop_us: None,
             fall: Fall::Wait,
@@ -190,8 +190,8 @@ impl Gate {
                     self.seen_off = true;
                 }
             } else if !self.armed {
-                let thr_ok = r.sticks.throttle <= self.arm_thr_max;
-                let lean_ok = down_in_body(nav.attitude)[2] >= self.cos_angle_max;
+                let thr_ok = r.sticks.throttle_norm <= self.arm_thr_max_norm;
+                let lean_ok = down_in_body(nav.attitude_quat)[2] >= self.cos_angle_max;
                 let restart = self.restart_ok(t_us);
                 let refused = if !self.seen_off {
                     None
@@ -221,7 +221,7 @@ impl Gate {
                             ArmNote::Restart {
                                 t_ms: t_ms.min(u64::from(u32::MAX)) as u32,
                                 f_x100: x100(f),
-                                thr_x100: x100(r.sticks.throttle),
+                                thr_x100: x100(r.sticks.throttle_norm),
                             },
                         ));
                     }
@@ -288,7 +288,7 @@ impl Gate {
         let Some(stop) = self.stop_us.filter(|&s| !self.armed && t_us.saturating_sub(s) > settle && t_us > s) else {
             return;
         };
-        let low = f < FREEFALL_G * GRAVITY_MSS;
+        let low = f < FREEFALL_G * GRAVITY_MPS2;
         let off = match self.fall {
             Fall::On if t_us.saturating_sub(stop) > RESTART_WINDOW_US => Some(FallOff::Late),
             Fall::On if !f.is_finite() => Some(FallOff::NotFinite),
@@ -311,7 +311,7 @@ impl Gate {
     }
 
     fn restart_ok(&self, t_us: u64) -> bool {
-        let low_now = self.f_ms2_at.is_some_and(|(t, f)| t == t_us && f < FREEFALL_G * GRAVITY_MSS);
+        let low_now = self.f_ms2_at.is_some_and(|(t, f)| t == t_us && f < FREEFALL_G * GRAVITY_MPS2);
         self.stop_us.is_some_and(|s| t_us.saturating_sub(s) <= RESTART_WINDOW_US)
             && ((self.fall == Fall::On && low_now) || BENCH)
     }
@@ -338,10 +338,10 @@ mod tests {
 
     fn report(t_us: u64, arm: bool, throttle: f32) -> RcSample {
         let sticks = Sticks {
-            roll: 0.0,
-            pitch: 0.0,
-            throttle,
-            yaw: 0.0,
+            roll_norm: 0.0,
+            pitch_norm: 0.0,
+            throttle_norm: throttle,
+            yaw_norm: 0.0,
         };
         RcSample {
             sticks,
@@ -365,9 +365,9 @@ mod tests {
     fn level_nav(t_us: u64) -> NavState {
         NavState {
             t_us,
-            attitude: [1.0, 0.0, 0.0, 0.0],
+            attitude_quat: [1.0, 0.0, 0.0, 0.0],
             rates_rads: [0.0; 3],
-            velocity_ms: [0.0; 3],
+            velocity_mps: [0.0; 3],
             position_m: [0.0; 3],
             valid: Valid {
                 tilt: true,
@@ -672,7 +672,7 @@ mod tests {
         const NEW: LatchModel = LatchModel { stop: None, fall: 0 };
 
         fn low(f: f32) -> bool {
-            f.is_finite() && f < 0.25 * GRAVITY_MSS
+            f.is_finite() && f < 0.25 * GRAVITY_MPS2
         }
 
         fn disarmed(&mut self, t: u64, in_air: bool) {
@@ -698,7 +698,7 @@ mod tests {
     #[cfg(not(feature = "restart-bench"))]
     struct AirFacts {
         f_ms2: [f32; 3],
-        attitude: [f32; 4],
+        attitude_quat: [f32; 4],
     }
 
     #[cfg(not(feature = "restart-bench"))]
@@ -706,14 +706,14 @@ mod tests {
         let unit = |rng: &mut Rng| (rng.next() % 10_001) as f32 / 10_000.0;
         let z = match rng.next() % 1000 {
             0..=2 => f32::NAN,
-            3..=12 => -(0.25 * GRAVITY_MSS) - 3.0 * unit(rng),
-            _ if falling => -(0.24 * GRAVITY_MSS) * unit(rng),
-            _ => -GRAVITY_MSS * (0.8 + 0.4 * unit(rng)),
+            3..=12 => -(0.25 * GRAVITY_MPS2) - 3.0 * unit(rng),
+            _ if falling => -(0.24 * GRAVITY_MPS2) * unit(rng),
+            _ => -GRAVITY_MPS2 * (0.8 + 0.4 * unit(rng)),
         };
         let (s, c) = (libm::sinf(0.349_066), libm::cosf(0.349_066));
         AirFacts {
             f_ms2: [0.1 * unit(rng), 0.0, z],
-            attitude: if rng.chance(100) { [c, s, 0.0, 0.0] } else { [1.0, 0.0, 0.0, 0.0] },
+            attitude_quat: if rng.chance(100) { [c, s, 0.0, 0.0] } else { [1.0, 0.0, 0.0, 0.0] },
         }
     }
 
@@ -757,12 +757,12 @@ mod tests {
             }
             let latch = model.latch(f.t, norm);
             let normal = f.rc.is_some_and(|r| {
-                r.sticks.throttle <= Tuning::DEFAULT.arm_thr_max
-                    && down_in_body(air.attitude)[2] >= libm::cosf(Tuning::DEFAULT.angle_max_rad)
+                r.sticks.throttle_norm <= Tuning::DEFAULT.arm_thr_max_norm
+                    && down_in_body(air.attitude_quat)[2] >= libm::cosf(Tuning::DEFAULT.angle_max_rad)
             });
             let gap = gate.last_step_us.is_some_and(|l| f.t - l > FLIGHT_GAP_DISARM_US);
             let edge = !gate.armed() && gate.seen_off && !gap && f.rc.is_some_and(|r| r.arm);
-            let nav = NavState { attitude: air.attitude, ..level_nav(f.t) };
+            let nav = NavState { attitude_quat: air.attitude_quat, ..level_nav(f.t) };
             let levels = f.levels.map(|level| MotorLevels { level });
             let cmd = gate.apply(f.t, f.rc.as_ref(), &nav, levels.as_ref(), f.hands_off, f.arm_off_holds);
             assert!(!gate.armed() || HS_WALK.armed());
@@ -808,7 +808,7 @@ mod tests {
         seen_off: bool,
         handshake: &'static Handshake,
         rc_fs_timeout_us: u64,
-        arm_thr_max: f32,
+        arm_thr_max_norm: f32,
         cos_angle_max: f32,
     }
 
@@ -842,10 +842,10 @@ mod tests {
                     self.seen_off = true;
                 } else if !self.armed {
                     let ready = self.seen_off
-                        && r.sticks.throttle <= self.arm_thr_max
+                        && r.sticks.throttle_norm <= self.arm_thr_max_norm
                         && nav.valid.tilt
                         && nav.valid.rates
-                        && down_in_body(nav.attitude)[2] >= self.cos_angle_max
+                        && down_in_body(nav.attitude_quat)[2] >= self.cos_angle_max
                         && levels.is_some();
                     if ready && self.handshake.try_arm() {
                         self.armed = true;
@@ -896,7 +896,7 @@ mod tests {
             seen_off: false,
             handshake: &HS_OLD,
             rc_fs_timeout_us: tuning.rc_fs_timeout_us,
-            arm_thr_max: tuning.arm_thr_max,
+            arm_thr_max_norm: tuning.arm_thr_max_norm,
             cos_angle_max: libm::cosf(tuning.angle_max_rad),
         };
         let mut rng = Rng(0x5eed_0012);
@@ -983,7 +983,7 @@ mod tests {
             tier: Tier::T3,
             position_ne_m: [0.0, 0.0],
             position_ne_valid: true,
-            velocity_ne_ms: [0.0, 0.0],
+            velocity_ne_mps: [0.0, 0.0],
             velocity_ne_valid: true,
             position_d_m: -5.0,
             position_d_valid: true,
@@ -994,7 +994,7 @@ mod tests {
                 z_within_limits: true,
                 max_waypoint_distance_m: Some(100.0),
                 return_height_m: Some(20.0),
-                alt_max_m: fw_core::mission::ALT_MAX_DEFAULT,
+                alt_max_m: fw_core::mission::ALT_MAX_DEFAULT_M,
             },
             last_waypoint_reached: false,
             home_reached: false,
@@ -1003,7 +1003,7 @@ mod tests {
             battery_critical: false,
             battery_low: false,
             track_error_m: None,
-            speed_xy_ms: tuning.pilot_speed_xy_ms,
+            speed_xy_mps: tuning.pilot_speed_xy_mps,
             td_held: true,
             lifted: false,
             restart: false,
@@ -1031,10 +1031,10 @@ mod tests {
             quiet = quiet.saturating_sub(1);
             let rc = (quiet == 0 && rng.chance(600)).then(|| RcSample {
                 sticks: Sticks {
-                    roll: 0.0,
-                    pitch: 0.0,
-                    throttle: [0.0, 0.0, 0.05, 0.5][(rng.next() % 4) as usize],
-                    yaw: 0.0,
+                    roll_norm: 0.0,
+                    pitch_norm: 0.0,
+                    throttle_norm: [0.0, 0.0, 0.05, 0.5][(rng.next() % 4) as usize],
+                    yaw_norm: 0.0,
                 },
                 arm: !rng.chance(50),
                 switch6: [Switch3::Low, Switch3::Middle, Switch3::High][(rng.next() % 3) as usize],
@@ -1092,7 +1092,7 @@ mod tests {
             assert!(!(prev_armed && armed && out.state == State::Stop), "a, step {k}: {out:?}");
             if !prev_armed && armed {
                 let r = rc.expect("b: arming needs a report");
-                let normal = r.sticks.throttle <= tuning.arm_thr_max;
+                let normal = r.sticks.throttle_norm <= tuning.arm_thr_max_norm;
                 assert!(r.arm && (normal || latch) && levels.is_some(), "b, step {k}");
                 assert!(r.source == RcSource::Crsf || !r.mission, "b, step {k}: N19 receiver arming");
                 assert!(off_then_disarmed, "b, step {k}: arming without a switch cycle");
@@ -1152,12 +1152,12 @@ mod tests {
     fn armed_at_hover(gate: &mut Gate, t: &mut u64) {
         for on in [false, true] {
             *t += 1_000;
-            fall_apply(gate, *t, Some(report(*t, on, 0.0)), -GRAVITY_MSS, None);
+            fall_apply(gate, *t, Some(report(*t, on, 0.0)), -GRAVITY_MPS2, None);
         }
         assert!(gate.armed());
         for _ in 0..100 {
             *t += 1_000;
-            fall_apply(gate, *t, Some(report(*t, true, 0.6)), -GRAVITY_MSS, None);
+            fall_apply(gate, *t, Some(report(*t, true, 0.6)), -GRAVITY_MPS2, None);
         }
     }
 
@@ -1165,10 +1165,10 @@ mod tests {
         for k in 0..600 {
             *t += 1_000;
             let rc = (k % 10 == 0).then(|| report(*t, false, 0.74));
-            fall_apply(gate, *t, rc, -0.1 * GRAVITY_MSS, None);
+            fall_apply(gate, *t, rc, -0.1 * GRAVITY_MPS2, None);
         }
         *t += 1_000;
-        let cmd = fall_apply(gate, *t, Some(report(*t, true, 0.74)), -0.1 * GRAVITY_MSS, None);
+        let cmd = fall_apply(gate, *t, Some(report(*t, true, 0.74)), -0.1 * GRAVITY_MPS2, None);
         assert_eq!(cmd.throttles().is_some(), gate.armed());
         (gate.armed(), gate.arm_note())
     }
@@ -1183,10 +1183,10 @@ mod tests {
         armed_at_hover(&mut gate, &mut t);
         t += 1_000;
         gate.stop(t, Some(false));
-        fall_apply(&mut gate, t, Some(report(t, false, 0.6)), -GRAVITY_MSS, None);
+        fall_apply(&mut gate, t, Some(report(t, false, 0.6)), -GRAVITY_MPS2, None);
         assert!(!gate.armed() && !HS_R.armed() && gate.fall_note().is_none());
         t += 1_000;
-        fall_apply(&mut gate, t, None, -0.1 * GRAVITY_MSS, None);
+        fall_apply(&mut gate, t, None, -0.1 * GRAVITY_MPS2, None);
         assert_eq!(gate.fall_note(), None, "within FALL_SETTLE_US: neither set nor cleared");
         let (armed, note) = fall_then_on(&mut gate, &mut t);
         assert!(armed && HS_R.armed(), "in-air STOP: restart");
@@ -1195,7 +1195,7 @@ mod tests {
         armed_at_hover(&mut gate, &mut t);
         for _ in 0..=TIMEOUT / 50_000 {
             t += 50_000;
-            fall_apply(&mut gate, t, None, -0.1 * GRAVITY_MSS, None);
+            fall_apply(&mut gate, t, None, -0.1 * GRAVITY_MPS2, None);
         }
         assert!(!gate.armed());
         assert_eq!(fall_then_on(&mut gate, &mut t), (false, thr), "RC loss");
@@ -1203,13 +1203,13 @@ mod tests {
         let mut gate = Gate::new(&Tuning::DEFAULT, &HS_R);
         armed_at_hover(&mut gate, &mut t);
         t += FLIGHT_GAP_DISARM_US + 1;
-        fall_apply(&mut gate, t, Some(report(t, true, 0.6)), -0.1 * GRAVITY_MSS, None);
+        fall_apply(&mut gate, t, Some(report(t, true, 0.6)), -0.1 * GRAVITY_MPS2, None);
         assert!(!gate.armed());
         assert_eq!(fall_then_on(&mut gate, &mut t), (false, thr), "flight gap");
         let mut gate = Gate::new(&Tuning::DEFAULT, &HS_R);
         armed_at_hover(&mut gate, &mut t);
         t += 1_000;
-        gate.fall_step(t, [0.0, 0.0, -0.1 * GRAVITY_MSS]);
+        gate.fall_step(t, [0.0, 0.0, -0.1 * GRAVITY_MPS2]);
         gate.apply(t, Some(&report(t, true, 0.6)), &level_nav(t), None, false, false);
         assert!(!gate.armed());
         assert_eq!(fall_then_on(&mut gate, &mut t), (false, thr), "levels None");
@@ -1220,7 +1220,7 @@ mod tests {
             if by_machine {
                 gate.stop(t, None);
             }
-            fall_apply(&mut gate, t, Some(report(t, false, 0.6)), -GRAVITY_MSS, None);
+            fall_apply(&mut gate, t, Some(report(t, false, 0.6)), -GRAVITY_MPS2, None);
             assert!(!gate.armed());
             assert_eq!(fall_then_on(&mut gate, &mut t), (false, thr), "not an arm-switch STOP, {by_machine}");
         }
@@ -1234,7 +1234,7 @@ mod tests {
         let mut t = 1_000;
         let level = |t| level_nav(t);
         let (s, c) = (libm::sinf(0.6), libm::cosf(0.6));
-        let lean = |t| NavState { attitude: [c, s, 0.0, 0.0], ..level_nav(t) };
+        let lean = |t| NavState { attitude_quat: [c, s, 0.0, 0.0], ..level_nav(t) };
         let no_tilt = |t| NavState { valid: Valid { tilt: false, ..level_nav(t).valid }, ..level_nav(t) };
         let no_rates = |t| NavState { valid: Valid { rates: false, ..level_nav(t).valid }, ..level_nav(t) };
         let ms = |t, thr| RcSample { source: RcSource::Receiver, mission: true, ..report(t, true, thr) };
@@ -1273,7 +1273,7 @@ mod tests {
     fn the_arming_throttle_is_allowed_up_to_the_limit_and_refused_above_it() {
         static HS_THR: Handshake = Handshake::new();
         HS_THR.set_permit(true);
-        let limit = Tuning::DEFAULT.arm_thr_max;
+        let limit = Tuning::DEFAULT.arm_thr_max_norm;
         let above = f32::from_bits(limit.to_bits() + 1);
         for (thr, arms) in [(limit, true), (above, false)] {
             let mut gate = Gate::new(&Tuning::DEFAULT, &HS_THR);
@@ -1297,9 +1297,9 @@ mod tests {
             t += 1_000;
             step(&mut gate, t, Some(report(t, false, 0.0)), LEVELS);
             t += 1_000;
-            let attitude = if fixed > 3 { [1.0, 0.0, 0.0, 0.0] } else { [c, s, 0.0, 0.0] };
+            let attitude_quat = if fixed > 3 { [1.0, 0.0, 0.0, 0.0] } else { [c, s, 0.0, 0.0] };
             let valid = Valid { tilt: fixed > 1, rates: fixed > 2, ..Valid::NONE };
-            let nav = NavState { attitude, valid, ..level_nav(t) };
+            let nav = NavState { attitude_quat, valid, ..level_nav(t) };
             let rc = RcSample { source: RcSource::Receiver, mission: fixed <= 5, ..report(t, true, if fixed > 0 { 0.0 } else { 0.5 }) };
             let levels = (fixed > 4).then_some(MotorLevels { level: [600; 4] });
             gate.apply(t, Some(&rc), &nav, levels.as_ref(), false, false);
@@ -1324,7 +1324,7 @@ mod tests {
         static HS_LEAN: Handshake = Handshake::new();
         HS_LEAN.set_permit(true);
         let (s, c) = (libm::sinf(0.6), libm::cosf(0.6));
-        let lean = |t| NavState { attitude: [c, s, 0.0, 0.0], ..level_nav(t) };
+        let lean = |t| NavState { attitude_quat: [c, s, 0.0, 0.0], ..level_nav(t) };
         let mut gate = Gate::new(&Tuning::DEFAULT, &HS_LEAN);
         let mut t = 1_000;
         armed_at_hover(&mut gate, &mut t);
@@ -1333,10 +1333,10 @@ mod tests {
         for k in 0..600 {
             t += 1_000;
             let rc = (k % 10 == 0).then(|| report(t, false, 0.0));
-            fall_apply(&mut gate, t, rc, -0.1 * GRAVITY_MSS, Some(lean(t)));
+            fall_apply(&mut gate, t, rc, -0.1 * GRAVITY_MPS2, Some(lean(t)));
         }
         t += 1_000;
-        let cmd = fall_apply(&mut gate, t, Some(report(t, true, 0.0)), -0.1 * GRAVITY_MSS, Some(lean(t)));
+        let cmd = fall_apply(&mut gate, t, Some(report(t, true, 0.0)), -0.1 * GRAVITY_MPS2, Some(lean(t)));
         assert!(gate.armed() && cmd.throttles().is_some());
         assert!(matches!(gate.arm_note(), Some(ArmNote::Restart { .. })), "{:?}", gate.arm_note());
     }

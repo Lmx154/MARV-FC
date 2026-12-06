@@ -455,16 +455,16 @@ impl ActionBook {
     }
 }
 
-pub const MOTOR_TEST_PERCENT_MAX: f32 = 5.0;
-pub const MOTOR_TEST_SECONDS_MAX: f32 = 3.0;
-pub const LEVELS_PER_PERCENT: f32 = 20.0;
+pub const MOTOR_TEST_MAX_PCT: f32 = 5.0;
+pub const MOTOR_TEST_MAX_S: f32 = 3.0;
+pub const LEVELS_COUNT_PER_PCT: f32 = 20.0;
 
 const _: () = assert!(
-    (MOTOR_TEST_PERCENT_MAX * LEVELS_PER_PERCENT + 0.5) as u16 <= TEST_CAP,
+    (MOTOR_TEST_MAX_PCT * LEVELS_COUNT_PER_PCT + 0.5) as u16 <= TEST_CAP,
     "the highest accepted throttle is above TEST_CAP"
 );
 const _: () = assert!(
-    (MOTOR_TEST_SECONDS_MAX * 1.0e6) as u64 <= TEST_BURST_MAX_US,
+    (MOTOR_TEST_MAX_S * 1.0e6) as u64 <= TEST_BURST_MAX_US,
     "the longest accepted spin is above TEST_BURST_MAX_US"
 );
 
@@ -495,11 +495,11 @@ pub fn classify_motor_test(params: &[f32; 7]) -> Result<(u8, MotorTestRequest), 
     if p2 != 0.0 {
         return Err(MT_TYPE);
     }
-    if !(0.0..=MOTOR_TEST_PERCENT_MAX).contains(&p3) {
+    if !(0.0..=MOTOR_TEST_MAX_PCT).contains(&p3) {
         return Err(MT_THROTTLE);
     }
     let spin = p3 > 0.0;
-    if spin && !(p4 > 0.0 && p4 <= MOTOR_TEST_SECONDS_MAX) {
+    if spin && !(p4 > 0.0 && p4 <= MOTOR_TEST_MAX_S) {
         return Err(MT_DURATION);
     }
     if p5 != 0.0 && p5 != 1.0 {
@@ -514,7 +514,7 @@ pub fn classify_motor_test(params: &[f32; 7]) -> Result<(u8, MotorTestRequest), 
     if !spin {
         return Ok((motor, MotorTestRequest::Stop));
     }
-    let level = ((p3 * LEVELS_PER_PERCENT + 0.5) as u16).max(1);
+    let level = ((p3 * LEVELS_COUNT_PER_PCT + 0.5) as u16).max(1);
     let duration_us = (p4 * 1.0e6) as u64;
     Ok((
         motor,

@@ -4,14 +4,14 @@ use super::*;
 use crate::gnc::{NavState, Setpoint};
 use std::vec::Vec;
 
-const A: f32 = Tuning::GUIDANCE_ACC_MS2;
+const A: f32 = Tuning::GUIDANCE_ACC_MPS2;
 const DT: f32 = 0.01;
 const ORIGIN: GeoPoint = GeoPoint { lat_e7: 25_000_000, lon_e7: -1_400_000_000, alt_mm: 40_000 };
-const HOME: Home = Home { ne: [0.0, 0.0], d: 0.0 };
+const HOME: Home = Home { ne_m: [0.0, 0.0], d_m: 0.0 };
 const R: f32 = 2.0;
 
 fn geo_at(n_m: f64, e_m: f64) -> (i32, i32) {
-    let f = f64::from(crate::eskf::WGS84_F);
+    let f = f64::from(crate::eskf::WGS84_FLATTENING_RATIO);
     let a = f64::from(crate::eskf::WGS84_A_M);
     let e2 = f * (2.0 - f);
     let lat0 = (f64::from(ORIGIN.lat_e7) * 1e-7).to_radians();
@@ -24,7 +24,7 @@ fn geo_at(n_m: f64, e_m: f64) -> (i32, i32) {
 }
 
 fn mission(wps: &[(f64, f64, f32)], radius_m: f32) -> GdnTargets {
-    let mut t = GdnTargets { count: wps.len() as u8, radius_m, targets: [(0, 0); GDN_TARGETS], alts_m: [0.0; GDN_TARGETS], return_m: 25.0, plan_id: 1, heights_ok: true, alt_max_m: fw_core::mission::ALT_MAX_DEFAULT };
+    let mut t = GdnTargets { count: wps.len() as u8, radius_m, targets: [(0, 0); GDN_TARGETS], alts_m: [0.0; GDN_TARGETS], return_m: 25.0, plan_id: 1, heights_ok: true, alt_max_m: fw_core::mission::ALT_MAX_DEFAULT_M };
     for (k, &(n, e, z)) in wps.iter().enumerate() {
         t.targets[k] = geo_at(n, e);
         t.alts_m[k] = z;
@@ -33,7 +33,7 @@ fn mission(wps: &[(f64, f64, f32)], radius_m: f32) -> GdnTargets {
 }
 
 fn finite(o: &LegOut) {
-    let all = o.position_ne.iter().chain(&o.velocity_ne).chain([&o.down_m, &o.velocity_d_ms, &o.e_m]);
+    let all = o.position_ne_m.iter().chain(&o.velocity_ne_mps).chain([&o.down_m, &o.velocity_d_mps, &o.e_m]);
     assert!(all.into_iter().all(|x| x.is_finite()), "{o:?}");
 }
 
@@ -75,15 +75,15 @@ fn fly(g: &mut LegGuidance, p0: [f32; 3], veh: Vehicle, max: usize) -> Run {
             break;
         }
         match veh {
-            Vehicle::Follow => p = [o.position_ne[0], o.position_ne[1], o.down_m],
+            Vehicle::Follow => p = [o.position_ne_m[0], o.position_ne_m[1], o.down_m],
             Vehicle::Still => {}
             Vehicle::Lag => {
-                p[0] += (o.position_ne[0] - p[0]) * DT;
-                p[1] += (o.position_ne[1] - p[1]) * DT;
+                p[0] += (o.position_ne_m[0] - p[0]) * DT;
+                p[1] += (o.position_ne_m[1] - p[1]) * DT;
                 p[2] = o.down_m;
             }
             Vehicle::PointMass(cap) => {
-                let mut cmd = [o.velocity_ne[0] + 0.95 * (o.position_ne[0] - p[0]), o.velocity_ne[1] + 0.95 * (o.position_ne[1] - p[1])];
+                let mut cmd = [o.velocity_ne_mps[0] + 0.95 * (o.position_ne_m[0] - p[0]), o.velocity_ne_mps[1] + 0.95 * (o.position_ne_m[1] - p[1])];
                 let sp = hypotf(cmd[0], cmd[1]);
                 if sp > cap {
                     cmd = [cmd[0] * cap / sp, cmd[1] * cap / sp];
@@ -108,7 +108,7 @@ fn first_leg_is_anchored_at_the_vehicle() {
         assert!(g.enter([5.0, -7.0, -10.0], HOME, &ORIGIN, &m, start, 3.0));
         assert_eq!((g.line.start, g.line.end), ([5.0, -7.0], [wp(&g, start.into())[0], wp(&g, start.into())[1]]));
         let o = g.step(DT, [5.0, -7.0, -10.0], true, true);
-        assert!(hypotf(o.position_ne[0] - 5.0, o.position_ne[1] + 7.0) <= 0.5 * A * DT * DT + 1e-6, "{o:?}");
+        assert!(hypotf(o.position_ne_m[0] - 5.0, o.position_ne_m[1] + 7.0) <= 0.5 * A * DT * DT + 1e-6, "{o:?}");
         assert_eq!((o.active, o.phase, o.event), (start, LegPhase::Leg, LegEvent::None));
     }
     let mut g = LegGuidance::new();
@@ -130,17 +130,17 @@ fn carrot_speed_profile_accelerates_cruises_and_stops_at_the_waypoint() {
         let n = run.outs.len();
         for (i, o) in run.outs.iter().enumerate() {
             let dv_max = if i + 2 >= n { sqrtf(2.0 * A * LEG_SNAP_M) + A * DT } else { A * DT };
-            let along = o.velocity_ne[0] * g.line.dir[0] + o.velocity_ne[1] * g.line.dir[1];
-            let s = (o.position_ne[0] - g.line.start[0]) * g.line.dir[0] + (o.position_ne[1] - g.line.start[1]) * g.line.dir[1];
+            let along = o.velocity_ne_mps[0] * g.line.dir[0] + o.velocity_ne_mps[1] * g.line.dir[1];
+            let s = (o.position_ne_m[0] - g.line.start[0]) * g.line.dir[0] + (o.position_ne_m[1] - g.line.start[1]) * g.line.dir[1];
             assert!(along >= 0.0 && along <= cruise + 1e-4, "{along}");
             assert!((along - prev_v).abs() <= dv_max + 1e-4, "step {i} of {n}: dv {}", along - prev_v);
             assert!(s >= prev_s - 1e-5 && s <= g.line.len + 1e-4, "s {s} prev {prev_s}");
             (prev_v, prev_s, top) = (along, s, top.max(along));
         }
         assert!((top - cruise).abs() < 1e-3, "{top}");
-        let err = hypotf(last.position_ne[0] - end[0], last.position_ne[1] - end[1]);
+        let err = hypotf(last.position_ne_m[0] - end[0], last.position_ne_m[1] - end[1]);
         assert!(err < 1e-3, "{err}");
-        assert_eq!(last.velocity_ne, [0.0; 2]);
+        assert_eq!(last.velocity_ne_mps, [0.0; 2]);
         let t = run.outs.len() as f32 * DT;
         assert!((t - (50.0 / cruise + cruise / A)).abs() < 0.2, "{cruise}: {t}");
     }
@@ -156,7 +156,7 @@ fn lag_rule_stops_the_carrot_at_e_max_from_a_still_vehicle() {
         assert!(run.e_max <= LAG_E_MAX_M + cruise * DT, "{}", run.e_max);
         let last = run.outs.last().unwrap();
         assert!(last.e_m > 1.9 && last.e_m <= LAG_E_MAX_M, "{}", last.e_m);
-        assert!(hypotf(last.velocity_ne[0], last.velocity_ne[1]) < 0.05, "{last:?}");
+        assert!(hypotf(last.velocity_ne_mps[0], last.velocity_ne_mps[1]) < 0.05, "{last:?}");
     }
 }
 
@@ -183,14 +183,14 @@ fn vertical_carrot_rates_and_arrival_needs_both_axes() {
     let run = fly(&mut g, [0.0, 0.0, -5.0], Vehicle::Follow, 20_000);
     let o = &run.outs;
     let k_arr = o.iter().position(|x| x.event == LegEvent::Arrived(0)).unwrap();
-    assert!((o[600].velocity_d_ms + LEG_CLIMB_MS).abs() < 1e-3, "{:?}", o[600]);
-    let k_h = o.iter().position(|x| hypotf(x.position_ne[0] - 10.0, x.position_ne[1]) < 0.05).unwrap();
+    assert!((o[600].velocity_d_mps + LEG_CLIMB_MPS).abs() < 1e-3, "{:?}", o[600]);
+    let k_h = o.iter().position(|x| hypotf(x.position_ne_m[0] - 10.0, x.position_ne_m[1]) < 0.05).unwrap();
     assert!(k_h < 500 && k_arr > 1290 && k_arr < 1310, "{k_h} {k_arr}");
     assert_eq!(o[k_arr - 1].down_m, -35.0);
     for x in &o[..k_arr] {
-        assert!(x.down_m >= -35.0 && x.velocity_d_ms <= 0.0);
+        assert!(x.down_m >= -35.0 && x.velocity_d_mps <= 0.0);
     }
-    assert!((o[k_arr + 170].velocity_d_ms - LEG_DESCENT_MS).abs() < 1e-3, "{:?}", o[k_arr + 170]);
+    assert!((o[k_arr + 170].velocity_d_mps - LEG_DESCENT_MPS).abs() < 1e-3, "{:?}", o[k_arr + 170]);
     let k_v = k_arr + o[k_arr..].iter().position(|x| x.down_m == -32.0).unwrap();
     assert!((k_v - k_arr) as f32 * DT > 3.4 && ((k_v - k_arr) as f32) * DT < 3.6, "{}", k_v - k_arr);
     let last = o.last().unwrap();
@@ -207,7 +207,7 @@ fn vertical_carrot_stops_without_lead() {
     let mut n = 0;
     while g.lead_ok(-10.0, 1.0) {
         let o = g.step(DT, [0.0, 0.0, -10.0], true, true);
-        assert!(o.velocity_d_ms < 0.0);
+        assert!(o.velocity_d_mps < 0.0);
         n += 1;
     }
     assert!((n as f32 * DT - 2.45).abs() < 0.02, "{n}");
@@ -217,12 +217,12 @@ fn vertical_carrot_stops_without_lead() {
     let mut p = [0.0, 0.0, -10.0];
     for _ in 0..100 {
         let o = g.step(DT, p, true, false);
-        assert_eq!((o.down_m, o.velocity_d_ms), (d, 0.0));
-        p = [o.position_ne[0], o.position_ne[1], -10.0];
+        assert_eq!((o.down_m, o.velocity_d_mps), (d, 0.0));
+        p = [o.position_ne_m[0], o.position_ne_m[1], -10.0];
     }
     assert!(g.carrot_ne()[0] > 1.0);
     let o = g.step(DT, p, true, true);
-    assert!((o.velocity_d_ms + LEG_ACC_Z_MSS * DT).abs() < 1e-6, "{o:?}");
+    assert!((o.velocity_d_mps + LEG_ACC_Z_MPS2 * DT).abs() < 1e-6, "{o:?}");
     let m = mission(&[(50.0, 0.0, 5.0)], R);
     assert!(g.enter([0.0, 0.0, -10.0], HOME, &ORIGIN, &m, 0, 3.0));
     for _ in 0..150 {
@@ -233,11 +233,11 @@ fn vertical_carrot_stops_without_lead() {
 }
 
 fn check_vertical(outs: &[LegOut], goals: &[f32]) -> f32 {
-    let (a, eps) = (LEG_ACC_Z_MSS, 1e-4);
+    let (a, eps) = (LEG_ACC_Z_MPS2, 1e-4);
     let (mut prev, mut k, mut snap_dv) = (0.0f32, 0usize, 0.0f32);
     for (i, o) in outs.iter().enumerate() {
         let r = o.down_m - goals[k.min(goals.len() - 1)];
-        let rate = o.velocity_d_ms;
+        let rate = o.velocity_d_mps;
         let dv = libm::fabsf(rate - prev);
         let at_goal = k < goals.len() && r == 0.0;
         if at_goal && prev != 0.0 {
@@ -246,7 +246,7 @@ fn check_vertical(outs: &[LegOut], goals: &[f32]) -> f32 {
         } else {
             assert!(dv <= a * DT + eps, "step {i}: {prev} -> {rate}");
         }
-        assert!(rate <= LEG_DESCENT_MS + eps && rate >= -LEG_CLIMB_MS - eps, "step {i}: {rate}");
+        assert!(rate <= LEG_DESCENT_MPS + eps && rate >= -LEG_CLIMB_MPS - eps, "step {i}: {rate}");
         assert!(libm::fabsf(rate) <= sqrtf(2.0 * a * libm::fabsf(r)) + a * DT + eps, "step {i}: rate {rate} r {r}");
         if at_goal {
             assert_eq!(rate, 0.0, "step {i}");
@@ -266,10 +266,10 @@ fn vertical_carrot_is_acceleration_limited() {
     let run = fly(&mut g, [0.0, 0.0, -5.0], Vehicle::Follow, 50_000);
     assert_eq!(run.outs.last().unwrap().event, LegEvent::Done);
     let snap_auto = check_vertical(&run.outs, &[-35.0, -32.0, -33.0]);
-    let top = run.outs.iter().map(|o| o.velocity_d_ms).fold(0.0f32, f32::min);
-    let bottom = run.outs.iter().map(|o| o.velocity_d_ms).fold(0.0f32, f32::max);
-    assert!((top + LEG_CLIMB_MS).abs() < 1e-4 && (bottom - LEG_DESCENT_MS).abs() < 1e-4, "{top} {bottom}");
-    let home = Home { ne: [-10.0, 5.0], d: -2.0 };
+    let top = run.outs.iter().map(|o| o.velocity_d_mps).fold(0.0f32, f32::min);
+    let bottom = run.outs.iter().map(|o| o.velocity_d_mps).fold(0.0f32, f32::max);
+    assert!((top + LEG_CLIMB_MPS).abs() < 1e-4 && (bottom - LEG_DESCENT_MPS).abs() < 1e-4, "{top} {bottom}");
+    let home = Home { ne_m: [-10.0, 5.0], d_m: -2.0 };
     assert!(g.enter_return([40.0, 30.0, -7.0], home, 20.0, R, 3.0));
     let run = fly(&mut g, [40.0, 30.0, -7.0], Vehicle::Follow, 20_000);
     assert_eq!(run.outs.last().unwrap().event, LegEvent::Home);
@@ -286,36 +286,36 @@ fn vertical_rate_restarts_from_rest_at_entry() {
         let mut p = [0.0, 0.0, -5.0];
         for _ in 0..500 {
             let o = g.step(DT, p, true, true);
-            p = [o.position_ne[0], o.position_ne[1], o.down_m];
+            p = [o.position_ne_m[0], o.position_ne_m[1], o.down_m];
         }
-        assert!((g.velocity_d_ms + LEG_CLIMB_MS).abs() < 1e-4, "{}", g.velocity_d_ms);
+        assert!((g.velocity_d_mps + LEG_CLIMB_MPS).abs() < 1e-4, "{}", g.velocity_d_mps);
         if ret {
             assert!(g.enter_return(p, HOME, 40.0, R, 3.0));
         } else {
             assert!(g.enter(p, HOME, &ORIGIN, &m, 0, 3.0));
         }
-        assert_eq!(g.velocity_d_ms, 0.0);
+        assert_eq!(g.velocity_d_mps, 0.0);
         let o = g.step(DT, p, true, true);
-        assert!((o.velocity_d_ms + LEG_ACC_Z_MSS * DT).abs() < 1e-6, "{ret}: {o:?}");
+        assert!((o.velocity_d_mps + LEG_ACC_Z_MPS2 * DT).abs() < 1e-6, "{ret}: {o:?}");
     }
 }
 
 fn check_accel(outs: &[LegOut]) -> f32 {
-    let (a, eps) = (LEG_ACC_Z_MSS, 1e-3);
+    let (a, eps) = (LEG_ACC_Z_MPS2, 1e-3);
     let (mut prev, mut naive_snap, mut snaps) = (0.0f32, 0.0f32, 0);
     for (i, o) in outs.iter().enumerate() {
-        let naive = (o.velocity_d_ms - prev) / DT;
-        assert!(libm::fabsf(o.accel_d_mss) <= a, "step {i}: {}", o.accel_d_mss);
+        let naive = (o.velocity_d_mps - prev) / DT;
+        assert!(libm::fabsf(o.accel_d_mps2) <= a, "step {i}: {}", o.accel_d_mps2);
         if matches!(o.event, LegEvent::Done | LegEvent::Home) {
-            assert_eq!(o.accel_d_mss, 0.0, "step {i}");
-        } else if o.velocity_d_ms == 0.0 && prev != 0.0 {
+            assert_eq!(o.accel_d_mps2, 0.0, "step {i}");
+        } else if o.velocity_d_mps == 0.0 && prev != 0.0 {
             snaps += 1;
             naive_snap = naive_snap.max(libm::fabsf(naive));
-            assert!(o.accel_d_mss * naive > 0.0, "step {i}: {} {naive}", o.accel_d_mss);
+            assert!(o.accel_d_mps2 * naive > 0.0, "step {i}: {} {naive}", o.accel_d_mps2);
         } else {
-            assert!(libm::fabsf(o.accel_d_mss - naive) < eps, "step {i}: {} vs {naive}", o.accel_d_mss);
+            assert!(libm::fabsf(o.accel_d_mps2 - naive) < eps, "step {i}: {} vs {naive}", o.accel_d_mps2);
         }
-        prev = o.velocity_d_ms;
+        prev = o.velocity_d_mps;
     }
     assert!(snaps > 0);
     naive_snap
@@ -329,17 +329,17 @@ fn vertical_accel_is_the_rate_change_before_the_snap_within_the_bound() {
     let run = fly(&mut g, [0.0, 0.0, -5.0], Vehicle::Follow, 50_000);
     assert_eq!(run.outs.last().unwrap().event, LegEvent::Done);
     let o = &run.outs;
-    assert!((o[0].accel_d_mss + LEG_ACC_Z_MSS).abs() < 1e-3, "{:?}", o[0]);
-    assert_eq!(o[600].accel_d_mss, 0.0);
-    assert!(o.iter().any(|x| (x.accel_d_mss - LEG_ACC_Z_MSS).abs() < 1e-3 && x.velocity_d_ms < 0.0));
+    assert!((o[0].accel_d_mps2 + LEG_ACC_Z_MPS2).abs() < 1e-3, "{:?}", o[0]);
+    assert_eq!(o[600].accel_d_mps2, 0.0);
+    assert!(o.iter().any(|x| (x.accel_d_mps2 - LEG_ACC_Z_MPS2).abs() < 1e-3 && x.velocity_d_mps < 0.0));
     let naive_auto = check_accel(o);
-    let home = Home { ne: [-10.0, 5.0], d: -2.0 };
+    let home = Home { ne_m: [-10.0, 5.0], d_m: -2.0 };
     assert!(g.enter_return([40.0, 30.0, -7.0], home, 20.0, R, 3.0));
     let run = fly(&mut g, [40.0, 30.0, -7.0], Vehicle::Follow, 20_000);
     assert_eq!(run.outs.last().unwrap().event, LegEvent::Home);
     let naive_ret = check_accel(&run.outs);
     std::eprintln!("snap steps: published rate change / dt up to {naive_auto:.2} (AUTO), {naive_ret:.2} (RETURN) m/s^2");
-    assert!(naive_auto > 2.0 * LEG_ACC_Z_MSS && naive_ret > 2.0 * LEG_ACC_Z_MSS);
+    assert!(naive_auto > 2.0 * LEG_ACC_Z_MPS2 && naive_ret > 2.0 * LEG_ACC_Z_MPS2);
 }
 
 #[test]
@@ -351,21 +351,21 @@ fn vertical_accel_is_zero_when_held_and_restarts_at_entry() {
     let mut o = g.step(DT, p, true, true);
     for _ in 0..150 {
         o = g.step(DT, p, true, true);
-        p = [o.position_ne[0], o.position_ne[1], o.down_m];
+        p = [o.position_ne_m[0], o.position_ne_m[1], o.down_m];
     }
-    assert!((o.accel_d_mss + LEG_ACC_Z_MSS).abs() < 1e-3, "{o:?}");
-    let rate = o.velocity_d_ms;
+    assert!((o.accel_d_mps2 + LEG_ACC_Z_MPS2).abs() < 1e-3, "{o:?}");
+    let rate = o.velocity_d_mps;
     let stop = g.step(DT, p, true, false);
-    assert_eq!((stop.accel_d_mss, stop.velocity_d_ms), (0.0, 0.0));
-    assert!(libm::fabsf((stop.velocity_d_ms - rate) / DT) > 100.0 * LEG_ACC_Z_MSS, "control: {rate}");
+    assert_eq!((stop.accel_d_mps2, stop.velocity_d_mps), (0.0, 0.0));
+    assert!(libm::fabsf((stop.velocity_d_mps - rate) / DT) > 100.0 * LEG_ACC_Z_MPS2, "control: {rate}");
     for q in [[f32::NAN, 0.0, 0.0], [0.0, 0.0, f32::INFINITY]] {
-        assert_eq!(g.step(DT, q, true, true).accel_d_mss, 0.0);
+        assert_eq!(g.step(DT, q, true, true).accel_d_mps2, 0.0);
     }
-    assert_eq!(g.step(DT, p, false, true).accel_d_mss, 0.0);
+    assert_eq!(g.step(DT, p, false, true).accel_d_mps2, 0.0);
     for dt in [0.0, f32::NAN, f32::INFINITY, -1.0] {
         let x = g.step(dt, p, true, true);
         finite(&x);
-        assert_eq!(x.accel_d_mss, 0.0, "dt {dt}");
+        assert_eq!(x.accel_d_mps2, 0.0, "dt {dt}");
     }
     let m = mission(&[(0.0, 0.0, 14.0)], R);
     assert!(g.enter([0.0, 0.0, -10.0], HOME, &ORIGIN, &m, 0, 3.0));
@@ -374,16 +374,16 @@ fn vertical_accel_is_zero_when_held_and_restarts_at_entry() {
         o = g.step(DT, p, true, true);
         p = [0.0, 0.0, o.down_m];
     }
-    assert!((o.accel_d_mss - LEG_ACC_Z_MSS).abs() < 1e-3, "{o:?}");
+    assert!((o.accel_d_mps2 - LEG_ACC_Z_MPS2).abs() < 1e-3, "{o:?}");
     let m = mission(&[(0.0, 0.0, 30.0)], R);
     assert!(g.enter(p, HOME, &ORIGIN, &m, 0, 3.0));
     let x = g.step(DT, p, true, true);
-    assert!((x.accel_d_mss + LEG_ACC_Z_MSS).abs() < 1e-3, "{x:?}");
+    assert!((x.accel_d_mps2 + LEG_ACC_Z_MPS2).abs() < 1e-3, "{x:?}");
     let level = mission(&[(0.0, 0.0, -p[2])], R);
     assert!(g.enter(p, HOME, &ORIGIN, &level, 0, 3.0));
-    assert_eq!(g.step(DT, p, true, true).accel_d_mss, 0.0);
+    assert_eq!(g.step(DT, p, true, true).accel_d_mps2, 0.0);
     assert!(g.enter_return(p, HOME, 1.0, R, 3.0));
-    assert_eq!(g.step(DT, p, true, true).accel_d_mss, 0.0);
+    assert_eq!(g.step(DT, p, true, true).accel_d_mps2, 0.0);
 }
 
 #[test]
@@ -404,21 +404,21 @@ fn closed_loop_vertical_lead_while_braking_shrinks_with_the_accel_feed_forward()
         for k in 0..(25.0 / dt) as u64 {
             let o = g.step(dt, [0.0, 0.0, d], true, g.lead_ok(d, t.pilot_alt_lead_s));
             let sp = Setpoint::Position {
-                position_m: [o.position_ne[0], o.position_ne[1], o.down_m],
-                velocity_ms: [o.velocity_ne[0], o.velocity_ne[1], o.velocity_d_ms],
+                position_m: [o.position_ne_m[0], o.position_ne_m[1], o.down_m],
+                velocity_mps: [o.velocity_ne_mps[0], o.velocity_ne_mps[1], o.velocity_d_mps],
                 heading_rad: 0.0,
                 heading_rate_rads: 0.0,
-                accel_d_mss: if ff { o.accel_d_mss } else { 0.0 },
-                accel_ne_mss: [0.0; 2],
+                accel_d_mps2: if ff { o.accel_d_mps2 } else { 0.0 },
+                accel_ne_mps2: [0.0; 2],
             };
-            let nav = NavState { t_us: k * 1_250, attitude: [1.0, 0.0, 0.0, 0.0], rates_rads: [0.0; 3], velocity_ms: [0.0, 0.0, vd], position_m: [0.0, 0.0, d], valid: all, sigma: None };
+            let nav = NavState { t_us: k * 1_250, attitude_quat: [1.0, 0.0, 0.0, 0.0], rates_rads: [0.0; 3], velocity_mps: [0.0, 0.0, vd], position_m: [0.0, 0.0, d], valid: all, sigma: None };
             let thrust = pid.update(&nav, &sp, &none).unwrap().thrust_n;
             thr = (thr.0.min(thrust), thr.1.max(thrust));
-            if o.accel_d_mss > 0.0 && o.velocity_d_ms < 0.0 {
+            if o.accel_d_mps2 > 0.0 && o.velocity_d_mps < 0.0 {
                 lead = lead.max(o.down_m - d);
             }
             over = over.max(-30.0 - d);
-            vd += (fw_core::calib::GRAVITY_MSS - thrust / marv_card::MASS) * dt;
+            vd += (fw_core::calib::GRAVITY_MPS2 - thrust / marv_card::MASS) * dt;
             d += vd * dt;
         }
         assert_eq!(g.phase(), LegPhase::Done);
@@ -426,7 +426,7 @@ fn closed_loop_vertical_lead_while_braking_shrinks_with_the_accel_feed_forward()
     };
     let (lead, over, thr) = fly_climb(true);
     let (lead0, over0, thr0) = fly_climb(false);
-    let steady = LEG_ACC_Z_MSS / (t.psc_posz_p * t.psc_velz_p);
+    let steady = LEG_ACC_Z_MPS2 / (t.psc_posz_p_per_s * t.psc_velz_p_per_s);
     std::eprintln!(
         "25 m climb: lead while braking {lead:.3} m, overshoot {over:.3} m, thrust {:.2}..{:.2} N with the feed-forward; \
          without {lead0:.3} m, {over0:.3} m, {:.2}..{:.2} N (a / (posz_p velz_p) = {steady:.3} m)",
@@ -449,10 +449,10 @@ fn sixteen_waypoints_run_to_done() {
     assert_eq!(events, want);
     let last = *run.outs.last().unwrap();
     let w = wp(&g, 15);
-    assert_eq!((last.position_ne, last.down_m, last.velocity_ne, last.velocity_d_ms, last.active), ([w[0], w[1]], w[2], [0.0; 2], 0.0, 15));
+    assert_eq!((last.position_ne_m, last.down_m, last.velocity_ne_mps, last.velocity_d_mps, last.active), ([w[0], w[1]], w[2], [0.0; 2], 0.0, 15));
     for p in [[0.0, 0.0, 0.0], [100.0, -40.0, -3.0]] {
         let o = g.step(DT, p, true, true);
-        assert_eq!((o.event, o.phase, o.position_ne, o.down_m), (LegEvent::Done, LegPhase::Done, [w[0], w[1]], w[2]));
+        assert_eq!((o.event, o.phase, o.position_ne_m, o.down_m), (LegEvent::Done, LegPhase::Done, [w[0], w[1]], w[2]));
     }
 }
 
@@ -465,7 +465,7 @@ fn resume_starts_a_new_first_leg_from_the_vehicle() {
     let mut k = 0;
     while g.active() < 1 || k < 200 {
         let o = g.step(DT, p, true, true);
-        p = [o.position_ne[0], o.position_ne[1], o.down_m];
+        p = [o.position_ne_m[0], o.position_ne_m[1], o.down_m];
         if g.active() == 1 {
             k += 1;
         }
@@ -477,7 +477,7 @@ fn resume_starts_a_new_first_leg_from_the_vehicle() {
     assert_eq!((g.line.start, g.line.end, g.down_m()), ([20.0, 5.0], [w1[0], w1[1]], -12.0));
     let o = g.step(DT, [20.0, 5.0, -12.0], true, true);
     assert_eq!(o.active, 1);
-    assert!(hypotf(o.position_ne[0] - 20.0, o.position_ne[1] - 5.0) < 1e-3);
+    assert!(hypotf(o.position_ne_m[0] - 20.0, o.position_ne_m[1] - 5.0) < 1e-3);
     let run = fly(&mut g, [20.0, 5.0, -12.0], Vehicle::Follow, 20_000);
     let events: Vec<LegEvent> = run.arrivals.iter().map(|a| a.0).collect();
     assert_eq!(events, [LegEvent::Arrived(1), LegEvent::Done]);
@@ -488,40 +488,40 @@ fn return_from_above_the_return_height_does_not_climb() {
     let mut g = LegGuidance::new();
     assert!(g.enter_return([40.0, 30.0, -30.0], HOME, 20.0, R, 3.0));
     let o = g.step(DT, [40.0, 30.0, -30.0], true, true);
-    assert_eq!((o.phase, o.down_m, o.velocity_d_ms), (LegPhase::HomeLeg, -30.0, 0.0));
+    assert_eq!((o.phase, o.down_m, o.velocity_d_mps), (LegPhase::HomeLeg, -30.0, 0.0));
     let run = fly(&mut g, [40.0, 30.0, -30.0], Vehicle::Follow, 20_000);
     assert!(run.outs.iter().all(|x| x.down_m == -30.0));
     let last = run.outs.last().unwrap();
     assert_eq!(last.event, LegEvent::Home);
     let prev = run.outs[run.outs.len() - 2];
-    assert_eq!((prev.position_ne, prev.velocity_ne, prev.event), (HOME.ne, [0.0; 2], LegEvent::None));
-    assert!(run.outs[run.outs.len() - 3].position_ne != HOME.ne);
-    assert_eq!(last.position_ne, HOME.ne);
+    assert_eq!((prev.position_ne_m, prev.velocity_ne_mps, prev.event), (HOME.ne_m, [0.0; 2], LegEvent::None));
+    assert!(run.outs[run.outs.len() - 3].position_ne_m != HOME.ne_m);
+    assert_eq!(last.position_ne_m, HOME.ne_m);
     assert_eq!(g.step(DT, [0.0, 0.0, -30.0], true, true).event, LegEvent::Home);
     g.arrive_at_radius = true;
     assert!(g.enter_return([40.0, 30.0, -30.0], HOME, 20.0, R, 3.0));
     let run = fly(&mut g, [40.0, 30.0, -30.0], Vehicle::Follow, 20_000);
-    let prev = run.outs[run.outs.len() - 2].position_ne;
+    let prev = run.outs[run.outs.len() - 2].position_ne_m;
     let dist = hypotf(prev[0], prev[1]);
     assert!(dist <= R && dist > R - 3.0 * DT - 1e-3, "{dist}");
 }
 
 #[test]
 fn return_from_below_climbs_in_place_first() {
-    let home = Home { ne: [-10.0, 5.0], d: -2.0 };
+    let home = Home { ne_m: [-10.0, 5.0], d_m: -2.0 };
     let mut g = LegGuidance::new();
     assert!(g.enter_return([40.0, 30.0, -7.0], home, 20.0, R, 3.0));
     let run = fly(&mut g, [40.0, 30.0, -7.0], Vehicle::Follow, 20_000);
     let o = &run.outs;
     let k_top = o.iter().position(|x| x.down_m == -22.0).unwrap();
     assert!(((k_top + 1) as f32 * DT - 8.0).abs() < 0.05, "{k_top}");
-    assert!((o[400].velocity_d_ms + LEG_CLIMB_MS).abs() < 1e-3, "{:?}", o[400]);
+    assert!((o[400].velocity_d_mps + LEG_CLIMB_MPS).abs() < 1e-3, "{:?}", o[400]);
     for x in &o[..=k_top] {
-        assert_eq!((x.position_ne, x.velocity_ne, x.phase), ([40.0, 30.0], [0.0; 2], LegPhase::Climb));
-        assert!(x.velocity_d_ms <= 0.0 && x.velocity_d_ms >= -LEG_CLIMB_MS - 1e-4, "{x:?}");
+        assert_eq!((x.position_ne_m, x.velocity_ne_mps, x.phase), ([40.0, 30.0], [0.0; 2], LegPhase::Climb));
+        assert!(x.velocity_d_mps <= 0.0 && x.velocity_d_mps >= -LEG_CLIMB_MPS - 1e-4, "{x:?}");
     }
     assert_eq!(o[k_top + 1].phase, LegPhase::HomeLeg);
-    assert!(o[k_top + 2].position_ne != [40.0, 30.0]);
+    assert!(o[k_top + 2].position_ne_m != [40.0, 30.0]);
     assert!(o[k_top..].iter().all(|x| x.down_m == -22.0));
     assert_eq!(o.last().unwrap().event, LegEvent::Home);
     for ret in [f32::NAN, 1.0] {
@@ -559,32 +559,32 @@ fn non_finite_input_holds_the_carrot() {
     let mut good = g.step(DT, p, true, true);
     for _ in 0..200 {
         good = g.step(DT, p, true, true);
-        p = [good.position_ne[0], good.position_ne[1], good.down_m];
+        p = [good.position_ne_m[0], good.position_ne_m[1], good.down_m];
     }
     let bad = [[f32::NAN, 0.0, 0.0], [0.0, f32::INFINITY, 0.0], [0.0, 0.0, f32::NEG_INFINITY]];
     for q in bad {
         let o = g.step(DT, q, true, true);
         finite(&o);
         assert!(o.held);
-        assert_eq!((o.position_ne, o.down_m, o.velocity_ne, o.velocity_d_ms, o.e_m), (good.position_ne, good.down_m, [0.0; 2], 0.0, good.e_m));
+        assert_eq!((o.position_ne_m, o.down_m, o.velocity_ne_mps, o.velocity_d_mps, o.e_m), (good.position_ne_m, good.down_m, [0.0; 2], 0.0, good.e_m));
     }
     let o = g.step(DT, p, false, true);
-    assert!(o.held && o.position_ne == good.position_ne);
+    assert!(o.held && o.position_ne_m == good.position_ne_m);
     for dt in [f32::NAN, f32::INFINITY, -1.0, 0.0] {
         let o = g.step(dt, p, true, true);
         finite(&o);
-        assert_eq!((o.position_ne, o.down_m), (good.position_ne, good.down_m));
+        assert_eq!((o.position_ne_m, o.down_m), (good.position_ne_m, good.down_m));
     }
     let o = g.step(DT, p, true, true);
-    assert!(!o.held && o.position_ne[0] > good.position_ne[0]);
+    assert!(!o.held && o.position_ne_m[0] > good.position_ne_m[0]);
     assert!(!g.enter([f32::NAN, 0.0, 0.0], HOME, &ORIGIN, &m, 0, 3.0));
     assert_eq!(g.phase(), LegPhase::Idle);
-    assert!(!g.enter_return([0.0, 0.0, 0.0], Home { ne: [0.0, f32::NAN], d: 0.0 }, 20.0, R, 3.0));
+    assert!(!g.enter_return([0.0, 0.0, 0.0], Home { ne_m: [0.0, f32::NAN], d_m: 0.0 }, 20.0, R, 3.0));
     finite(&g.step(DT, [0.0; 3], true, true));
     let m2 = mission(&[(50.0, 0.0, f32::NAN), (50.0, 50.0, f32::INFINITY)], f32::NAN);
     for speed in [f32::NAN, f32::INFINITY, -2.0, 100.0] {
         assert!(g.enter([0.0, 0.0, -10.0], HOME, &ORIGIN, &m2, 0, speed));
-        assert!(g.cruise_ms >= 0.0 && g.cruise_ms <= LEG_SPEED_MAX_MS);
+        assert!(g.cruise_mps >= 0.0 && g.cruise_mps <= LEG_SPEED_MAX_MPS);
         for _ in 0..500 {
             finite(&g.step(DT, [0.0, 0.0, -10.0], true, true));
         }
@@ -619,17 +619,17 @@ fn vehicle_ahead_of_the_carrot_does_not_stall_it() {
         g.lag_unsigned = unsigned;
         assert!(g.enter([0.0, 0.0, -10.0], HOME, &ORIGIN, &m, 0, 5.0));
         let mut o = g.step(DT, [0.0, 0.0, -10.0], true, true);
-        while o.velocity_ne[0] < 5.0 {
-            o = g.step(DT, [o.position_ne[0], o.position_ne[1], -10.0], true, true);
+        while o.velocity_ne_mps[0] < 5.0 {
+            o = g.step(DT, [o.position_ne_m[0], o.position_ne_m[1], -10.0], true, true);
         }
-        let (mut p, mut v) = ([o.position_ne[0] + 2.5, 0.5], [4.75f32, 0.0]);
+        let (mut p, mut v) = ([o.position_ne_m[0] + 2.5, 0.5], [4.75f32, 0.0]);
         let (mut carrot_min, mut veh_min) = (f32::MAX, f32::MAX);
         for _ in 0..300 {
             let o = g.step(DT, [p[0], p[1], -10.0], true, true);
-            if p[0] > o.position_ne[0] {
-                carrot_min = carrot_min.min(o.velocity_ne[0]);
+            if p[0] > o.position_ne_m[0] {
+                carrot_min = carrot_min.min(o.velocity_ne_mps[0]);
             }
-            let cmd = [o.velocity_ne[0] + 0.95 * (o.position_ne[0] - p[0]), o.velocity_ne[1] + 0.95 * (o.position_ne[1] - p[1])];
+            let cmd = [o.velocity_ne_mps[0] + 0.95 * (o.position_ne_m[0] - p[0]), o.velocity_ne_mps[1] + 0.95 * (o.position_ne_m[1] - p[1])];
             let dv = [cmd[0] - v[0], cmd[1] - v[1]];
             let s = (A * DT / hypotf(dv[0], dv[1])).min(1.0);
             v = [v[0] + dv[0] * s, v[1] + dv[1] * s];
@@ -654,20 +654,20 @@ fn dv(a: [f32; 2], b: [f32; 2]) -> [f32; 2] {
 fn check_accel_ne(outs: &[LegOut]) -> f32 {
     let (mut prev, mut naive_snap, mut snaps) = ([0.0f32; 2], 0.0f32, 0);
     for (i, o) in outs.iter().enumerate() {
-        let d = dv(o.velocity_ne, prev);
+        let d = dv(o.velocity_ne_mps, prev);
         let naive = [d[0] / DT, d[1] / DT];
-        assert!(hypotf(o.accel_ne[0], o.accel_ne[1]) <= A + 1e-4, "step {i}: {:?}", o.accel_ne);
+        assert!(hypotf(o.accel_ne_mps2[0], o.accel_ne_mps2[1]) <= A + 1e-4, "step {i}: {:?}", o.accel_ne_mps2);
         if matches!(o.event, LegEvent::Done | LegEvent::Home) || o.phase == LegPhase::Climb {
-            assert_eq!(o.accel_ne, [0.0; 2], "step {i}");
-        } else if o.velocity_ne == [0.0; 2] && prev != [0.0; 2] {
+            assert_eq!(o.accel_ne_mps2, [0.0; 2], "step {i}");
+        } else if o.velocity_ne_mps == [0.0; 2] && prev != [0.0; 2] {
             snaps += 1;
             naive_snap = naive_snap.max(hypotf(naive[0], naive[1]));
-            assert!(o.accel_ne[0] * naive[0] + o.accel_ne[1] * naive[1] >= 0.0, "step {i}: {:?} {naive:?}", o.accel_ne);
+            assert!(o.accel_ne_mps2[0] * naive[0] + o.accel_ne_mps2[1] * naive[1] >= 0.0, "step {i}: {:?} {naive:?}", o.accel_ne_mps2);
         } else {
-            let e = dv(o.accel_ne, naive);
-            assert!(hypotf(e[0], e[1]) < 2e-2, "step {i}: {:?} vs {naive:?}", o.accel_ne);
+            let e = dv(o.accel_ne_mps2, naive);
+            assert!(hypotf(e[0], e[1]) < 2e-2, "step {i}: {:?} vs {naive:?}", o.accel_ne_mps2);
         }
-        prev = o.velocity_ne;
+        prev = o.velocity_ne_mps;
     }
     assert!(snaps > 0);
     naive_snap
@@ -681,10 +681,10 @@ fn horizontal_accel_is_the_speed_change_before_the_snap_within_the_bound() {
         assert!(g.enter([0.0, 0.0, -10.0], HOME, &ORIGIN, &mission(&RECT, R), 0, cruise));
         let run = fly(&mut g, [0.0, 0.0, -10.0], Vehicle::Follow, 50_000);
         assert_eq!(run.outs.last().unwrap().event, LegEvent::Done);
-        assert!((run.outs[0].accel_ne[0] - A).abs() < 1e-3, "{:?}", run.outs[0]);
+        assert!((run.outs[0].accel_ne_mps2[0] - A).abs() < 1e-3, "{:?}", run.outs[0]);
         naive.push(check_accel_ne(&run.outs));
     }
-    let home = Home { ne: [-10.0, 5.0], d: -2.0 };
+    let home = Home { ne_m: [-10.0, 5.0], d_m: -2.0 };
     let mut g = LegGuidance::new();
     assert!(g.enter_return([40.0, 30.0, -7.0], home, 20.0, R, 5.0));
     let run = fly(&mut g, [40.0, 30.0, -7.0], Vehicle::Follow, 20_000);
@@ -702,26 +702,26 @@ fn horizontal_accel_is_zero_when_held_done_climbing_or_dt_unusable() {
     let mut o = g.step(DT, p, true, true);
     for _ in 0..50 {
         o = g.step(DT, p, true, true);
-        p = [o.position_ne[0], o.position_ne[1], o.down_m];
+        p = [o.position_ne_m[0], o.position_ne_m[1], o.down_m];
     }
-    assert!((o.accel_ne[0] - A).abs() < 1e-3, "control: {o:?}");
+    assert!((o.accel_ne_mps2[0] - A).abs() < 1e-3, "control: {o:?}");
     for q in [[f32::NAN, 0.0, 0.0], [0.0, f32::INFINITY, 0.0]] {
-        assert_eq!(g.step(DT, q, true, true).accel_ne, [0.0; 2]);
+        assert_eq!(g.step(DT, q, true, true).accel_ne_mps2, [0.0; 2]);
     }
-    assert_eq!(g.step(DT, p, false, true).accel_ne, [0.0; 2]);
+    assert_eq!(g.step(DT, p, false, true).accel_ne_mps2, [0.0; 2]);
     for dt in [0.0, f32::NAN, f32::INFINITY, -1.0] {
         let x = g.step(dt, p, true, true);
         finite(&x);
-        assert_eq!(x.accel_ne, [0.0; 2], "dt {dt}");
+        assert_eq!(x.accel_ne_mps2, [0.0; 2], "dt {dt}");
     }
-    assert!((g.step(DT, p, true, true).accel_ne[0] - A).abs() < 1e-3);
+    assert!((g.step(DT, p, true, true).accel_ne_mps2[0] - A).abs() < 1e-3);
     let run = fly(&mut g, p, Vehicle::Follow, 20_000);
     assert_eq!(run.outs.last().unwrap().event, LegEvent::Done);
-    assert_eq!(g.step(DT, [10.0, 3.0, -10.0], true, true).accel_ne, [0.0; 2]);
+    assert_eq!(g.step(DT, [10.0, 3.0, -10.0], true, true).accel_ne_mps2, [0.0; 2]);
     assert!(g.enter_return([40.0, 30.0, -7.0], HOME, 20.0, R, 5.0));
     for _ in 0..100 {
         let x = g.step(DT, [40.0, 30.0, -7.0], true, true);
-        assert_eq!((x.phase, x.accel_ne), (LegPhase::Climb, [0.0; 2]));
+        assert_eq!((x.phase, x.accel_ne_mps2), (LegPhase::Climb, [0.0; 2]));
     }
 }
 
@@ -746,7 +746,7 @@ fn arrival_needs_the_carrot_at_rest_and_the_switch_keeps_the_velocity_continuous
                 };
                 if let Some(k) = k {
                     let prev = run.outs[i - 1];
-                    out.push((prev.position_ne == ends[k], hypotf(prev.velocity_ne[0], prev.velocity_ne[1]), hypotf(dv(o.velocity_ne, prev.velocity_ne)[0], dv(o.velocity_ne, prev.velocity_ne)[1])));
+                    out.push((prev.position_ne_m == ends[k], hypotf(prev.velocity_ne_mps[0], prev.velocity_ne_mps[1]), hypotf(dv(o.velocity_ne_mps, prev.velocity_ne_mps)[0], dv(o.velocity_ne_mps, prev.velocity_ne_mps)[1])));
                 }
             }
             let mut g2 = LegGuidance::new();
@@ -756,7 +756,7 @@ fn arrival_needs_the_carrot_at_rest_and_the_switch_keeps_the_velocity_continuous
             let i = run.outs.len() - 1;
             assert_eq!(run.outs[i].event, LegEvent::Home);
             let prev = run.outs[i - 1];
-            out.push((prev.position_ne == HOME.ne, hypotf(prev.velocity_ne[0], prev.velocity_ne[1]), 0.0));
+            out.push((prev.position_ne_m == HOME.ne_m, hypotf(prev.velocity_ne_mps[0], prev.velocity_ne_mps[1]), 0.0));
         }
         out
     };
@@ -798,19 +798,19 @@ fn closed_loop_corner_overshoot_drops_with_the_arrival_gate_and_the_accel_feed_f
         for k in 0..(120.0 / dt) as u64 {
             let o = g.step(dt, [p[0], p[1], -10.0], true, true);
             let sp = Setpoint::Position {
-                position_m: [o.position_ne[0], o.position_ne[1], o.down_m],
-                velocity_ms: [o.velocity_ne[0], o.velocity_ne[1], o.velocity_d_ms],
+                position_m: [o.position_ne_m[0], o.position_ne_m[1], o.down_m],
+                velocity_mps: [o.velocity_ne_mps[0], o.velocity_ne_mps[1], o.velocity_d_mps],
                 heading_rad: 0.0,
                 heading_rate_rads: 0.0,
-                accel_d_mss: 0.0,
-                accel_ne_mss: if ff { o.accel_ne } else { [0.0; 2] },
+                accel_d_mps2: 0.0,
+                accel_ne_mps2: if ff { o.accel_ne_mps2 } else { [0.0; 2] },
             };
-            let nav = NavState { t_us: k * 1_250, attitude: [1.0, 0.0, 0.0, 0.0], rates_rads: [0.0; 3], velocity_ms: [v[0], v[1], 0.0], position_m: [p[0], p[1], -10.0], valid: all, sigma: None };
+            let nav = NavState { t_us: k * 1_250, attitude_quat: [1.0, 0.0, 0.0, 0.0], rates_rads: [0.0; 3], velocity_mps: [v[0], v[1], 0.0], position_m: [p[0], p[1], -10.0], valid: all, sigma: None };
             pid.update(&nav, &sp, &none).unwrap();
             let [w, x, y, z] = pid.attitude_setpoint();
             let col = [2.0 * (x * z + w * y), 2.0 * (y * z - w * x), w * w - x * x - y * y + z * z];
             tilt = tilt.max(libm::acosf(col[2].min(1.0)).to_degrees());
-            let a = [-fw_core::calib::GRAVITY_MSS * col[0] / col[2], -fw_core::calib::GRAVITY_MSS * col[1] / col[2]];
+            let a = [-fw_core::calib::GRAVITY_MPS2 * col[0] / col[2], -fw_core::calib::GRAVITY_MPS2 * col[1] / col[2]];
             v = [v[0] + a[0] * dt, v[1] + a[1] * dt];
             p = [p[0] + v[0] * dt, p[1] + v[1] * dt];
             let active = usize::from(o.active);
@@ -839,7 +839,7 @@ fn closed_loop_corner_overshoot_drops_with_the_arrival_gate_and_the_accel_feed_f
         );
         assert!(worst(o0) > 0.1 && worst(o1) > worst(o0), "control: {o0:?} {o1:?}");
         assert!(worst(o2) < 0.5 * worst(o0), "{o2:?} against {o0:?}");
-        assert!(t2 < libm::atanf(A / fw_core::calib::GRAVITY_MSS).to_degrees() + 1.0 && (cruise < 5.0 || t2 < t0), "{t2} against {t0}");
+        assert!(t2 < libm::atanf(A / fw_core::calib::GRAVITY_MPS2).to_degrees() + 1.0 && (cruise < 5.0 || t2 < t0), "{t2} against {t0}");
     }
 }
 
@@ -854,7 +854,7 @@ fn the_arrival_radius_is_capped_by_the_track_fault_bound_less_the_margin_and_the
     assert_eq!(LegGuidance::radius(f32::NAN, 5.0), 0.0);
     assert_eq!(LegGuidance::radius(-1.0, 5.0), 0.0);
     assert_eq!(LegGuidance::cruise(3.0), 3.0);
-    assert_eq!(LegGuidance::cruise(100.0), LEG_SPEED_MAX_MS);
+    assert_eq!(LegGuidance::cruise(100.0), LEG_SPEED_MAX_MPS);
     assert_eq!(LegGuidance::cruise(-1.0), 0.0);
     assert_eq!(LegGuidance::cruise(f32::NAN), 0.0);
 }
@@ -869,6 +869,6 @@ fn a_carrot_within_the_snap_distance_of_the_leg_end_is_at_the_end_and_at_rest() 
         let c = g.carrot_ne();
         let o = g.step(DT, [c[0], c[1], -10.0], true, true);
         assert_eq!(g.s_m == g.line.len, snaps, "gap {gap_m}");
-        assert_eq!((g.v_ms == 0.0, o.velocity_ne == [0.0; 2]), (snaps, snaps), "gap {gap_m}");
+        assert_eq!((g.v_mps == 0.0, o.velocity_ne_mps == [0.0; 2]), (snaps, snaps), "gap {gap_m}");
     }
 }

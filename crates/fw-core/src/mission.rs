@@ -9,8 +9,8 @@ pub const FRAME_ALT_INT: u8 = 6;
 pub const COMMAND_WAYPOINT: u16 = 16;
 pub const COMMAND_RETURN: u16 = 20;
 pub const MAX_ITEMS: usize = CAPACITY + 1;
-pub const ALT_MIN_DEFAULT: f32 = 5.0;
-pub const ALT_MAX_DEFAULT: f32 = 50.0;
+pub const ALT_MIN_DEFAULT_M: f32 = 5.0;
+pub const ALT_MAX_DEFAULT_M: f32 = 50.0;
 pub const VEHICLE_SYSTEM: u8 = 1;
 pub const VEHICLE_COMPONENT: u8 = 1;
 pub const RETRY_US: u64 = 1_500_000;
@@ -380,7 +380,7 @@ impl MissionService {
             plan_id: 0,
             changes: 0,
             staging: [Item::ZERO; MAX_ITEMS],
-            limits: (ALT_MIN_DEFAULT, ALT_MAX_DEFAULT),
+            limits: (ALT_MIN_DEFAULT_M, ALT_MAX_DEFAULT_M),
             txn: None,
             last_upload: None,
         }
@@ -2156,7 +2156,7 @@ mod tests {
         assert_eq!(s.poll(u64::MAX), None);
     }
 
-    const LIMITS: (f32, f32) = (ALT_MIN_DEFAULT, ALT_MAX_DEFAULT);
+    const LIMITS: (f32, f32) = (ALT_MIN_DEFAULT_M, ALT_MAX_DEFAULT_M);
 
     #[test]
     fn the_targets_are_the_mission_s_waypoints() {

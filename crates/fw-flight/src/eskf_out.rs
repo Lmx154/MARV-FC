@@ -75,7 +75,7 @@ impl OutRing {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Tracking {
     pub att_rad: f32,
-    pub vel_ms: f32,
+    pub vel_mps: f32,
     pub pos_m: f32,
     pub t_d_s: f32,
 }
@@ -152,7 +152,7 @@ fn norm3(a: &[f32; 3]) -> f32 {
 impl Predictor {
     fn new(t: &Tuning) -> Self {
         Predictor {
-            nom: Nominal { q: [1.0, 0.0, 0.0, 0.0], v: [0.0; 3], p: [0.0; 3], bg: [0.0; 3], ba: [0.0; 3], dvel: [0.0; 3], dt_sum: 0.0 },
+            nom: Nominal { q_quat: [1.0, 0.0, 0.0, 0.0], v_mps: [0.0; 3], p_m: [0.0; 3], bg_rads: [0.0; 3], ba_mps2: [0.0; 3], dvel_mps: [0.0; 3], dt_sum_s: 0.0 },
             t_us: 0,
             live: false,
             buf: OutRing::new(),
@@ -172,8 +172,8 @@ impl Predictor {
             g: Gains {
                 tau_vel_s: t.nav_out_tau_vel_s,
                 tau_pos_s: t.nav_out_tau_pos_s,
-                att_gain: t.nav_out_att_gain,
-                int_gain: t.nav_out_int_gain,
+                att_gain: t.nav_out_att_gain_frac,
+                int_gain: t.nav_out_int_gain_ratio,
                 gyro_lpf_hz: t.ins_gyro_lpf_hz,
                 predict_us: t.nav_predict_us,
             },
@@ -183,7 +183,7 @@ impl Predictor {
     fn copy_from(&mut self, core: &Eskf, now: u64) {
         let (q, v, p) = core.nominal();
         let (bg, ba) = core.biases();
-        self.nom = Nominal { q, v, p, bg, ba, dvel: [0.0; 3], dt_sum: 0.0 };
+        self.nom = Nominal { q_quat: q, v_mps: v, p_m: p, bg_rads: bg, ba_mps2: ba, dvel_mps: [0.0; 3], dt_sum_s: 0.0 };
         self.buf.clear();
         self.rate_corr = [0.0; 3];
         self.iv = [0.0; 3];
@@ -269,10 +269,10 @@ impl Predictor {
             }
         });
         for i in 0..3 {
-            self.nom.v[i] += dv[i];
-            self.nom.p[i] += dp[i];
+            self.nom.v_mps[i] += dv[i];
+            self.nom.p_m[i] += dp[i];
         }
-        self.track = Tracking { att_rad: norm3(&e_th), vel_ms: norm3(&e_v), pos_m: norm3(&e_p), t_d_s: t_d };
+        self.track = Tracking { att_rad: norm3(&e_th), vel_mps: norm3(&e_v), pos_m: norm3(&e_p), t_d_s: t_d };
         self.corrected = self.corrected.wrapping_add(1);
     }
 
@@ -283,20 +283,20 @@ impl Predictor {
         let rot = |q: [f32; 4]| {
             #[cfg(test)]
             if RESET_BODY_SIDE.get() {
-                return normalise(mul(q, r.dq));
+                return normalise(mul(q, r.dq_quat));
             }
-            normalise(mul(r.dq, q))
+            normalise(mul(r.dq_quat, q))
         };
         #[cfg(test)]
         let dv_term = if RESET_NO_DV_TERM.get() { 0.0 } else { 1.0 };
         #[cfg(not(test))]
         let dv_term = 1.0f32;
         let ahead = |t: u64| now_minus(t, t_r) * dv_term;
-        self.nom.q = rot(self.nom.q);
+        self.nom.q_quat = rot(self.nom.q_quat);
         let dt_now = ahead(self.t_us);
         for i in 0..3 {
-            self.nom.v[i] += r.dv[i];
-            self.nom.p[i] += r.dp[i] + r.dv[i] * dt_now;
+            self.nom.v_mps[i] += r.dv_mps[i];
+            self.nom.p_m[i] += r.dp_m[i] + r.dv_mps[i] * dt_now;
         }
         #[cfg(test)]
         let skip_ring = RESET_SKIP_RING.get();
@@ -313,19 +313,19 @@ impl Predictor {
                     0.0
                 };
                 for i in 0..3 {
-                    x.v[i] += r.dv[i];
-                    x.p[i] += r.dp[i] + r.dv[i] * dt;
+                    x.v[i] += r.dv_mps[i];
+                    x.p[i] += r.dp_m[i] + r.dv_mps[i] * dt;
                 }
             });
             self.reset_older = self.reset_older.wrapping_add(older);
         }
-        let m = rotation(&r.dq);
+        let m = rotation(&r.dq_quat);
         let c = self.rate_corr;
         self.rate_corr = core::array::from_fn(|i| m[i][0] * c[0] + m[i][1] * c[1] + m[i][2] * c[2]);
         Moved {
-            heading: r.dq[3] != 0.0,
-            ne: r.dv[0] != 0.0 || r.dv[1] != 0.0 || r.dp[0] != 0.0 || r.dp[1] != 0.0,
-            d: r.dv[2] != 0.0 || r.dp[2] != 0.0,
+            heading: r.dq_quat[3] != 0.0,
+            ne: r.dv_mps[0] != 0.0 || r.dv_mps[1] != 0.0 || r.dp_m[0] != 0.0 || r.dp_m[1] != 0.0,
+            d: r.dv_mps[2] != 0.0 || r.dp_m[2] != 0.0,
         }
     }
 
@@ -338,24 +338,24 @@ impl Predictor {
         #[cfg(not(test))]
         let keep = false;
         if !keep {
-            self.nom.bg = bg;
-            self.nom.ba = ba;
+            self.nom.bg_rads = bg;
+            self.nom.ba_mps2 = ba;
         }
         let r = &s.imu1.reading;
-        n0::nominal_step(&mut self.nom, &r.gyro_rads, &r.accel_ms2, dt);
-        self.nom.dvel = [0.0; 3];
-        self.nom.dt_sum = 0.0;
+        n0::nominal_step(&mut self.nom, &r.gyro_rads, &r.accel_mps2, dt);
+        self.nom.dvel_mps = [0.0; 3];
+        self.nom.dt_sum_s = 0.0;
         let c = self.rate_corr;
         let slew = [1.0, 0.5 * c[0] * dt, 0.5 * c[1] * dt, 0.5 * c[2] * dt];
         #[cfg(test)]
         let body = SLEW_BODY.get();
         #[cfg(not(test))]
         let body = false;
-        self.nom.q = if body { normalise(mul(self.nom.q, slew)) } else { normalise(mul(slew, self.nom.q)) };
+        self.nom.q_quat = if body { normalise(mul(self.nom.q_quat, slew)) } else { normalise(mul(slew, self.nom.q_quat)) };
         self.t_us = now;
         self.since_push_us += dt_us;
         if self.since_push_us >= self.g.predict_us {
-            if self.buf.push(OutEntry { t_us: now, q: self.nom.q, v: self.nom.v, p: self.nom.p }) {
+            if self.buf.push(OutEntry { t_us: now, q: self.nom.q_quat, v: self.nom.v_mps, p: self.nom.p_m }) {
                 self.ring_dropped = self.ring_dropped.wrapping_add(1);
             }
             self.pushed = self.pushed.wrapping_add(1);
@@ -411,7 +411,7 @@ impl<'a> EskfSteer<'a> {
 impl EskfSteer<'_> {
     pub(crate) fn inject_tilt(&mut self, rad: f32) {
         let inj = [libm::cosf(0.5 * rad), libm::sinf(0.5 * rad), 0.0, 0.0];
-        self.out.nom.q = normalise(mul(inj, self.out.nom.q));
+        self.out.nom.q_quat = normalise(mul(inj, self.out.nom.q_quat));
     }
 }
 
@@ -419,7 +419,7 @@ impl Estimator for EskfSteer<'_> {
     fn update(&mut self, sensors: &Sensors) -> NavState {
         let now = sensors.imu1.t_us;
         let r = &sensors.imu1.reading;
-        let finite = r.gyro_rads.iter().chain(&r.accel_ms2).all(|v| v.is_finite());
+        let finite = r.gyro_rads.iter().chain(&r.accel_mps2).all(|v| v.is_finite());
         self.core.set_snap_request(self.out.buf.front().map(|e| e.t_us));
         let h = self.core.update(sensors);
         let core = &*self.core;
@@ -468,13 +468,13 @@ impl Estimator for EskfSteer<'_> {
         if moved.heading {
             valid.heading = false;
         }
-        let q = o.nom.q;
+        let q = o.nom.q_quat;
         NavState {
             t_us: now,
-            attitude: if q[0] < 0.0 { q.map(|x| -x) } else { q },
+            attitude_quat: if q[0] < 0.0 { q.map(|x| -x) } else { q },
             rates_rads: [g[0] - bg[0], g[1] - bg[1], g[2] - bg[2]],
-            velocity_ms: o.nom.v,
-            position_m: o.nom.p,
+            velocity_mps: o.nom.v_mps,
+            position_m: o.nom.p_m,
             valid,
             sigma: h.sigma,
         }
@@ -527,15 +527,15 @@ impl<const RV: usize> SteerMix<'_, RV> {
         let mut nav = self.h.update(sensors);
         let z = self.v.update(sensors);
         self.z = Some(z);
-        let vmoved = self.v.last_reset().is_some_and(|r| r.dp[2] != 0.0 || r.dv[2] != 0.0);
+        let vmoved = self.v.last_reset().is_some_and(|r| r.dp_m[2] != 0.0 || r.dv_mps[2] != 0.0);
         nav.position_m[2] = z.position_m[2];
-        nav.velocity_ms[2] = z.velocity_ms[2];
+        nav.velocity_mps[2] = z.velocity_mps[2];
         nav.valid.velocity_d = z.valid.velocity_d && !vmoved;
         nav.valid.position_d = z.valid.position_d && !vmoved;
         nav.sigma = match (nav.sigma, z.sigma) {
             (Some(mut s), Some(zs)) => {
                 s.position_d_m = zs.position_d_m;
-                s.velocity_d_ms = zs.velocity_d_ms;
+                s.velocity_d_mps = zs.velocity_d_mps;
                 Some(s)
             }
             _ => None,
@@ -571,7 +571,7 @@ impl EskfSteer<'_> {
     pub fn sim_rotate_yaw(&mut self, dpsi: f32) {
         self.core.sim_rotate_yaw(dpsi);
         let turn = [libm::cosf(0.5 * dpsi), 0.0, 0.0, libm::sinf(0.5 * dpsi)];
-        self.out.nom.q = normalise(mul(turn, self.out.nom.q));
+        self.out.nom.q_quat = normalise(mul(turn, self.out.nom.q_quat));
         self.out.buf.for_each(|e| e.q = normalise(mul(turn, e.q)));
     }
 }
@@ -748,7 +748,7 @@ mod tests {
         let n = steer.update(&bad);
         assert_eq!(steer.out.t_us, t_before);
         assert_eq!((steer.out.pushed, steer.out.since_push_us), (pushed, since));
-        assert!(n.attitude.iter().chain(&n.velocity_ms).chain(&n.position_m).all(|x| x.is_finite()));
+        assert!(n.attitude_quat.iter().chain(&n.velocity_mps).chain(&n.position_m).all(|x| x.is_finite()));
         steer.update(&st[k + 1]);
         assert_eq!(steer.out.t_us, st[k + 1].imu1.t_us);
     }
@@ -784,7 +784,7 @@ mod tests {
 
     #[test]
     fn t10_r_out_rates_are_mahonys_with_bias_learning_off_and_differ_by_the_bias_on_all_three_axes_with_it_on() {
-        let off = Tuning { nav_p0_bg_rads: 0.0, nav_bg_rw: 0.0, ..Tuning::DEFAULT };
+        let off = Tuning { nav_p0_bg_rads: 0.0, nav_bg_rw_rads_per_sqrt_s: 0.0, ..Tuning::DEFAULT };
         let moved = rates_vs_mahony(&off, 10);
         assert!(moved > 0.1, "the gyro did not move: {moved}");
         let t = Tuning::DEFAULT;
@@ -887,9 +887,9 @@ mod tests {
 
     fn add_errs(e: &mut Errs, steer: &EskfSteer, nav: &NavState, q_true: [f32; 4], v_true: [f64; 3], p_true: [f64; 3]) {
         let n3 = |a: [f32; 3], b: [f64; 3]| (0..3).map(|i| (f64::from(a[i]) - b[i]).powi(2)).sum::<f64>().sqrt();
-        e.att.add(angle(nav.attitude, q_true));
-        e.tilt.add(tilt_diff(nav.attitude, q_true));
-        e.v.add(n3(nav.velocity_ms, v_true));
+        e.att.add(angle(nav.attitude_quat, q_true));
+        e.tilt.add(tilt_diff(nav.attitude_quat, q_true));
+        e.v.add(n3(nav.velocity_mps, v_true));
         e.p.add(n3(nav.position_m, p_true));
         let (qh, vh, ph) = steer.core().nominal();
         e.h_att.add(angle(qh, q_true));
@@ -949,7 +949,7 @@ mod tests {
 
     fn rock_step(w: &mut World) -> (Sensors, f64) {
         let (amp, f) = (30.0_f64.to_radians(), 0.6);
-        let g = f64::from(fw_core::calib::GRAVITY_MSS);
+        let g = f64::from(fw_core::calib::GRAVITY_MPS2);
         let mut s = w.step();
         let ts = w.t_us() as f64 * 1e-6;
         let (phi, rate) = if ts >= 15.0 {
@@ -960,7 +960,7 @@ mod tests {
         };
         let (c, sn) = (phi.cos(), phi.sin());
         s.imu1.reading.gyro_rads = [rate as f32, 0.0, 0.0];
-        s.imu1.reading.accel_ms2 = [0.0, (-g * sn) as f32, (-g * c) as f32];
+        s.imu1.reading.accel_mps2 = [0.0, (-g * sn) as f32, (-g * c) as f32];
         if let Some(m) = s.mag.as_mut() {
             let f = m.reading.field_ut.map(f64::from);
             m.reading.field_ut = [f[0] as f32, (c * f[1] + sn * f[2]) as f32, (-sn * f[1] + c * f[2]) as f32];
@@ -1058,9 +1058,9 @@ mod tests {
         frozen(t, secs, |st, inject| {
             if inject {
                 let inj = [(0.5 * theta).cos() as f32, (0.5 * theta).sin() as f32, 0.0, 0.0];
-                st.out.nom.q = normalise(mul(inj, st.out.nom.q));
+                st.out.nom.q_quat = normalise(mul(inj, st.out.nom.q_quat));
                 let h = st.core().nominal().0;
-                m_eps = err_vec(st.out.nom.q, h)[0];
+                m_eps = err_vec(st.out.nom.q_quat, h)[0];
                 hist.extend(std::iter::repeat_n(0.0, st.out.buf.len));
                 counts = (st.pushed(), st.corrected());
                 return;
@@ -1075,7 +1075,7 @@ mod tests {
                 counts.0 = st.pushed();
             }
             let h = st.core().nominal().0;
-            meas.push(err_vec(st.out.nom.q, h)[0]);
+            meas.push(err_vec(st.out.nom.q_quat, h)[0]);
             model.push(m_eps);
         });
         (meas, model)
@@ -1093,9 +1093,9 @@ mod tests {
         println!("t7 attitude: worst |measured - model| {:.3e} rad ({:.2e} of theta)", worst, worst / theta);
         assert!(worst < 2e-3 * theta, "worst {worst}");
         let th0 = meas[0];
-        let (t63_cont, _) = dde(t.nav_out_att_gain as f64 / d, d, secs);
+        let (t63_cont, _) = dde(t.nav_out_att_gain_frac as f64 / d, d, secs);
         let t63 = (meas.iter().position(|x| *x <= th0 * (-1.0f64).exp()).unwrap() + 1) as f64 * dt;
-        let (xr, xi) = dominant_pole(t.nav_out_att_gain as f64);
+        let (xr, xi) = dominant_pole(t.nav_out_att_gain_frac as f64);
         println!("t7 attitude: 63 % at {t63:.3} s (continuous loop {t63_cont:.3} s); dominant pole x = {xr:.4} {xi:+.4}i, sigma {:.3} /s, damping {:.2}", xr / d, -xr / (xr * xr + xi * xi).sqrt());
         assert!(fabsf(((t63 - t63_cont) / t63_cont) as f32) < 0.03);
         let mut ext: Vec<f64> = Vec::new();
@@ -1113,7 +1113,7 @@ mod tests {
         println!("t7 attitude: successive-extrema ratio {ratio:.4}, pole prediction {:.4}", -want);
         assert!(fabsf(((-ratio - want) / want) as f32) < 0.15);
         assert!(fabsf((*meas.last().unwrap() / th0) as f32) < 1e-3);
-        let zero = Tuning { nav_out_att_gain: 0.0, ..t };
+        let zero = Tuning { nav_out_att_gain_frac: 0.0, ..t };
         let (m0, _) = att_series(&zero, theta, secs);
         println!("t7 attitude control (gain 0): error after {secs} s is {:.4} of theta", m0.last().unwrap() / m0[0]);
         assert!(m0.iter().all(|x| fabsf((x / m0[0] - 1.0) as f32) < 1e-3));
@@ -1127,8 +1127,8 @@ mod tests {
         frozen(t, secs, |st, inject| {
             let core = st.core().nominal();
             if inject {
-                st.out.nom.v[0] += if pos { 0.0 } else { 1.0 };
-                st.out.nom.p[0] += if pos { 1.0 } else { 0.0 };
+                st.out.nom.v_mps[0] += if pos { 0.0 } else { 1.0 };
+                st.out.nom.p_m[0] += if pos { 1.0 } else { 0.0 };
                 st.out.buf.for_each(|x| {
                     x.v[0] += if pos { 0.0 } else { 1.0 };
                     x.p[0] += if pos { 1.0 } else { 0.0 };
@@ -1141,8 +1141,8 @@ mod tests {
                 seen = st.corrected();
                 let e = -e_model;
                 integ += e;
-                e_model += e * g + integ * g * g * f64::from(t.nav_out_int_gain);
-                meas.push(f64::from(if pos { st.out.nom.p[0] - core.2[0] } else { st.out.nom.v[0] - core.1[0] }));
+                e_model += e * g + integ * g * g * f64::from(t.nav_out_int_gain_ratio);
+                meas.push(f64::from(if pos { st.out.nom.p_m[0] - core.2[0] } else { st.out.nom.v_mps[0] - core.1[0] }));
                 model.push(e_model);
             }
         });
@@ -1168,16 +1168,16 @@ mod tests {
             let tau = if pos { t.nav_out_tau_pos_s } else { t.nav_out_tau_vel_s } as f64;
             let dtc = t.nav_predict_us as f64 * 1e-6;
             let t63 = (meas.iter().position(|x| *x <= (-1.0f64).exp()).unwrap() + 1) as f64 * dtc;
-            let t63_cont = pi_t63(tau, f64::from(t.nav_out_int_gain));
+            let t63_cont = pi_t63(tau, f64::from(t.nav_out_int_gain_ratio));
             let min = meas.iter().cloned().fold(f64::MAX, f64::min);
             println!("t7 {name}: worst |measured - recursion| {worst:.2e}; 63 % at {t63:.3} s (continuous law {t63_cont:.3} s); undershoot {min:.4}; after {secs} s {:.4}", meas.last().unwrap());
             assert!(worst < 1e-3, "{name}: {worst}");
             assert!(fabsf(((t63 - t63_cont) / t63_cont) as f32) < 0.08, "{name}: {t63} against {t63_cont}");
             assert!(min < 0.0 && min > -0.2 && fabsf(*meas.last().unwrap() as f32) < 0.05);
             let slow = if pos {
-                Tuning { nav_out_tau_pos_s: TAU_MAX_S, nav_out_int_gain: 0.0, ..t }
+                Tuning { nav_out_tau_pos_s: TAU_MAX_S, nav_out_int_gain_ratio: 0.0, ..t }
             } else {
-                Tuning { nav_out_tau_vel_s: TAU_MAX_S, nav_out_int_gain: 0.0, ..t }
+                Tuning { nav_out_tau_vel_s: TAU_MAX_S, nav_out_int_gain_ratio: 0.0, ..t }
             };
             let (m, _) = pi_series(&slow, pos, 2.0);
             println!("t7 {name} control (tau 10 s, no integral): offset after 2 s {:.3}", m.last().unwrap());
@@ -1262,17 +1262,17 @@ mod tests {
     }
 
     fn watch(steer: &mut EskfSteer, s: &Sensors, k: usize, recs: &mut Vec<Rec>) -> NavState {
-        let (live, q0, t0) = (steer.out.live, steer.out.nom.q, steer.out.t_us);
+        let (live, q0, t0) = (steer.out.live, steer.out.nom.q_quat, steer.out.t_us);
         let nav = steer.update(s);
         if let (true, true, Some(r)) = (live, steer.out.live, steer.core().last_reset()) {
             let d = |q: [f32; 4]| crate::quat::down_in_body(q).map(f64::from);
-            let (d0, d1) = (d(q0), d(steer.out.nom.q));
+            let (d0, d1) = (d(q0), d(steer.out.nom.q_quat));
             let tilt_step = (0..3).map(|i| (d1[i] - d0[i]).powi(2)).sum::<f64>().sqrt();
             let dt = s.imu1.t_us.saturating_sub(t0).min(DT_MAX_US) as f64 * 1e-6;
             let n3 = |a: [f32; 3]| a.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>().sqrt();
             let bound = (n3(s.imu1.reading.gyro_rads) + n3(steer.core().biases().0) + n3(steer.out.rate_corr)) * dt + 4e-6;
-            let dpsi = 2.0 * f64::from(r.dq[3]).atan2(f64::from(r.dq[0]));
-            let yaw_err = wrap64(yaw64(steer.out.nom.q) - yaw64(q0) - dpsi);
+            let dpsi = 2.0 * f64::from(r.dq_quat[3]).atan2(f64::from(r.dq_quat[0]));
+            let yaw_err = wrap64(yaw64(steer.out.nom.q_quat) - yaw64(q0) - dpsi);
             let src = steer.core().events().find(|e| [6, 8, 9].contains(&e.src) && e.ok == 1).map_or(255, |e| e.src);
             recs.push(Rec { k, src, t_us: s.imu1.t_us, tilt_step, tilt_bound: bound, yaw_err, yaw_bound: bound + 1e-5, dpsi });
         }
@@ -1359,7 +1359,7 @@ mod tests {
             if k > k0 && steer.corrected() > last && seen < n {
                 last = steer.corrected();
                 seen += 1;
-                ev = ev.max(steer.tracking().vel_ms);
+                ev = ev.max(steer.tracking().vel_mps);
                 ep = ep.max(steer.tracking().pos_m);
             }
         }
@@ -1402,9 +1402,9 @@ mod tests {
         for (name, fault, baro_off, ne) in [("C3 (position N/E)", true, false, true), ("height reset (D)", false, true, false)] {
             let st = rest_stream(&t, fault, baro_off);
             let twin = rest_stream(&t, false, false);
-            let (k0, r) = reset_after_20s(&t, &st, |r| if ne { r.dp[0] != 0.0 } else { r.dp[2] != 0.0 });
-            let delta = if ne { norm3(&r.dp) } else { fabsf(r.dp[2]) };
-            let dv = norm3(&r.dv);
+            let (k0, r) = reset_after_20s(&t, &st, |r| if ne { r.dp_m[0] != 0.0 } else { r.dp_m[2] != 0.0 });
+            let delta = if ne { norm3(&r.dp_m) } else { fabsf(r.dp_m[2]) };
+            let dv = norm3(&r.dv_mps);
             let (ev_twin, ep_twin, n0) = errors_after(&t, &twin, armed, k0, 10);
             let (ev, ep, n1) = errors_after(&t, &st, armed, k0, 10);
             let tol = 16.0 * f32::EPSILON * delta.max(1.0);
@@ -1439,7 +1439,7 @@ mod tests {
                 if k > k0 && steer.corrected() > last && seen < 10 {
                     last = steer.corrected();
                     seen += 1;
-                    ev = ev.max(steer.tracking().vel_ms);
+                    ev = ev.max(steer.tracking().vel_mps);
                     ep = ep.max(steer.tracking().pos_m);
                 }
             }
@@ -1454,7 +1454,7 @@ mod tests {
         let st = stream(&t, 12);
         let (k0, r, fused_after, dropped, ev, ep, older) = vel_reset_case(&t, &st, 5_000_000);
         let (ev_twin, ep_twin, _) = errors_after(&t, &st, |_| false, k0, 10);
-        let (dv, dp) = (norm3(&r.dv), norm3(&r.dp));
+        let (dv, dp) = (norm3(&r.dv_mps), norm3(&r.dp_m));
         let tol = 16.0 * f32::EPSILON * dp.max(30.0);
         println!("t5 GNSS reset with velocity: step {k0}, dv {dv:.3} m/s, dp {dp:.3} m; no-aid scalars dropped {dropped}, fused in the next 90 steps {fused_after}; next 10 corrections: e_v {ev:.3e} (twin {ev_twin:.3e}), e_p {ep:.3e} (twin {ep_twin:.3e}); tolerance {tol:.2e} over the twin; ring entries older than the reset {older}");
         assert!(dv > 1.5 && older == 0 && dropped == 1 && fused_after == 0);
@@ -1474,7 +1474,7 @@ mod tests {
             steer.set_armed(s.imu1.t_us >= arm_from_us);
             let t_prev = steer.out.t_us;
             let n = steer.update(s);
-            out.push((n.position_m, n.velocity_ms));
+            out.push((n.position_m, n.velocity_mps));
             if at.is_none() && steer.core().stats().gps_resets == 1 {
                 at = Some((k, steer.core().last_reset().unwrap(), steer.core().horizon_us().unwrap(), t_prev));
             }
@@ -1489,13 +1489,13 @@ mod tests {
         let (a, at) = outputs(&t, &st, 5_000_000);
         let (twin, _) = outputs(&t, &st, u64::MAX);
         let (k0, r, t_r, t_prev) = at.expect("a GNSS reset");
-        assert!(norm3(&r.dv) > 1.5);
+        assert!(norm3(&r.dv_mps) > 1.5);
         let now = st[k0].imu1.t_us;
         let dt = (now - t_prev) as f32 * 1e-6;
         let (p0, v0) = a[k0 - 1];
         let before = (t_prev as i64 - t_r as i64) as f32 * 1e-6;
-        let step_p: [f32; 3] = core::array::from_fn(|i| r.dp[i] + r.dv[i] * before + (v0[i] + r.dv[i]) * dt);
-        let step_v: [f32; 3] = core::array::from_fn(|i| r.dv[i]);
+        let step_p: [f32; 3] = core::array::from_fn(|i| r.dp_m[i] + r.dv_mps[i] * before + (v0[i] + r.dv_mps[i]) * dt);
+        let step_v: [f32; 3] = core::array::from_fn(|i| r.dv_mps[i]);
         let tol_p = 16.0 * f32::EPSILON * 30.0;
         let tol_v = 16.0 * f32::EPSILON * 3.0;
         let (mut ep, mut ev) = (0.0f32, 0.0f32);
@@ -1510,8 +1510,8 @@ mod tests {
         for k in k0..k0 + 150 {
             let age = (st[k].imu1.t_us as i64 - t_r as i64) as f32 * 1e-6;
             for i in 0..3 {
-                let want_p = twin[k].0[i] + r.dp[i] + r.dv[i] * age;
-                let want_v = twin[k].1[i] + r.dv[i];
+                let want_p = twin[k].0[i] + r.dp_m[i] + r.dv_mps[i] * age;
+                let want_v = twin[k].1[i] + r.dv_mps[i];
                 worst.0 = worst.0.max(fabsf(a[k].0[i] - want_p));
                 worst.1 = worst.1.max(fabsf(a[k].1[i] - want_v));
             }
@@ -1558,7 +1558,7 @@ mod tests {
         assert!(x.iter().zip(&y).all(|(a, b)| a.0 == b.0));
         let pre = d.iter().rev().find(|(k, _)| *k <= k_r).unwrap();
         let post = d.iter().find(|(k, _)| *k > k_r + 360).unwrap();
-        let m = rotation(&r.dq);
+        let m = rotation(&r.dq_quat);
         let rot = |v: [f64; 3]| -> [f64; 3] { core::array::from_fn(|i| (0..3).map(|j| f64::from(m[i][j]) * v[j]).sum()) };
         let n = |v: [f64; 3]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
         let ang = |a: [f64; 3], b: [f64; 3]| ((a[0] * b[0] + a[1] * b[1] + a[2] * b[2]) / (n(a) * n(b))).clamp(-1.0, 1.0).acos().to_degrees();
@@ -1587,17 +1587,17 @@ mod tests {
             let (ov, bv) = (n.valid, b.valid);
             let mut want = bv;
             if let Some(r) = r {
-                if r.dv[2] != 0.0 || r.dp[2] != 0.0 {
+                if r.dv_mps[2] != 0.0 || r.dp_m[2] != 0.0 {
                     want.velocity_d = false;
                     want.position_d = false;
                     kinds[0] += 1;
                 }
-                if r.dv[0] != 0.0 || r.dv[1] != 0.0 || r.dp[0] != 0.0 || r.dp[1] != 0.0 {
+                if r.dv_mps[0] != 0.0 || r.dv_mps[1] != 0.0 || r.dp_m[0] != 0.0 || r.dp_m[1] != 0.0 {
                     want.velocity_ne = false;
                     want.position_ne = false;
                     kinds[1] += 1;
                 }
-                if r.dq[3] != 0.0 {
+                if r.dq_quat[3] != 0.0 {
                     want.heading = false;
                     kinds[2] += 1;
                 }
@@ -1649,16 +1649,16 @@ mod tests {
                 let t_r = steer.core().horizon_us().unwrap();
                 let dt = (s.imu1.t_us - t_prev) as f32 * 1e-6;
                 let before = (t_prev as i64 - t_r as i64) as f32 * 1e-6;
-                let step_p: [f32; 3] = core::array::from_fn(|i| r.dp[i] + r.dv[i] * before + (v0[i] + r.dv[i]) * dt);
+                let step_p: [f32; 3] = core::array::from_fn(|i| r.dp_m[i] + r.dv_mps[i] * before + (v0[i] + r.dv_mps[i]) * dt);
                 let tol_p = 16.0 * f32::EPSILON * 30.0;
                 let tol_v = 16.0 * f32::EPSILON * 3.0;
                 let (mut ep, mut ev) = (0.0f32, 0.0f32);
                 for i in 0..3 {
                     ep = ep.max(fabsf(n.position_m[i] - p0[i] - step_p[i]));
-                    ev = ev.max(fabsf(n.velocity_ms[i] - v0[i] - r.dv[i] - dv_ord[i]));
+                    ev = ev.max(fabsf(n.velocity_mps[i] - v0[i] - r.dv_mps[i] - dv_ord[i]));
                 }
-                println!("t5b P-2: outage reset at step {k} (t {} us), dp {:?}, dv {:?}; exact-delta difference position {ep:.2e} (tol {tol_p:.2e}) velocity {ev:.2e} (tol {tol_v:.2e}); core NE flags dropped at step {dropped_at:?}", s.imu1.t_us, r.dp, r.dv);
-                assert!(norm3(&r.dp) > 3.0, "the outage moved the hold position away: {:?}", r.dp);
+                println!("t5b P-2: outage reset at step {k} (t {} us), dp {:?}, dv {:?}; exact-delta difference position {ep:.2e} (tol {tol_p:.2e}) velocity {ev:.2e} (tol {tol_v:.2e}); core NE flags dropped at step {dropped_at:?}", s.imu1.t_us, r.dp_m, r.dv_mps);
+                assert!(norm3(&r.dp_m) > 3.0, "the outage moved the hold position away: {:?}", r.dp_m);
                 assert!(ep <= tol_p && ev <= tol_v);
             } else if let Some(kr) = at {
                 if k == kr + 1 {
@@ -1671,7 +1671,7 @@ mod tests {
                 ne_false_steps += usize::from(!n.valid.position_ne);
             }
             prev2 = prev.map(|p| p.1);
-            prev = Some((n.position_m, n.velocity_ms));
+            prev = Some((n.position_m, n.velocity_mps));
         }
         let kr = at.expect("a Src 9 reset after the outage");
         assert!(dropped_at.is_some_and(|d| d < kr), "NE flags false from the timeout to the reset");
@@ -1693,7 +1693,7 @@ mod tests {
                 crate::eskf::tests::poison(steer.core);
             }
             let nav = steer.update(s);
-            assert!(nav.attitude.iter().chain(&nav.rates_rads).chain(&nav.velocity_ms).chain(&nav.position_m).all(|v| v.is_finite()), "step {k}");
+            assert!(nav.attitude_quat.iter().chain(&nav.rates_rads).chain(&nav.velocity_mps).chain(&nav.position_m).all(|v| v.is_finite()), "step {k}");
             if k == poke {
                 assert!(!nav.valid.tilt && !steer.out.live, "tilt must drop in the step of the re-initialisation");
                 dropped = Some(k);
@@ -1701,8 +1701,8 @@ mod tests {
             if k > poke && back.is_none() && nav.valid.tilt {
                 let (q, v, p) = steer.core().nominal();
                 assert!(steer.out.live && steer.out.buf.len == 0 && steer.out.rate_corr == [0.0; 3]);
-                assert_eq!((steer.out.nom.q, steer.out.nom.v, steer.out.nom.p), (q, v, p));
-                assert_eq!(nav.velocity_ms, v);
+                assert_eq!((steer.out.nom.q_quat, steer.out.nom.v_mps, steer.out.nom.p_m), (q, v, p));
+                assert_eq!(nav.velocity_mps, v);
                 back = Some(k);
             }
         }
@@ -1819,11 +1819,11 @@ mod tests {
 
     fn nonvertical_bits(n: &NavState) -> Vec<u32> {
         let mut b: Vec<u32> = std::vec![n.t_us as u32, (n.t_us >> 32) as u32];
-        b.extend(n.attitude.iter().chain(&n.rates_rads).chain(&n.velocity_ms[..2]).chain(&n.position_m[..2]).map(|x| x.to_bits()));
+        b.extend(n.attitude_quat.iter().chain(&n.rates_rads).chain(&n.velocity_mps[..2]).chain(&n.position_m[..2]).map(|x| x.to_bits()));
         let v = n.valid;
         b.extend([v.tilt, v.heading, v.rates, v.velocity_ne, v.position_ne].map(u32::from));
         let s = n.sigma.unwrap();
-        b.extend([s.tilt_rad, s.heading_rad, s.velocity_ne_ms, s.position_ne_m].map(f32::to_bits));
+        b.extend([s.tilt_rad, s.heading_rad, s.velocity_ne_mps, s.position_ne_m].map(f32::to_bits));
         b
     }
 
@@ -1848,11 +1848,11 @@ mod tests {
             let z = bare_z.update(s);
             assert_eq!(nonvertical_bits(&m), nonvertical_bits(&h), "step {k}");
             assert_eq!(m.position_m[2].to_bits(), z.position_m[2].to_bits(), "step {k}: D");
-            assert_eq!(m.velocity_ms[2].to_bits(), z.velocity_ms[2].to_bits(), "step {k}: v_D");
+            assert_eq!(m.velocity_mps[2].to_bits(), z.velocity_mps[2].to_bits(), "step {k}: v_D");
             let (ms, zs) = (m.sigma.unwrap(), z.sigma.unwrap());
             assert_eq!(ms.position_d_m.to_bits(), zs.position_d_m.to_bits(), "step {k}: sigma D");
-            assert_eq!(ms.velocity_d_ms.to_bits(), zs.velocity_d_ms.to_bits(), "step {k}: sigma v_D");
-            let vmoved = bare_z.last_reset().is_some_and(|r| r.dp[2] != 0.0 || r.dv[2] != 0.0);
+            assert_eq!(ms.velocity_d_mps.to_bits(), zs.velocity_d_mps.to_bits(), "step {k}: sigma v_D");
+            let vmoved = bare_z.last_reset().is_some_and(|r| r.dp_m[2] != 0.0 || r.dv_mps[2] != 0.0);
             assert_eq!(m.valid.position_d, z.valid.position_d && !vmoved, "step {k}: flag D");
             assert_eq!(m.valid.velocity_d, z.valid.velocity_d && !vmoved, "step {k}: flag v_D");
             moved_steps += usize::from(vmoved);
@@ -1860,7 +1860,7 @@ mod tests {
             valid_steps += usize::from(m.valid.position_d && m.valid.velocity_d);
             h_vs_z += usize::from(h.position_m[2].to_bits() != z.position_m[2].to_bits());
             if m.valid.position_d {
-                (vd_min, vd_max) = (vd_min.min(m.velocity_ms[2]), vd_max.max(m.velocity_ms[2]));
+                (vd_min, vd_max) = (vd_min.min(m.velocity_mps[2]), vd_max.max(m.velocity_mps[2]));
                 (d_min, d_max) = (d_min.min(m.position_m[2]), d_max.max(m.position_m[2]));
                 worst = worst.max(fabsf(m.position_m[2] - h.position_m[2]));
             }
@@ -1893,7 +1893,7 @@ mod tests {
             assert_eq!(nonvertical_bits(&m), nonvertical_bits(&o), "step {k}");
             assert!(on.steer().core().events().eq(off.steer().core().events()), "step {k}");
             assert_eq!(on.steer().core().nominal(), off.steer().core().nominal(), "step {k}");
-            differ += usize::from(m.position_m[2] != o.position_m[2] || m.velocity_ms[2] != o.velocity_ms[2]);
+            differ += usize::from(m.position_m[2] != o.position_m[2] || m.velocity_mps[2] != o.velocity_mps[2]);
         }
         assert_eq!(on.steer().core().stats(), off.steer().core().stats());
         let vs = on.vert().stats();
@@ -1919,11 +1919,11 @@ mod tests {
             let (m, h, z) = (mix.update(s), bare_h.update(s), bare_z.update(s));
             assert_eq!(nonvertical_bits(&m), nonvertical_bits(&h), "step {k}");
             assert_eq!(m.position_m[2].to_bits(), z.position_m[2].to_bits(), "step {k}: D");
-            assert_eq!(m.velocity_ms[2].to_bits(), z.velocity_ms[2].to_bits(), "step {k}: v_D");
+            assert_eq!(m.velocity_mps[2].to_bits(), z.velocity_mps[2].to_bits(), "step {k}: v_D");
             let (ms, zs) = (m.sigma.unwrap(), z.sigma.unwrap());
             assert_eq!(ms.position_d_m.to_bits(), zs.position_d_m.to_bits(), "step {k}: sigma D");
-            assert_eq!(ms.velocity_d_ms.to_bits(), zs.velocity_d_ms.to_bits(), "step {k}: sigma v_D");
-            let vmoved = bare_z.last_reset().is_some_and(|r| r.dp[2] != 0.0 || r.dv[2] != 0.0);
+            assert_eq!(ms.velocity_d_mps.to_bits(), zs.velocity_d_mps.to_bits(), "step {k}: sigma v_D");
+            let vmoved = bare_z.last_reset().is_some_and(|r| r.dp_m[2] != 0.0 || r.dv_mps[2] != 0.0);
             assert_eq!(m.valid.position_d, z.valid.position_d && !vmoved, "step {k}: flag D");
             assert_eq!(m.valid.velocity_d, z.valid.velocity_d && !vmoved, "step {k}: flag v_D");
             moved_steps += usize::from(vmoved);

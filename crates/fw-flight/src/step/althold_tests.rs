@@ -40,9 +40,9 @@ pub(super) const ALTITUDE: Valid = Valid {
 pub(super) fn nav_at(down_m: f32, valid: Valid) -> NavState {
     NavState {
         t_us: 0,
-        attitude: [1.0, 0.0, 0.0, 0.0],
+        attitude_quat: [1.0, 0.0, 0.0, 0.0],
         rates_rads: [0.0; 3],
-        velocity_ms: [0.0; 3],
+        velocity_mps: [0.0; 3],
         position_m: [0.0, 0.0, down_m],
         valid,
         sigma: None,
@@ -66,10 +66,10 @@ pub(super) fn flight<'a>(
 pub(super) fn report(t_us: u64, arm: bool, throttle: f32, switch6: Switch3) -> RcSample {
     RcSample {
         sticks: Sticks {
-            roll: 0.0,
-            pitch: 0.0,
-            throttle,
-            yaw: 0.0,
+            roll_norm: 0.0,
+            pitch_norm: 0.0,
+            throttle_norm: throttle,
+            yaw_norm: 0.0,
         },
         arm,
         switch6,
@@ -267,9 +267,9 @@ fn the_stick_law_at_the_edges_and_across_the_travel() {
     let cell = Cell::new(nav_at(0.0, ALTITUDE));
     let mut f = flight(&cell, &H, &tuning);
     let (dz, up, dn) = (
-        tuning.pilot_thr_dz,
-        tuning.pilot_speed_up_ms,
-        tuning.pilot_speed_dn_ms,
+        tuning.pilot_thr_dz_frac,
+        tuning.pilot_speed_up_mps,
+        tuning.pilot_speed_dn_mps,
     );
     let (low, high) = (0.5 - dz, 0.5 + dz);
     let rate = |f: &TestFlight, thr: f32| f.shaper.stick_rate_d(thr);
@@ -287,7 +287,7 @@ fn the_stick_law_at_the_edges_and_across_the_travel() {
         t += DT_US;
         let out = step_rc(&mut f, t, false, thr, Switch3::Middle);
         match out.setpoint {
-            Setpoint::Altitude { velocity_d_ms, .. } => assert_eq!(velocity_d_ms, rate(&f, thr)),
+            Setpoint::Altitude { velocity_d_mps, .. } => assert_eq!(velocity_d_mps, rate(&f, thr)),
             other => panic!("not Altitude: {other:?}"),
         }
     }
@@ -297,7 +297,7 @@ fn the_stick_law_at_the_edges_and_across_the_travel() {
 fn entry_captures_the_height_and_zeroes_the_integrator_at_every_entry() {
     static H: Handshake = Handshake::new();
     let tuning = Tuning::DEFAULT;
-    let hover = CARD_MASS * fw_core::calib::GRAVITY_MSS;
+    let hover = CARD_MASS * fw_core::calib::GRAVITY_MPS2;
     for entry_switch in [Switch3::Middle, Switch3::High] {
         let cell = Cell::new(nav_at(5.0, ALTITUDE));
         let mut f = flight(&cell, &H, &tuning);
@@ -309,7 +309,7 @@ fn entry_captures_the_height_and_zeroes_the_integrator_at_every_entry() {
         assert_eq!(f.shaper.target_d, None);
         for (round, d) in [3.7_f32, 2.2, -1.4].into_iter().enumerate() {
             let mut n = nav_at(d, ALTITUDE);
-            n.velocity_ms = [0.0, 0.0, 0.5];
+            n.velocity_mps = [0.0, 0.0, 0.5];
             cell.set(n);
             t += DT_US;
             let out = step_rc(&mut f, t, true, 0.5, entry_switch);
@@ -317,16 +317,16 @@ fn entry_captures_the_height_and_zeroes_the_integrator_at_every_entry() {
             match out.setpoint {
                 Setpoint::Altitude {
                     down_m,
-                    velocity_d_ms,
+                    velocity_d_mps,
                     ..
                 } => {
                     assert_eq!(down_m, d, "round {round}: no jump");
-                    assert_eq!(velocity_d_ms, 0.0);
+                    assert_eq!(velocity_d_mps, 0.0);
                 }
                 other => panic!("not Altitude: {other:?}"),
             }
             assert_eq!(f.controller.vertical_integrator(), 0.0, "round {round}");
-            let want = CARD_MASS * (fw_core::calib::GRAVITY_MSS - tuning.psc_velz_p * -0.5);
+            let want = CARD_MASS * (fw_core::calib::GRAVITY_MPS2 - tuning.psc_velz_p_per_s * -0.5);
             near(out.demand.unwrap().thrust_n, want, 1e-3 * hover);
             for _ in 0..1_600 {
                 t += DT_US;
@@ -348,7 +348,7 @@ fn entry_captures_the_height_and_zeroes_the_integrator_at_every_entry() {
 fn the_lead_cap_limits_how_far_the_target_runs_and_the_control_shows_it_runs_away() {
     static H: Handshake = Handshake::new();
     let tuning = Tuning::DEFAULT;
-    let (up, dn) = (tuning.pilot_speed_up_ms, tuning.pilot_speed_dn_ms);
+    let (up, dn) = (tuning.pilot_speed_up_mps, tuning.pilot_speed_dn_mps);
     let dt_s = DT_US as f32 * 1e-6;
     let gap = |throttle: f32, cap_off: bool| {
         let cell = Cell::new(nav_at(0.0, ALTITUDE));
@@ -380,10 +380,10 @@ fn the_lead_cap_limits_how_far_the_target_runs_and_the_control_shows_it_runs_awa
 #[test]
 fn armed_in_altitude_with_the_stick_low_the_first_thrust_is_bounded_then_falls_to_0() {
     let tuning = Tuning::DEFAULT;
-    let hover = CARD_MASS * fw_core::calib::GRAVITY_MSS;
-    let (dz, dn) = (tuning.pilot_thr_dz, tuning.pilot_speed_dn_ms);
-    let e_min = dn * ((0.5 - dz) - tuning.arm_thr_max) / (0.5 - dz);
-    let bound = CARD_MASS * (fw_core::calib::GRAVITY_MSS - tuning.psc_velz_p * e_min);
+    let hover = CARD_MASS * fw_core::calib::GRAVITY_MPS2;
+    let (dz, dn) = (tuning.pilot_thr_dz_frac, tuning.pilot_speed_dn_mps);
+    let e_min = dn * ((0.5 - dz) - tuning.arm_thr_max_norm) / (0.5 - dz);
+    let bound = CARD_MASS * (fw_core::calib::GRAVITY_MPS2 - tuning.psc_velz_p_per_s * e_min);
     assert!(bound <= tuning.ground_thrust_g * hover, "below the ground threshold");
     for (n, disarmed_steps) in [1_usize, 1_600].into_iter().enumerate() {
         let h: &'static Handshake = std::boxed::Box::leak(std::boxed::Box::new(Handshake::new()));
@@ -393,10 +393,10 @@ fn armed_in_altitude_with_the_stick_low_the_first_thrust_is_bounded_then_falls_t
         let mut t = 1_000;
         for _ in 0..disarmed_steps {
             t += DT_US;
-            step_rc(&mut f, t, false, tuning.arm_thr_max, Switch3::Middle);
+            step_rc(&mut f, t, false, tuning.arm_thr_max_norm, Switch3::Middle);
         }
         t += DT_US;
-        let first = step_rc(&mut f, t, true, tuning.arm_thr_max, Switch3::Middle);
+        let first = step_rc(&mut f, t, true, tuning.arm_thr_max_norm, Switch3::Middle);
         assert!(first.armed && first.mode == Mode::Altitude);
         let thrust = first.demand.unwrap().thrust_n;
         std::println!(
@@ -409,7 +409,7 @@ fn armed_in_altitude_with_the_stick_low_the_first_thrust_is_bounded_then_falls_t
         let mut floor_at = None;
         for k in 1..=4_000_u32 {
             t += DT_US;
-            let out = step_rc(&mut f, t, true, tuning.arm_thr_max, Switch3::Middle);
+            let out = step_rc(&mut f, t, true, tuning.arm_thr_max_norm, Switch3::Middle);
             assert!(out.armed);
             let a = out.allocation.unwrap();
             if a.saturation.thrust_low {
@@ -427,13 +427,13 @@ fn armed_in_altitude_with_the_stick_low_the_first_thrust_is_bounded_then_falls_t
         let at_floor = f.controller.vertical_integrator();
         for _ in 0..800 {
             t += DT_US;
-            let out = step_rc(&mut f, t, true, tuning.arm_thr_max, Switch3::Middle);
+            let out = step_rc(&mut f, t, true, tuning.arm_thr_max_norm, Switch3::Middle);
             assert!(out.allocation.unwrap().saturation.thrust_low);
             assert!(out.demand.unwrap().thrust_n <= bound);
         }
         assert_eq!(f.controller.vertical_integrator(), at_floor, "the integrator stopped");
         let at_zero = at_floor;
-        assert!(at_zero > 0.0 && at_zero <= tuning.psc_velz_imax);
+        assert!(at_zero > 0.0 && at_zero <= tuning.psc_velz_imax_mps2);
     }
 }
 
@@ -442,7 +442,7 @@ fn i6_failures(ignore: bool) -> std::vec::Vec<&'static str> {
     static H1: Handshake = Handshake::new();
     let h = if ignore { &H1 } else { &H0 };
     let tuning = Tuning::DEFAULT;
-    let hover = CARD_MASS * fw_core::calib::GRAVITY_MSS;
+    let hover = CARD_MASS * fw_core::calib::GRAVITY_MPS2;
     let mut bad = std::vec::Vec::new();
     let mut check = |ok: bool, what: &'static str| {
         if !ok {
@@ -576,7 +576,7 @@ fn fly(
     let steps = (seconds / dt) as u32;
     for k in 0..steps {
         let mut nav = nav_at(d, ALTITUDE);
-        nav.velocity_ms = [0.0, 0.0, v];
+        nav.velocity_mps = [0.0, 0.0, v];
         cell.set(nav);
         t_us += DT_US;
         let time = k as f32 * dt;
@@ -586,7 +586,7 @@ fn fly(
             other => panic!("not Altitude: {other:?}"),
         };
         let thrust = out.demand.unwrap().thrust_n * scale;
-        let a = fw_core::calib::GRAVITY_MSS - thrust / CARD_MASS;
+        let a = fw_core::calib::GRAVITY_MPS2 - thrust / CARD_MASS;
         v += a * dt;
         d += v * dt;
         log.push((time, d, target, v));
@@ -597,8 +597,8 @@ fn fly(
 #[test]
 fn closed_loop_hold_climb_and_a_wrong_thrust_scale() {
     let tuning = Tuning::DEFAULT;
-    let dz = tuning.pilot_thr_dz;
-    let g = fw_core::calib::GRAVITY_MSS;
+    let dz = tuning.pilot_thr_dz_frac;
+    let g = fw_core::calib::GRAVITY_MPS2;
     let dt = DT_US as f32 * 1e-6;
     let run = fly(1.0, &tuning, 0.0, 10.0, |_| 0.5);
     let worst = run.iter().map(|r| (r.1 - r.2).abs()).fold(0.0, f32::max);
@@ -615,7 +615,7 @@ fn closed_loop_hold_climb_and_a_wrong_thrust_scale() {
     let run = fly(1.0, &tuning, 0.0, 15.0, |t| if (1.0..2.0).contains(&t) { half_up } else { 0.5 });
     let entry = run[0].2;
     let last = run.last().unwrap();
-    let want = -tuning.pilot_speed_up_ms * 0.5 * 1.0;
+    let want = -tuning.pilot_speed_up_mps * 0.5 * 1.0;
     let lag = run.iter().map(|r| (r.1 - r.2).abs()).fold(0.0, f32::max);
     std::println!("climb 1 s at half travel: moved {:.3} m (want {want:.3}), peak lag {lag:.3} m, final error {:.4} m", last.1 - entry, last.1 - last.2);
     near(last.1 - entry, want, 0.02);
@@ -628,10 +628,10 @@ fn closed_loop_hold_climb_and_a_wrong_thrust_scale() {
         std::println!("scale {scale}: steady error {:.5} m, settled (within 5 cm) at {settle:.1} s, peak error {peak:.3} m", last.1 - last.2);
         assert!((last.1 - last.2).abs() <= 0.01, "scale {scale}");
         let mut no_i = tuning;
-        no_i.psc_velz_i = 0.0;
+        no_i.psc_velz_i_per_s2 = 0.0;
         let run = fly(scale, &no_i, 0.0, 40.0, |_| 0.5);
         let last = run.last().unwrap();
-        let offset = g * (1.0 / scale - 1.0) / (tuning.psc_velz_p * tuning.psc_posz_p);
+        let offset = g * (1.0 / scale - 1.0) / (tuning.psc_velz_p_per_s * tuning.psc_posz_p_per_s);
         std::println!("scale {scale}, psc_velz_i = 0: offset {:.4} m (expected {offset:.4})", last.1 - last.2);
         near(last.1 - last.2, offset, 0.05 * offset.abs());
     }
@@ -648,10 +648,10 @@ fn spn_is_written_only_in_altitude_with_the_target_and_the_feed_forward() {
     assert_eq!(encode_spn(&out, &mut b), 0, "none in Angle");
     let out = step_rc(&mut f, 6_000, false, 0.0, Switch3::Middle);
     let v_ff = match out.setpoint {
-        Setpoint::Altitude { velocity_d_ms, .. } => velocity_d_ms,
+        Setpoint::Altitude { velocity_d_mps, .. } => velocity_d_mps,
         other => panic!("not Altitude: {other:?}"),
     };
-    assert_eq!(v_ff, tuning.pilot_speed_dn_ms);
+    assert_eq!(v_ff, tuning.pilot_speed_dn_mps);
     assert_eq!(encode_spn(&out, &mut b), 39);
     assert_eq!(b[..3], [0xA3, 0x95, 150 + 1]);
     assert_eq!(u64::from_le_bytes(b[3..11].try_into().unwrap()), 6_000);

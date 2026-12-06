@@ -1,23 +1,23 @@
 use crate::motor_learn::{
-    CARD_LINE_V, CLAMP_HI, CLAMP_LO, KF_BOUND, KNOT_STEP, KNOTS, Learner, LiveMap, PRIOR_KNEE_LEVEL, Prior, VENDOR_SPEED,
-    VENDOR_V, W_COVERED,
+    CARD_LINE_V, CLAMP_HI_RATIO, CLAMP_LO_RATIO, KF_BOUND_FRAC, KNOT_STEP, KNOTS, Learner, LiveMap, PRIOR_KNEE_LEVEL, Prior, VENDOR_SPEED_RADS,
+    VENDOR_V, W_COVERED_COUNT,
 };
 
 pub const VERSION: i32 = 1;
 
-pub const COUNT_UNIT: f32 = 25.0;
+pub const COVERAGE_UNIT_COUNT: f32 = 25.0;
 const COUNT_MAX: f32 = 255.0;
 
 pub const COVERED_COUNT: i32 = 8;
 
 pub fn pack(theta: f32, w: f32) -> i32 {
     let centi = (theta * 100.0 + 0.5).clamp(1.0, 65_535.0) as u32;
-    let count = (w / COUNT_UNIT).clamp(0.0, COUNT_MAX) as u32;
+    let count = (w / COVERAGE_UNIT_COUNT).clamp(0.0, COUNT_MAX) as u32;
     (centi | count << 16) as i32
 }
 
-const _: () = assert!(W_COVERED == COVERED_COUNT as f32 * COUNT_UNIT, "covered must be a whole count");
-const _: () = assert!(COUNT_MAX * COUNT_UNIT > crate::motor_learn::W_CAP, "the readout count range must cover W_CAP");
+const _: () = assert!(W_COVERED_COUNT == COVERED_COUNT as f32 * COVERAGE_UNIT_COUNT, "covered must be a whole count");
+const _: () = assert!(COUNT_MAX * COVERAGE_UNIT_COUNT > crate::motor_learn::W_CAP_COUNT, "the readout count range must cover W_CAP");
 
 pub const PAIRS: usize = KNOTS.div_ceil(2);
 
@@ -25,9 +25,9 @@ const CODE_MAX: f32 = 4095.0;
 const HALF_COUNT_MAX: f32 = 15.0;
 
 pub fn half(theta: f32, w: f32, prior: f32) -> u16 {
-    let f = (theta / prior - CLAMP_LO) / (CLAMP_HI - CLAMP_LO);
+    let f = (theta / prior - CLAMP_LO_RATIO) / (CLAMP_HI_RATIO - CLAMP_LO_RATIO);
     let code = (f * (CODE_MAX - 1.0) + 1.5).clamp(1.0, CODE_MAX) as u16;
-    let count = (w / W_COVERED).clamp(0.0, HALF_COUNT_MAX) as u16;
+    let count = (w / W_COVERED_COUNT).clamp(0.0, HALF_COUNT_MAX) as u16;
     code | count << 12
 }
 
@@ -37,7 +37,7 @@ pub fn unhalf(h: u16, prior: f32) -> Option<(f32, f32)> {
         return None;
     }
     let f = f32::from(code - 1) / (CODE_MAX - 1.0);
-    Some((prior * (CLAMP_LO + f * (CLAMP_HI - CLAMP_LO)), f32::from(h >> 12) * W_COVERED))
+    Some((prior * (CLAMP_LO_RATIO + f * (CLAMP_HI_RATIO - CLAMP_LO_RATIO)), f32::from(h >> 12) * W_COVERED_COUNT))
 }
 
 pub fn half_covered(h: u16) -> bool {
@@ -48,12 +48,12 @@ pub fn half_covered(h: u16) -> bool {
 pub struct Saved {
     pub version: i32,
     pub card: i32,
-    pub kf: f32,
+    pub kf_n_per_rads2: f32,
     pub pairs: [[i32; PAIRS]; 4],
 }
 
 impl Saved {
-    pub const NONE: Saved = Saved { version: 0, card: 0, kf: 0.0, pairs: [[0; PAIRS]; 4] };
+    pub const NONE: Saved = Saved { version: 0, card: 0, kf_n_per_rads2: 0.0, pairs: [[0; PAIRS]; 4] };
 
     pub fn knot(&self, m: usize, k: usize) -> u16 {
         let word = self.pairs.get(m).and_then(|r| r.get(k / 2)).map_or(0, |&v| v as u32);
@@ -94,7 +94,7 @@ pub fn card_hash() -> i32 {
     for v in [LEVEL_MIN, LEVEL_MAX, PRIOR_KNEE_LEVEL, KNOT_STEP, KNOTS as u16] {
         feed(&v.to_le_bytes());
     }
-    for v in [MAX_ROTOR_SPEED, SPEED_AT_LEVEL_MIN, K_F, MASS, CARD_LINE_V, VENDOR_SPEED, VENDOR_V, CLAMP_LO, CLAMP_HI, KF_BOUND]
+    for v in [MAX_ROTOR_SPEED, SPEED_AT_LEVEL_MIN, K_F, MASS, CARD_LINE_V, VENDOR_SPEED_RADS, VENDOR_V, CLAMP_LO_RATIO, CLAMP_HI_RATIO, KF_BOUND_FRAC]
     {
         feed(&v.to_bits().to_le_bytes());
     }
@@ -108,7 +108,7 @@ pub fn unpack(v: i32) -> Option<(f32, f32)> {
     if u >> 24 != 0 || centi == 0 {
         return None;
     }
-    Some((centi as f32 * 0.01, ((u >> 16) & 0xFF) as f32 * COUNT_UNIT))
+    Some((centi as f32 * 0.01, ((u >> 16) & 0xFF) as f32 * COVERAGE_UNIT_COUNT))
 }
 
 pub fn covered(v: i32) -> bool {
@@ -137,8 +137,8 @@ pub fn check(s: &Saved, prior: &Prior, kf_card: f32) -> Result<bool, &'static st
             return Err("knot out of range");
         }
     }
-    let (lo, hi) = (kf_card * (1.0 - KF_BOUND), kf_card * (1.0 + KF_BOUND));
-    if s.kf != 0.0 && !(s.kf >= lo && s.kf <= hi) {
+    let (lo, hi) = (kf_card * (1.0 - KF_BOUND_FRAC), kf_card * (1.0 + KF_BOUND_FRAC));
+    if s.kf_n_per_rads2 != 0.0 && !(s.kf_n_per_rads2 >= lo && s.kf_n_per_rads2 <= hi) {
         return Err("KF out of range");
     }
     Ok(true)
@@ -159,8 +159,8 @@ pub fn start(l: &mut Learner, s: &Saved) -> Start {
                     }
                 }
             }
-            if s.kf != 0.0 {
-                l.start_kf(s.kf);
+            if s.kf_n_per_rads2 != 0.0 {
+                l.start_kf(s.kf_n_per_rads2);
             }
             Start::Saved(n)
         }
@@ -169,11 +169,11 @@ pub fn start(l: &mut Learner, s: &Saved) -> Start {
 
 pub fn merge(stored: &Saved, live: &LiveMap, prior: &Prior, kf_card: f32) -> (Saved, usize) {
     let base = if check(stored, prior, kf_card) == Ok(true) { stored.pairs } else { Saved::NONE.pairs };
-    let mut out = Saved { version: VERSION, card: card_hash(), kf: live.kf, pairs: base };
+    let mut out = Saved { version: VERSION, card: card_hash(), kf_n_per_rads2: live.kf_n_per_rads2, pairs: base };
     let mut n = 0;
-    for (m, (thetas, ws)) in live.theta.iter().zip(live.w.iter()).enumerate() {
+    for (m, (thetas, ws)) in live.theta_rads_per_v.iter().zip(live.w_count.iter()).enumerate() {
         for (k, ((&theta, &w), &p)) in thetas.iter().zip(ws.iter()).zip(prior.0.iter()).enumerate() {
-            if w >= W_COVERED {
+            if w >= W_COVERED_COUNT {
                 out.set_knot(m, k, half(theta, w, p));
                 n += 1;
             }
@@ -187,7 +187,7 @@ pub fn saved_knot(s: &Saved, prior: &Prior, m: usize, k: usize) -> i32 {
 }
 
 pub fn live_knot(live: &LiveMap, m: usize, k: usize) -> i32 {
-    match (live.theta.get(m).and_then(|r| r.get(k)), live.w.get(m).and_then(|r| r.get(k))) {
+    match (live.theta_rads_per_v.get(m).and_then(|r| r.get(k)), live.w_count.get(m).and_then(|r| r.get(k))) {
         (Some(&theta), Some(&w)) => pack(theta, w),
         _ => 0,
     }
@@ -239,11 +239,11 @@ pub fn read(index: usize, armed: bool, stored: &Saved, live: Option<&LiveMap>) -
     let usable = || status(stored, &prior) == 1;
     match index {
         i if i < n => live.map(|l| live_knot(l, i / KNOTS, i % KNOTS)).ok_or(Refusal::NoMap),
-        68 => live.map(|l| l.kf.to_bits() as i32).ok_or(Refusal::NoMap),
+        68 => live.map(|l| l.kf_n_per_rads2.to_bits() as i32).ok_or(Refusal::NoMap),
         i if (100..100 + n).contains(&i) => {
             Ok(if usable() { saved_knot(stored, &prior, (i - 100) / KNOTS, (i - 100) % KNOTS) } else { 0 })
         }
-        168 => Ok(stored.kf.to_bits() as i32),
+        168 => Ok(stored.kf_n_per_rads2.to_bits() as i32),
         169 => Ok(status(stored, &prior)),
         i if (200..200 + KNOTS).contains(&i) => Ok(prior_knot(&prior, i - 200)),
         217 => Ok(card_kf().to_bits() as i32),
@@ -272,10 +272,10 @@ mod tests {
             l.update(&Inputs {
                 t_us: t,
                 cmd: [level; 4],
-                omega: [w; 4],
+                omega_rads: [w; 4],
                 omega_t_us: [t; 4],
                 new_omega: [true; 4],
-                volts: 15.0,
+                pack_v: 15.0,
                 volts_valid: true,
                 lifted: true,
                 blind: false,
@@ -377,7 +377,7 @@ mod tests {
             (Saved { version: 2, ..good }, "schema version"),
             (Saved { version: 0, ..good }, "schema version"),
             (Saved { card: good.card ^ 1, ..good }, "card changed"),
-            (Saved { kf: KF * 1.2, ..good }, "KF out of range"),
+            (Saved { kf_n_per_rads2: KF * 1.2, ..good }, "KF out of range"),
             (
                 {
                     let mut s = good;
@@ -405,7 +405,7 @@ mod tests {
         fly(&mut b, t, 1000, 1.1, 52);
         let live = b.live_map();
         let prior = *b.prior();
-        assert!(live.w[0][8] > 0.0 && live.w[0][8] < W_COVERED && live.theta[0][8] != prior.0[8]);
+        assert!(live.w_count[0][8] > 0.0 && live.w_count[0][8] < W_COVERED_COUNT && live.theta_rads_per_v[0][8] != prior.0[8]);
         let (new, n) = merge(&stored, &live, &prior, KF);
         assert_eq!(n, 8, "knots 4 and 6 of four motors");
         for m in 0..4 {
@@ -418,7 +418,7 @@ mod tests {
             assert_eq!(saved_knot(&new, &prior, m, 8), 0);
             assert!(covered(saved_knot(&new, &prior, m, 4)));
         }
-        assert_eq!(new.kf, live.kf);
+        assert_eq!(new.kf_n_per_rads2, live.kf_n_per_rads2);
         let stale = Saved { card: stored.card ^ 1, ..stored };
         let mut fresh = learner();
         fly(&mut fresh, 0, 500, 0.95, 600);
@@ -453,11 +453,11 @@ mod tests {
         let r = |i, armed, s: &Saved, live: Option<&LiveMap>| read(i, armed, s, live);
         assert_eq!(r(6, true, &stored, Some(&live)), Err(Refusal::Armed));
         assert_eq!(r(6, false, &stored, None), Err(Refusal::NoMap));
-        assert_eq!(r(6, false, &stored, Some(&live)), Ok(pack(live.theta[0][6], live.w[0][6])));
-        assert_eq!(r(68, false, &stored, Some(&live)), Ok(live.kf.to_bits() as i32));
+        assert_eq!(r(6, false, &stored, Some(&live)), Ok(pack(live.theta_rads_per_v[0][6], live.w_count[0][6])));
+        assert_eq!(r(68, false, &stored, Some(&live)), Ok(live.kf_n_per_rads2.to_bits() as i32));
         let saved6 = r(100 + 6, false, &stored, None).unwrap();
         assert!(covered(saved6));
-        assert!((unpack(saved6).unwrap().0 / live.theta[0][6] - 1.0).abs() < 2e-4);
+        assert!((unpack(saved6).unwrap().0 / live.theta_rads_per_v[0][6] - 1.0).abs() < 2e-4);
         assert_eq!(r(100 + 3, false, &stored, None), Ok(0), "nothing saved there");
         assert_eq!(r(169, false, &stored, None), Ok(1));
         assert_eq!(r(169, false, &Saved::NONE, None), Ok(0));
@@ -482,15 +482,15 @@ mod tests {
     #[test]
     fn half_word_code_spans_the_band_and_saturates() {
         let p = 60.0;
-        assert_eq!(half(CLAMP_LO * p, 0.0, p), 1, "band floor is code 1");
-        assert_eq!(half(CLAMP_HI * p, 0.0, p), 4095, "band ceiling is code 4095");
+        assert_eq!(half(CLAMP_LO_RATIO * p, 0.0, p), 1, "band floor is code 1");
+        assert_eq!(half(CLAMP_HI_RATIO * p, 0.0, p), 4095, "band ceiling is code 4095");
         assert_eq!(half(0.0, 0.0, p), 1, "below the band: code 1, never 0");
         assert_eq!(half(1e9, 1e9, p), 0xFFFF, "above the band and over count: 4095 and 15");
         assert_eq!(half(p, 1e9, p) >> 12, 15);
         assert_eq!(half(p, 0.0, p) >> 12, 0);
         let (lo, _) = unhalf(1, p).unwrap();
         let (hi, _) = unhalf(4095, p).unwrap();
-        assert!((lo / (CLAMP_LO * p) - 1.0).abs() < 1e-6 && (hi / (CLAMP_HI * p) - 1.0).abs() < 1e-6);
+        assert!((lo / (CLAMP_LO_RATIO * p) - 1.0).abs() < 1e-6 && (hi / (CLAMP_HI_RATIO * p) - 1.0).abs() < 1e-6);
     }
 
     #[test]
@@ -520,7 +520,7 @@ mod tests {
     fn a_saved_kf_of_zero_keeps_the_cards() {
         let mut a = learner();
         fly(&mut a, 0, 750, 1.05, 600);
-        let s = Saved { kf: 0.0, ..saved_of(&a) };
+        let s = Saved { kf_n_per_rads2: 0.0, ..saved_of(&a) };
         let mut b = learner();
         assert_eq!(start(&mut b, &s), Start::Saved(4));
         assert_eq!(b.kf_hat(), learner().kf_hat());
@@ -539,7 +539,7 @@ mod tests {
         let mut s = good;
         s.set_knot(2, 6, 0x3000);
         assert_eq!(status(&s, &p), 4);
-        assert_eq!(status(&Saved { kf: card_kf() * 1.2, ..good }, &p), 5);
+        assert_eq!(status(&Saved { kf_n_per_rads2: card_kf() * 1.2, ..good }, &p), 5);
     }
 
     #[test]
@@ -549,16 +549,16 @@ mod tests {
         let live = l.live_map();
         let (stored, _) = merge(&Saved::NONE, &live, l.prior(), KF);
         let r = |i| read(i, false, &stored, Some(&live));
-        assert_eq!(r(0), Ok(pack(live.theta[0][0], live.w[0][0])));
-        assert_eq!(r(67), Ok(pack(live.theta[3][16], live.w[3][16])));
-        assert_eq!(r(68), Ok(live.kf.to_bits() as i32));
+        assert_eq!(r(0), Ok(pack(live.theta_rads_per_v[0][0], live.w_count[0][0])));
+        assert_eq!(r(67), Ok(pack(live.theta_rads_per_v[3][16], live.w_count[3][16])));
+        assert_eq!(r(68), Ok(live.kf_n_per_rads2.to_bits() as i32));
         assert_eq!(r(69), Err(Refusal::Bad));
         assert_eq!(r(99), Err(Refusal::Bad));
         assert_eq!(r(100), Ok(saved_knot(&stored, l.prior(), 0, 0)));
         assert_eq!(r(100 + 3 * 17 + 6), Ok(saved_knot(&stored, l.prior(), 3, 6)));
         assert_ne!(r(100 + 3 * 17 + 6), Ok(0));
         assert_eq!(r(167), Ok(saved_knot(&stored, l.prior(), 3, 16)));
-        assert_eq!(r(168), Ok(stored.kf.to_bits() as i32));
+        assert_eq!(r(168), Ok(stored.kf_n_per_rads2.to_bits() as i32));
         assert_eq!(r(170), Err(Refusal::Bad));
         assert_eq!(r(199), Err(Refusal::Bad));
         assert_eq!(r(200), Ok(prior_knot(l.prior(), 0)));
@@ -574,7 +574,7 @@ mod tests {
         let mut fresh = learner();
         fly(&mut fresh, 0, 500, 0.95, 600);
         let live = fresh.live_map();
-        assert!(live.w[0][6] < W_COVERED);
+        assert!(live.w_count[0][6] < W_COVERED_COUNT);
         let (new, n) = merge(&stored, &live, fresh.prior(), KF);
         assert_eq!(n, 4);
         for m in 0..4 {

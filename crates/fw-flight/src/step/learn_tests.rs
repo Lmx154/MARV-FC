@@ -53,7 +53,7 @@ fn fly(variant: Variant) -> (Trace, TestFlight<'static>) {
             t += DT_US;
             let s = t as f32 * 1e-6;
             let mut nav = nav_at(-1.0 + 0.2 * libm::sinf(0.7 * s), ALTITUDE);
-            nav.velocity_ms[2] = 0.14 * libm::cosf(0.7 * s);
+            nav.velocity_mps[2] = 0.14 * libm::cosf(0.7 * s);
             nav.rates_rads = [0.02 * libm::sinf(1.3 * s), 0.015 * libm::cosf(1.1 * s), 0.01 * libm::sinf(0.9 * s)];
             cell.set(nav);
             let mut i = input(t, Some(report(t, arm, thr, sw)));
@@ -62,10 +62,10 @@ fn fly(variant: Variant) -> (Trace, TestFlight<'static>) {
                 (c > 0).then(|| (erpm_of(1.05 * prior.predict(m, c, 15.0)), t - 500))
             });
             i.pack_v = match variant {
-                Variant::Volts | Variant::Off | Variant::Saved => Some((15.0, t - 50_000)),
+                Variant::Volts | Variant::Off | Variant::Saved => Some(PackReading { pack_v: 15.0, t_us: t - 50_000 }),
                 Variant::Blank => None,
-                Variant::Aged(age) => Some((15.0, t.saturating_sub(age))),
-                Variant::At(v) => Some((v, t - 50_000)),
+                Variant::Aged(age) => Some(PackReading { pack_v: 15.0, t_us: t.saturating_sub(age) }),
+                Variant::At(v) => Some(PackReading { pack_v: v, t_us: t - 50_000 }),
             };
             let out = f.step(&i);
             f.learn(&i, &out);
@@ -90,7 +90,7 @@ fn fly(variant: Variant) -> (Trace, TestFlight<'static>) {
 fn saved_map() -> crate::learn_store::Saved {
     use crate::learn_store::{Saved, VERSION, card_hash, half};
     let prior = motor_learn::Prior::card();
-    let mut s = Saved { version: VERSION, card: card_hash(), kf: 0.0, ..Saved::NONE };
+    let mut s = Saved { version: VERSION, card: card_hash(), kf_n_per_rads2: 0.0, ..Saved::NONE };
     for m in 0..4 {
         for k in 2..9 {
             s.set_knot(m, k, half(1.08 * prior.0[k], 4000.0, prior.0[k]));
@@ -151,7 +151,7 @@ fn the_learner_uses_the_gate_command_and_counts_samples_only_on_new_erpm() {
             t += DT_US;
             let mut i = input(t, Some(report(t, arm, thr, Switch3::Low)));
             i.erpm = [Some((40_000, 1_000_000)); LINES];
-            i.pack_v = Some((15.0, t));
+            i.pack_v = Some(PackReading { pack_v: 15.0, t_us: t });
             let out = f.step(&i);
             f.learn(&i, &out);
         }
@@ -235,7 +235,7 @@ fn learn_msg_is_the_disarm_summary() {
 fn marks_over(collective: impl Fn(f32) -> f32, seconds: f32) -> (bool, bool) {
     let mut s = SureLifted::new();
     let mut lifted = false;
-    let threshold = EVER_AIRBORNE_G * MASS * GRAVITY_MSS;
+    let threshold = EVER_AIRBORNE_G * MASS * GRAVITY_MPS2;
     let steps = (seconds * 1e6 / DT_US as f32) as u32;
     for k in 0..steps {
         let c = collective(k as f32 * DT_US as f32 * 1e-6);
@@ -286,7 +286,7 @@ fn ground_after_arm(throttle: f32) -> (usize, [u32; 4]) {
             t += DT_US;
             let mut i = input(t, Some(report(t, arm, thr, Switch3::High)));
             i.erpm = core::array::from_fn(|m| (cmd[m] > 0).then(|| (erpm_of(prior.predict(m, cmd[m], 15.0)), t - 500)));
-            i.pack_v = Some((15.0, t - 50_000));
+            i.pack_v = Some(PackReading { pack_v: 15.0, t_us: t - 50_000 });
             if f.gate.armed() {
                 f.lifted = true;
             }

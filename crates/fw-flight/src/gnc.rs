@@ -17,8 +17,8 @@ pub struct Sensors {
 pub struct ExternalNavSample {
     pub t_us: u64,
     pub position_m: [f32; 3],
-    pub velocity_ms: [f32; 3],
-    pub attitude: [f32; 4],
+    pub velocity_mps: [f32; 3],
+    pub attitude_quat: [f32; 4],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -58,8 +58,8 @@ impl Valid {
 pub struct NavSigma {
     pub tilt_rad: f32,
     pub heading_rad: f32,
-    pub velocity_ne_ms: f32,
-    pub velocity_d_ms: f32,
+    pub velocity_ne_mps: f32,
+    pub velocity_d_mps: f32,
     pub position_ne_m: f32,
     pub position_d_m: f32,
 }
@@ -67,9 +67,9 @@ pub struct NavSigma {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NavState {
     pub t_us: u64,
-    pub attitude: [f32; 4],
+    pub attitude_quat: [f32; 4],
     pub rates_rads: [f32; 3],
-    pub velocity_ms: [f32; 3],
+    pub velocity_mps: [f32; 3],
     pub position_m: [f32; 3],
     pub valid: Valid,
     pub sigma: Option<NavSigma>,
@@ -117,23 +117,23 @@ pub enum Setpoint {
         thrust_n: f32,
     },
     Attitude {
-        attitude: [f32; 4],
+        attitude_quat: [f32; 4],
         heading_rate_rads: f32,
         thrust_n: f32,
     },
     Altitude {
-        attitude: [f32; 4],
+        attitude_quat: [f32; 4],
         heading_rate_rads: f32,
         down_m: f32,
-        velocity_d_ms: f32,
+        velocity_d_mps: f32,
     },
     Position {
         position_m: [f32; 3],
-        velocity_ms: [f32; 3],
+        velocity_mps: [f32; 3],
         heading_rad: f32,
         heading_rate_rads: f32,
-        accel_d_mss: f32,
-        accel_ne_mss: [f32; 2],
+        accel_d_mps2: f32,
+        accel_ne_mps2: [f32; 2],
     },
     Waypoint {
         position_m: [f32; 3],
@@ -264,7 +264,7 @@ mod tests {
                 imu1: ImuSample {
                     reading: ImuReading {
                         gyro_rads: [0.3 * t, -0.2, 0.1],
-                        accel_ms2: [1.0 + 0.5 * t, -0.7, -9.7],
+                        accel_mps2: [1.0 + 0.5 * t, -0.7, -9.7],
                         temperature_c: 0.0,
                     },
                     t_us: i * 1_250,
@@ -305,23 +305,23 @@ mod tests {
             thrust_n: 0.0,
         };
         let attitude = Setpoint::Attitude {
-            attitude: q,
+            attitude_quat: q,
             heading_rate_rads: 0.0,
             thrust_n: 0.0,
         };
         let altitude = Setpoint::Altitude {
-            attitude: q,
+            attitude_quat: q,
             heading_rate_rads: 0.0,
             down_m: 0.0,
-            velocity_d_ms: 0.0,
+            velocity_d_mps: 0.0,
         };
         let position = Setpoint::Position {
             position_m: v,
-            velocity_ms: v,
+            velocity_mps: v,
             heading_rad: 0.0,
             heading_rate_rads: 0.0,
-            accel_d_mss: 0.0,
-            accel_ne_mss: [0.0; 2],
+            accel_d_mps2: 0.0,
+            accel_ne_mps2: [0.0; 2],
         };
         let waypoint = Setpoint::Waypoint {
             position_m: v,
@@ -364,7 +364,7 @@ mod tests {
                 imu1: ImuSample {
                     reading: ImuReading {
                         gyro_rads: [0.0; 3],
-                        accel_ms2: [0.0, 0.0, -9.8],
+                        accel_mps2: [0.0, 0.0, -9.8],
                         temperature_c: 0.0,
                     },
                     t_us: i * 1_250,

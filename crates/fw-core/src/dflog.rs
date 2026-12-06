@@ -400,7 +400,7 @@ pub struct Gps {
     pub lat_e7: i32,
     pub lng_e7: i32,
     pub alt_cm: i32,
-    pub speed_m_s: f32,
+    pub speed_mps: f32,
     pub course_deg: f32,
 }
 
@@ -418,7 +418,7 @@ pub fn encode_gps(out: &mut [u8], time_us: u64, g: &Gps) -> usize {
     w.i32(g.lat_e7);
     w.i32(g.lng_e7);
     w.i32(g.alt_cm);
-    w.f32(g.speed_m_s);
+    w.f32(g.speed_mps);
     w.f32(g.course_deg);
     w.pos
 }
@@ -1286,7 +1286,7 @@ mod tests {
             lat_e7: 0x0102_0304,
             lng_e7: -1,
             alt_cm: 123_456,
-            speed_m_s: 1.0,
+            speed_mps: 1.0,
             course_deg: 2.0,
         };
         let mut b = [0u8; 42];

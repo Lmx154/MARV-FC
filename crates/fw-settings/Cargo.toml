@@ -27,6 +27,7 @@ sam-m10q = { git = "https://github.com/Lmx154/sam-m10q.git", rev = "d9f6c8858118
 
 [package.metadata.marv]
 comment-free = true
+unit-names = true
 forbidden-deps = ["embassy-time", "embassy-sync", "embassy-rp", "defmt"]
 
 [lints]

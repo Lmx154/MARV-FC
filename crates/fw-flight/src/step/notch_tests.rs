@@ -19,10 +19,10 @@ fn armed_step(
 ) -> StepOut {
     let rc = RcSample {
         sticks: Sticks {
-            roll: sticks[0],
-            pitch: sticks[1],
-            throttle: if f.gate.armed() { 0.5 } else { 0.0 },
-            yaw: 0.0,
+            roll_norm: sticks[0],
+            pitch_norm: sticks[1],
+            throttle_norm: if f.gate.armed() { 0.5 } else { 0.0 },
+            yaw_norm: 0.0,
         },
         arm,
         switch6: Switch3::Low,

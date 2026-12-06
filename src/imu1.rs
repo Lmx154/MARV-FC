@@ -169,7 +169,7 @@ impl ImuAdapter for Icm45686Adapter {
         );
         Ok(ImuReading {
             gyro_rads,
-            accel_ms2,
+            accel_mps2: accel_ms2,
             temperature_c: sample.temperature_c(),
         })
     }
