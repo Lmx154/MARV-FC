@@ -236,6 +236,7 @@ block-device-driver = { git = "https://github.com/MabezDev/embedded-fatfs", rev 
 [workspace.lints.clippy]
 allow_attributes_without_reason = "deny"
 disallowed_methods = "deny"
+disallowed_macros = "deny"
 
 [lints]
 workspace = true

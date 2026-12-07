@@ -73,8 +73,11 @@ interrupt-save gate).
   locked             tools/locked.py --root on a temporary copy of crates/fw-flight/flight-critical.lock and src/flight_critical/ with one
                      byte of src/flight_critical/estimation/mahony.rs changed: exits 1 with a FAIL line naming that file; the
                      unchanged copy exits 0; the real tree still exits 0
-  lint-contracts    cargo clippy --release --example lint_negative exits 101 naming allow_attributes_without_reason and
-                     disallowed_methods (a suppression without a reason, a flash erase and program outside the guard)
+  lint-contracts    cargo clippy --release --example lint_negative exits 101 naming allow_attributes_without_reason,
+                     disallowed_methods and disallowed_macros (a suppression without a reason, a flash erase and program
+                     outside the guard, a defmt::todo!), and reports one unfulfilled expectation: the #[expect] on a function
+                     holding a defmt::unimplemented!, which this clippy does not honour for a defmt macro; that is why
+                     defmt::panic! and defmt::unwrap! are not in clippy.toml, and the control fails when it changes
   then (also on failure) the default ELF is built again, so the release ELF is never left a negative-control build
 Nothing is flashed. Exit 0 only if every step gave the required result.
 USAGE
@@ -360,12 +363,14 @@ if [ "$negative" -eq 1 ] && [ -z "$selector" ]; then
     cargo clippy --release --example lint_negative -- -D warnings >"$work/check-lint-contracts.log" 2>&1
     status=$?
     named=0
-    for lint in allow-attributes-without-reason disallowed-methods; do
+    for lint in allow-attributes-without-reason disallowed-methods disallowed-macros; do
         grep -q "requested on the command line with \`-D clippy::$lint\`" "$work/check-lint-contracts.log" || named=1
     done
     grep -E '^error: (`allow` attribute without|use of a disallowed)' "$work/check-lint-contracts.log"
-    echo "negative lint-contracts: clippy on examples/lint_negative.rs exit $status (101 required), names allow_attributes_without_reason and disallowed_methods: $([ "$named" -eq 0 ] && echo yes || echo no)"
+    ignored="$(grep -c '^error: this lint expectation is unfulfilled' "$work/check-lint-contracts.log")"
+    echo "negative lint-contracts: clippy on examples/lint_negative.rs exit $status (101 required), names allow_attributes_without_reason, disallowed_methods and disallowed_macros: $([ "$named" -eq 0 ] && echo yes || echo no); the #[expect] on a function that clippy does not honour for a defmt macro: $ignored unfulfilled (1 required)"
     { [ "$status" -eq 101 ] && [ "$named" -eq 0 ]; } || fail "negative control lint-contracts passed clippy"
+    [ "$ignored" -eq 1 ] || fail "negative control lint-contracts: clippy now honours #[expect(clippy::disallowed_macros)] on a function for a defmt macro, so defmt::panic! and defmt::unwrap! can be banned in clippy.toml with an #[expect] at each use"
 fi
 restore_default || fail "restore build"
 echo "check: all steps passed"
