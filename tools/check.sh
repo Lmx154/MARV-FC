@@ -27,7 +27,11 @@ Every gate that needs no hardware, stopping at the first failing step:
   4. host-test    cargo host-test -p fw-core -p fw-flight -p fw-settings; then cargo host-test -p fw-flight --features restart-bench
   5. deps         tools/deps.py: each crate's [package.metadata.marv] forbidden-deps, against cargo tree (no ELF needed)
   6. build        cargo clean --release -p marv-v2-firmware, then cargo build --release (no features)
-  7. gates        tools/gates.sh on that ELF (the gates tools/run.sh applies before flashing)
+  7. gates        tools/gates.sh on that ELF (the gates tools/run.sh applies before flashing); in the full run then
+                  tools/review.py, a review list against main, not a gate: which of crates/fw-flight/flight-critical.lock,
+                  tools/mem-budget.toml, tools/cores.toml and tools/safety.toml changed, and which tests of main have a changed
+                  body or are gone (by package and fn name, the body compared as tokens without comments; `names only` when
+                  identifiers alone differ, `renamed` when the same body stands under another name); it fails only on a tool error
 fast: only steps 0 to 3 and 5 (no test, no ELF, no gate), not with --negative, and its last line says so.
 res: only steps 6 and 7, step 7 tools/res.sh (stack fit, SRAM budget); arch: only steps 5 to 7, step 7 tools/arch.sh
 (check-ram-code with its timer-queue, interrupt-ownership, logging, critical-section and panic-path checks, place --check, the S4
@@ -73,6 +77,11 @@ interrupt-save gate).
   locked             tools/locked.py --root on a temporary copy of crates/fw-flight/flight-critical.lock and src/flight_critical/ with one
                      byte of src/flight_critical/estimation/mahony.rs changed: exits 1 with a FAIL line naming that file; the
                      unchanged copy exits 0; the real tree still exits 0
+  review             tools/review.py --files on two temporary files: a test whose assertion changed, a test removed, a test with one
+                     constant renamed, a test with a new name, and, next to them, a test only reformatted, a test moved unchanged
+                     into a mod, a test that lost a comment and a test added only in the new file: exits 0 with one `REVIEW test
+                     changed:`, one `gone:`, one `changed, names only:` and one `renamed:` line naming the first four, and no line
+                     for the other four
   lint-contracts    cargo clippy --release --example lint_negative exits 101 naming allow_attributes_without_reason,
                      disallowed_methods and disallowed_macros (a suppression without a reason, a flash erase and program
                      outside the guard, a defmt::todo!), and reports one unfulfilled expectation: the #[expect] on a function
@@ -212,6 +221,10 @@ work="$(mktemp -d)"
 gates="tools/${selector:-gates}.sh"
 log="$work/check-${selector:-gates}.log"
 "$gates" "$elf" "$log" "" || fail "${selector:+$selector }gates"
+if [ -z "$selector" ]; then
+    echo "== review list (against main, not a gate)"
+    python3 tools/review.py || fail "review"
+fi
 
 if [ "$negative" -eq 1 ] && [ "$selector" != arch ]; then
     echo "== negative control: budget-over"
@@ -359,6 +372,19 @@ if [ "$negative" -eq 1 ] && [ -z "$selector" ]; then
     tree=$?
     echo "negative locked: locked.py --root on an unchanged copy exit $clean (0 required); with one byte appended to $victim exit $status (1 required), FAIL lines $failing (1 required), naming the file $named (1 required); the real tree still matches: exit $tree (0 required)"
     { [ "$clean" -eq 0 ] && [ "$status" -eq 1 ] && [ "$failing" -eq 1 ] && [ "$named" -eq 1 ] && [ "$tree" -eq 0 ]; } || fail "negative control locked"
+    echo "== negative control: review"
+    printf '#[test]\nfn edited() {\n    assert_eq!(1, 1);\n}\n#[test]\nfn removed() {\n    assert!(true);\n}\n#[test]\nfn reformatted() {\n    let a = 1; assert_eq!(a, 1);\n}\n#[test]\nfn moved() {\n    assert_eq!(2, 2);\n}\n#[test]\nfn other_name() {\n    assert_eq!(LIMIT, 3);\n}\n#[test]\nfn old_name() {\n    assert_eq!(4, 4);\n}\n#[test]\nfn commented() {\n    // a comment\n    assert_eq!(5, 5);\n}\n' >"$work/review-old.rs"
+    printf '#[test]\nfn edited() {\n    assert_eq!(1, 2);\n}\n#[test]\nfn reformatted() {\n    let a   =\n        1;\n    assert_eq!(\n        a,\n        1\n    );\n}\nmod inner {\n    #[test]\n    fn moved() {\n        assert_eq!(2, 2);\n    }\n}\n#[test]\nfn added() {\n    assert_eq!(6, 6);\n}\n#[test]\nfn other_name() {\n    assert_eq!(LIMIT_M, 3);\n}\n#[test]\nfn new_name() {\n    assert_eq!(4, 4);\n}\n#[test]\nfn commented() {\n    assert_eq!(5, 5);\n}\n' >"$work/review-new.rs"
+    python3 tools/review.py --files "$work/review-old.rs" "$work/review-new.rs" >"$work/check-review.log" 2>&1
+    status=$?
+    cat "$work/check-review.log"
+    changed="$(grep -c '^REVIEW test changed: p edited | ' "$work/check-review.log")"
+    gone="$(grep -c '^REVIEW test gone: p removed | ' "$work/check-review.log")"
+    names="$(grep -c '^REVIEW test changed, names only: p other_name | ' "$work/check-review.log")"
+    renamed="$(grep -c '^REVIEW test renamed: p old_name | ' "$work/check-review.log")"
+    listed="$(grep -c '^REVIEW test ' "$work/check-review.log")"
+    echo "negative review: review.py --files exit $status (0 required), changed line naming the edited test $changed, gone line naming the removed test $gone, names-only line naming the test with a renamed constant $names, renamed line naming the test with a new name $renamed (1 each required), REVIEW test lines $listed (4 required)"
+    { [ "$status" -eq 0 ] && [ "$changed" -eq 1 ] && [ "$gone" -eq 1 ] && [ "$names" -eq 1 ] && [ "$renamed" -eq 1 ] && [ "$listed" -eq 4 ]; } || fail "negative control review"
     echo "== negative control: lint-contracts"
     cargo clippy --release --example lint_negative -- -D warnings >"$work/check-lint-contracts.log" 2>&1
     status=$?
