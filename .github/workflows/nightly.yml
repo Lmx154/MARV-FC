@@ -19,3 +19,25 @@ jobs:
           cargo install cargo-hack --locked --version 0.6.47
       - name: every feature of the board image builds alone
         run: cargo hack check --each-feature --release --exclude-features inject-imu1,inject-imu2
+  mutants:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: dev
+          fetch-depth: 0
+      - name: toolchain
+        run: |
+          rustup toolchain install
+          cargo install cargo-mutants --locked --version 27.1.0
+      - name: diff against main
+        run: git diff origin/main...HEAD > "$RUNNER_TEMP/main.diff"
+      - name: mutants of what changed against main, flight-critical lock off
+        run: FW_FLIGHT_LOCK_OFF=1 cargo mutants --workspace --in-diff "$RUNNER_TEMP/main.diff"
+      - name: mutants.out
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mutants-out
+          path: mutants.out

@@ -16,10 +16,16 @@
 # at most 2 KiB; memory-ram-rodata.x the archive set of the closures); with them, that check is skipped. tools/stack-chain.py --gate must pass on every build (core 1's computed
 # chain + 2 KiB within its stack; core 0's computed chain at most memory.x's floor). tools/mem-ledger.py prints the SRAM
 # ledger; the default build (no FEATURES) must also keep tools/mem-budget.toml. Any failure flashes nothing (exit 3).
+# With FW_FLIGHT_LOCK_OFF set (the flight-critical lock off, for cargo-mutants) nothing is built or flashed (exit 3).
 set -u
 tmo="${1:-120}"
 bin=marv-v2-firmware
 cd "$(dirname "$0")/.." || exit 1
+
+if [ -n "${FW_FLIGHT_LOCK_OFF:-}" ]; then
+    echo "run: FW_FLIGHT_LOCK_OFF is set, the flight-critical lock is off for such a build: nothing is built or flashed" >&2
+    exit 3
+fi
 
 # build.rs writes the link map to one path for every feature set, and a cached build would not link again and leave
 # another build's map there: the package is relinked each time, so tools/place.py --check reads this build's map.

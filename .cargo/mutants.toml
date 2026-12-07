@@ -1,0 +1,5 @@
+# Mutation testing of the host-tested crates (fw-settings, fw-flight, fw-core).
+# The default build target is the board, so every cargo call carries the host target.
+additional_cargo_args = ["--target", "x86_64-unknown-linux-gnu"]
+# The board binary (root src/) and examples/ have no host tests.
+exclude_globs = ["src/**", "examples/**"]

@@ -27,6 +27,11 @@ fn walk(dir: &Path, root: &Path, found: &mut Vec<String>) {
 fn main() {
     let dir = env::var("CARGO_MANIFEST_DIR").unwrap();
     let root = Path::new(&dir);
+    println!("cargo:rerun-if-env-changed=FW_FLIGHT_LOCK_OFF");
+    if env::var("FW_FLIGHT_LOCK_OFF").is_ok_and(|v| !v.is_empty()) {
+        println!("cargo:warning=the flight-critical lock is off for this build (FW_FLIGHT_LOCK_OFF): the build proves nothing about the locked files; tools/check.sh and tools/run.sh refuse to run with the variable set");
+        return;
+    }
     let lock = root.join("flight-critical.lock");
     println!("cargo:rerun-if-changed={}", lock.display());
     let text = fs::read_to_string(&lock).unwrap_or_default();
