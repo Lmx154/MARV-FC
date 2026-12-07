@@ -1,0 +1,21 @@
+name: nightly
+on:
+  schedule:
+    - cron: "17 7 * * *"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  features:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: dev
+      - name: toolchain
+        run: |
+          rustup toolchain install
+          cargo install cargo-hack --locked --version 0.6.47
+      - name: every feature of the board image builds alone
+        run: cargo hack check --each-feature --release --exclude-features inject-imu1,inject-imu2
