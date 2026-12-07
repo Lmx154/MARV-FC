@@ -263,7 +263,7 @@ mod tests {
     }
 
     const RECORD_BYTES: usize = 33;
-    const GROUND_RUN: &[u8] = include_bytes!("../testdata/ground-run-20261120.bin");
+    const GROUND_RUN: &[u8] = include_bytes!("../../../testdata/ground-run-20261120.bin");
 
     #[test]
     fn tilt_holds_on_the_ground_with_the_motors_running() {

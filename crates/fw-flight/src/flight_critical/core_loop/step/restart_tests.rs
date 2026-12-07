@@ -308,7 +308,7 @@ fn a_receiver_report_with_the_mission_switch_on_is_refused() {
 fn raw_346(switch6: Switch3, settle_off: bool) -> (StepOut, Vec<(u64, FallNote)>, Rig, u64) {
     const STOP_T: u64 = 621_167_991;
     const EDGE_T: u64 = 621_797_555;
-    let rows: Vec<(u64, [f32; 3])> = include_str!("../../testdata/log346_imu1.csv")
+    let rows: Vec<(u64, [f32; 3])> = include_str!("../../../../testdata/log346_imu1.csv")
         .lines()
         .filter(|l| !l.starts_with('#'))
         .map(|l| {

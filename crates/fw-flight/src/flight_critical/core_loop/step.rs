@@ -3028,40 +3028,53 @@ mod tests {
 }
 
 #[cfg(test)]
+#[path = "step/althold_tests.rs"]
 mod althold_tests;
 
 #[cfg(test)]
+#[path = "step/position_tests.rs"]
 mod position_tests;
 
 #[cfg(test)]
+#[path = "step/notch_tests.rs"]
 mod notch_tests;
 
 #[cfg(test)]
+#[path = "step/gain_tests.rs"]
 mod gain_tests;
 
 #[cfg(test)]
+#[path = "step/handsoff_tests.rs"]
 mod handsoff_tests;
 
 #[cfg(test)]
+#[path = "step/crash_tests.rs"]
 mod crash_tests;
 
 #[cfg(test)]
+#[path = "step/n14_tests.rs"]
 mod n14_tests;
 
 #[cfg(test)]
+#[path = "step/station_tests.rs"]
 mod station_tests;
 
 #[cfg(test)]
+#[path = "step/auto_tests.rs"]
 mod auto_tests;
 
 #[cfg(test)]
+#[path = "step/batt_tests.rs"]
 mod batt_tests;
 
 #[cfg(test)]
+#[path = "step/descent_tests.rs"]
 mod descent_tests;
 
 #[cfg(test)]
+#[path = "step/restart_tests.rs"]
 mod restart_tests;
 
 #[cfg(test)]
+#[path = "step/learn_tests.rs"]
 mod learn_tests;

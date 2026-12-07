@@ -19,15 +19,23 @@ use core::pin::pin;
 use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use fw_core::xcore::Kick;
 
+#[path = "flight_critical/control/alloc.rs"]
 pub mod alloc;
 pub mod esc;
+#[path = "flight_critical/modes/gate.rs"]
 pub mod gate;
+#[path = "flight_critical/control/gnc.rs"]
 pub mod gnc;
 pub mod imu;
+#[path = "flight_critical/estimation/mahony.rs"]
 pub mod mahony;
+#[path = "flight_critical/control/pid.rs"]
 pub mod pid;
+#[path = "flight_critical/estimation/quat.rs"]
 mod quat;
+#[path = "flight_critical/core_loop/step.rs"]
 pub mod step;
+#[path = "flight_critical/control/tuning.rs"]
 pub mod tuning;
 
 pub async fn liveness(kick: &Kick, ping: &AtomicU32, pong: &AtomicU32) -> ! {
@@ -94,12 +102,19 @@ mod tests {
     }
 }
 
+#[path = "flight_critical/estimation/eskf_n0.rs"]
 pub mod eskf_n0;
+#[path = "flight_critical/estimation/mahony_baro.rs"]
 pub mod mahony_baro;
+#[path = "flight_critical/estimation/eskf.rs"]
 pub mod eskf;
+#[path = "flight_critical/estimation/eskf_out.rs"]
 pub mod eskf_out;
+#[path = "flight_critical/control/notch.rs"]
 pub mod notch;
+#[path = "flight_critical/modes/guidance.rs"]
 pub mod guidance;
+#[path = "flight_critical/modes/hands_off.rs"]
 pub mod hands_off;
 pub mod station;
 pub mod motor_learn;

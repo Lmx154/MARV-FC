@@ -16,7 +16,9 @@ Every gate that needs no hardware, stopping at the first failing step:
                   alias of a float included) ends in a unit suffix of tools/units.toml, no pub fn returns a tuple holding a
                   float, no float parameter of a pub fn and no float field of a tuple struct or enum variant of a pub type
                   is unnamed, no macro_rules! body and no item-level macro invocation mentions a float, and no float field,
-                  const, static, fn result, parameter or typed let ends in _ms, _mss or _ms2
+                  const, static, fn result, parameter or typed let ends in _ms, _mss or _ms2; then tools/locked.py: every file
+                  of crates/fw-flight/src/flight_critical/ has the hash recorded in crates/fw-flight/flight-critical.lock, no
+                  listed file is missing and no .rs file of the folder is unlisted
   2. host-clippy  cargo host-clippy -p fw-core -p fw-flight -p fw-settings -- -D warnings
   3. firmware-clippy  cargo clippy --release --bin marv-v2-firmware -- -D warnings; then the examples that must not compile,
                   each failing cargo check --release --example with its error: motor_command_negative E0451 (a motor
@@ -66,6 +68,9 @@ interrupt-save gate).
                      a u32 trait const, a generic bounded by a trait with an Into<u32> supertrait and `use core::primitive::u32
                      as Count`: exits 1 with a FAIL line for each of the first nineteen and none for the others;
                      a file with a syntax error exits 2; --vocabulary a file with an empty meaning exits 2
+  locked             tools/locked.py --root on a temporary copy of crates/fw-flight/flight-critical.lock and src/flight_critical/ with one
+                     byte of src/flight_critical/estimation/mahony.rs changed: exits 1 with a FAIL line naming that file; the
+                     unchanged copy exits 0; the real tree still exits 0
   lint-contracts    cargo clippy --release --example lint_negative exits 101 naming allow_attributes_without_reason and
                      disallowed_methods (a suppression without a reason, a flash erase and program outside the guard)
   then (also on failure) the default ELF is built again, so the release ELF is never left a negative-control build
@@ -159,6 +164,7 @@ if [ -z "$selector" ]; then
     echo "== step 1: comments"
     python3 tools/comments.py || fail "comments"
     python3 tools/units.py || fail "comments: units"
+    python3 tools/locked.py || fail "comments: locked"
     echo "== step 2: host-clippy"
     cargo host-clippy -p fw-core -p fw-flight -p fw-settings -- -D warnings || fail "host-clippy"
     echo "== step 3: firmware-clippy"
@@ -320,6 +326,23 @@ if [ "$negative" -eq 1 ] && [ -z "$selector" ]; then
     vocabulary=$?
     echo "negative units: units.py --file exit $status (1 required), FAIL lines $failing (19 required), naming the field without a suffix $no_suffix, the float _ms $forbidden, the pub fn without a suffix $fn_no_suffix, the float parameter _ms $param_forbidden, the pub fn's parameter without a suffix $param_no_suffix and the pub fn returning a tuple $fn_tuple, a destructured parameter without a suffix $destructured, a wildcard parameter $wildcard, a parameter typed by an alias of a float $alias_param, a fn returning an alias of a float tuple $alias_tuple, a generic parameter bounded by Into<f32> $generic, a macro_rules! body with a float $macro_body, an item-level macro invocation with a float $macro_call, a tuple struct field $tuple_field, an enum tuple variant field $variant, a trait const $trait_const a trait method returning a float through an associated type $assoc_type, a generic bounded by a trait with an Into<f32> supertrait $super_bound and a parameter typed by a use-rename of f32 $use_rename (1 each required); a syntax error: exit $broken (2 required); an empty meaning: exit $vocabulary (2 required)"
     { [ "$status" -eq 1 ] && [ "$failing" -eq 19 ] && [ "$no_suffix" -eq 1 ] && [ "$forbidden" -eq 1 ] && [ "$fn_no_suffix" -eq 1 ] && [ "$param_forbidden" -eq 1 ] && [ "$param_no_suffix" -eq 1 ] && [ "$fn_tuple" -eq 1 ] && [ "$destructured" -eq 1 ] && [ "$wildcard" -eq 1 ] && [ "$alias_param" -eq 1 ] && [ "$alias_tuple" -eq 1 ] && [ "$generic" -eq 1 ] && [ "$macro_body" -eq 1 ] && [ "$macro_call" -eq 1 ] && [ "$tuple_field" -eq 1 ] && [ "$variant" -eq 1 ] && [ "$trait_const" -eq 1 ] && [ "$assoc_type" -eq 1 ] && [ "$super_bound" -eq 1 ] && [ "$use_rename" -eq 1 ] && [ "$broken" -eq 2 ] && [ "$vocabulary" -eq 2 ]; } || fail "negative control units"
+    echo "== negative control: locked"
+    victim=src/flight_critical/estimation/mahony.rs
+    mkdir -p "$work/locked/crates/fw-flight/src"
+    cp crates/fw-flight/flight-critical.lock "$work/locked/crates/fw-flight/"
+    cp -R crates/fw-flight/src/flight_critical "$work/locked/crates/fw-flight/src/"
+    python3 tools/locked.py --root "$work/locked" >"$work/check-locked-clean.log" 2>&1
+    clean=$?
+    printf ' ' >>"$work/locked/crates/fw-flight/$victim"
+    python3 tools/locked.py --root "$work/locked" >"$work/check-locked.log" 2>&1
+    status=$?
+    grep '^FAIL locked: ' "$work/check-locked.log"
+    failing="$(grep -c '^FAIL locked: ' "$work/check-locked.log")"
+    named="$(grep -c "^FAIL locked: $victim | " "$work/check-locked.log")"
+    python3 tools/locked.py >/dev/null 2>&1
+    tree=$?
+    echo "negative locked: locked.py --root on an unchanged copy exit $clean (0 required); with one byte appended to $victim exit $status (1 required), FAIL lines $failing (1 required), naming the file $named (1 required); the real tree still matches: exit $tree (0 required)"
+    { [ "$clean" -eq 0 ] && [ "$status" -eq 1 ] && [ "$failing" -eq 1 ] && [ "$named" -eq 1 ] && [ "$tree" -eq 0 ]; } || fail "negative control locked"
     echo "== negative control: lint-contracts"
     cargo clippy --release --example lint_negative -- -D warnings >"$work/check-lint-contracts.log" 2>&1
     status=$?

@@ -34,6 +34,12 @@
 # I5, 2026-11-29, 282b3cb + I5 (default ELF sha256 ca7acc3b26018e8d): R3'-b measured (feature lock-timing, docs/resources.md):
 # fw_settings stays in SRAM (9 355 B in rodata_core0), so no max changed; unallocated 25 420 B.
 #
+# I6, 2026-12-06, 6bd8650 + flight_critical (default ELF sha256 b175345e6142df0b): the estimator, controller, flight-mode and
+# core-loop sources moved under crates/fw-flight/src/flight_critical/ (locked at build time by crates/fw-flight/build.rs). No
+# code changed (code_core1 197 878 B, as at 6bd8650); rodata_core1 12 137 B (11 971 B at 6bd8650, +166 B: the source paths the
+# closure's constants carry are longer, and the figure counts extents up to the next symbol), so rodata_core1 is set again by
+# the rule above from that ELF; the other classes unchanged.
+#
 # `unallocated` is the core-0 stack region (_stack_start - _stack_end) minus `stack_required`, the figure the link
 # ASSERT in memory.x enforces (the 26 204 B floor, kept at or above the static chains, + 2 048 B margin). It must stay
 # at or above `reserve_min`; 25 332 B today (25 700 B at I3, 16 996 B at I2, 21 092 B at I1, 3 684 B before I1).
@@ -58,7 +64,7 @@ max = 336   # 80 + 256 (I2; 86 at I1)
 
 [class.rodata_core1]
 # constants core 1 reads (must stay in SRAM)
-max = 12114   # 11858 + 256 (I3; 12086 before)
+max = 12393   # 12137 + 256 (I6; 12114 at I3)
 
 [class.rodata_core0]
 # constants only core 0 reads that stay in SRAM: those of the archives in memory-ram-rodata.x (fw_settings 9 355 B among them)

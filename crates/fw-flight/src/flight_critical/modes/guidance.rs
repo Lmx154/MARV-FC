@@ -349,4 +349,5 @@ impl LegGuidance {
 }
 
 #[cfg(test)]
+#[path = "guidance/leg_tests.rs"]
 mod leg_tests;

@@ -413,7 +413,7 @@ mod tests {
     }
 
     const RECORD_BYTES: usize = 33;
-    const GROUND_RUN: &[u8] = include_bytes!("../testdata/ground-run-20261120.bin");
+    const GROUND_RUN: &[u8] = include_bytes!("../../../testdata/ground-run-20261120.bin");
 
     #[test]
     fn a1_attitude_rates_and_flags_are_mahonys_bit_for_bit() {
