@@ -27,9 +27,13 @@ The drivers the firmware uses are pinned by commit in `Cargo.toml`.
 ## Check
 
 ```
+tools/check.sh fast
 tools/check.sh --negative
 tools/check.sh --help
 ```
+
+`fast` takes about 15 s and runs no test, builds no ELF and applies no gate. `--negative` is the whole check and takes
+about 3 minutes, 77 s of it the host tests (both measured 2026-12-07 on 16 cores with a warm build folder).
 
 ## Licence
 

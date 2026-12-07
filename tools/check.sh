@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.." || exit 1
 
 usage() {
     cat <<'USAGE'
-Usage: tools/check.sh [res|arch] [--negative]
+Usage: tools/check.sh [fast|res|arch] [--negative]
        tools/check.sh query <name> [--refs] [-n N]   tools/query.py on the release ELF already built (no build)
 Every gate that needs no hardware, stopping at the first failing step:
   0. docs         README.md is the only tracked Markdown, at most 60 lines, and links only to tracked files
@@ -27,6 +27,7 @@ Every gate that needs no hardware, stopping at the first failing step:
   5. deps         tools/deps.py: each crate's [package.metadata.marv] forbidden-deps, against cargo tree (no ELF needed)
   6. build        cargo clean --release -p marv-v2-firmware, then cargo build --release (no features)
   7. gates        tools/gates.sh on that ELF (the gates tools/run.sh applies before flashing)
+fast: only steps 0 to 3 and 5 (no test, no ELF, no gate), not with --negative, and its last line says so.
 res: only steps 6 and 7, step 7 tools/res.sh (stack fit, SRAM budget); arch: only steps 5 to 7, step 7 tools/arch.sh
 (check-ram-code with its timer-queue, interrupt-ownership, logging, critical-section and panic-path checks, place --check, the S4
 interrupt-save gate).
@@ -95,12 +96,16 @@ if [ "${1:-}" = query ]; then
 fi
 for arg in "$@"; do
     case "$arg" in
-        res|arch) [ -z "$selector" ] || { usage >&2; exit 2; }; selector="$arg" ;;
+        fast|res|arch) [ -z "$selector" ] || { usage >&2; exit 2; }; selector="$arg" ;;
         --negative) negative=1 ;;
         -h|--help) usage; exit 0 ;;
         *) usage >&2; exit 2 ;;
     esac
 done
+if [ "$selector" = fast ] && [ "$negative" -eq 1 ]; then
+    usage >&2
+    exit 2
+fi
 
 build() {
     cargo clean --release -p "$bin" -q || return $?
@@ -152,7 +157,7 @@ negative_res() {
     { [ "$status" -eq 1 ] && [ "$named" -eq 0 ]; } || fail "negative control $name passed its tool"
 }
 
-if [ -z "$selector" ]; then
+if [ -z "$selector" ] || [ "$selector" = fast ]; then
     echo "== step 0: docs"
     tracked_markdown="$(git ls-files '*.md')"
     [ "$tracked_markdown" = "README.md" ] || fail "docs: tracked Markdown other than README.md: $(echo $tracked_markdown)"
@@ -181,13 +186,19 @@ if [ -z "$selector" ]; then
         rm -f "$compile_log"
         { [ "$status" -eq 101 ] && [ "$errors" -eq 1 ] && [ "$named" -eq 1 ]; } || fail "firmware-clippy: examples/$example.rs must fail to compile with $code alone"
     done
-    echo "== step 4: host-test"
-    cargo host-test -p fw-core -p fw-flight -p fw-settings || fail "host-test"
-    cargo host-test -p fw-flight --features restart-bench || fail "host-test restart-bench"
+    if [ "$selector" != fast ]; then
+        echo "== step 4: host-test"
+        cargo host-test -p fw-core -p fw-flight -p fw-settings || fail "host-test"
+        cargo host-test -p fw-flight --features restart-bench || fail "host-test restart-bench"
+    fi
 fi
 if [ "$selector" != res ]; then
     echo "== step 5: deps"
     python3 tools/deps.py || fail "deps"
+fi
+if [ "$selector" = fast ]; then
+    echo "check: fast steps passed (0 to 3 and 5): no test was run, no ELF was built and no gate was applied"
+    exit 0
 fi
 echo "== step 6: build (no features)"
 build "" || fail "build"
