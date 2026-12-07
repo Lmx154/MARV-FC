@@ -8,7 +8,8 @@ usage() {
 Usage: tools/check.sh [fast|res|arch] [--negative]
        tools/check.sh query <name> [--refs] [-n N]   tools/query.py on the release ELF already built (no build)
 Every gate that needs no hardware, stopping at the first failing step:
-  0. docs         README.md is the only tracked Markdown, at most 60 lines, and links only to tracked files
+  0. docs         CLAUDE.md and README.md are the only tracked Markdown; CLAUDE.md is the one line @README.md; README.md
+                  has at most 60 lines and links only to tracked files
   1. comments     tools/comments.py: no comment token in a crate that declares [package.metadata.marv] comment-free; every
                   `// SAFETY: MARV-S-<n>` in a tracked .rs file is a table of tools/safety.toml and every table is used;
                   then tools/units.py: in a crate that declares unit-names, every pub float field, const and static, every
@@ -159,8 +160,9 @@ negative_res() {
 
 if [ -z "$selector" ] || [ "$selector" = fast ]; then
     echo "== step 0: docs"
-    tracked_markdown="$(git ls-files '*.md')"
-    [ "$tracked_markdown" = "README.md" ] || fail "docs: tracked Markdown other than README.md: $(echo $tracked_markdown)"
+    tracked_markdown="$(git ls-files '*.md' | tr '\n' ' ')"
+    [ "$tracked_markdown" = "CLAUDE.md README.md " ] || fail "docs: the tracked Markdown is not CLAUDE.md and README.md alone: $tracked_markdown"
+    [ "$(cat CLAUDE.md)" = "@README.md" ] || fail "docs: CLAUDE.md is not the one line @README.md"
     readme_lines="$(wc -l < README.md)"
     [ "$readme_lines" -le "$readme_max_lines" ] || fail "docs: README.md has $readme_lines lines, at most $readme_max_lines"
     for target in $(grep -oE '(\]\(|(src|href)=")[^)"#]+' README.md | sed -E 's/^(\]\(|(src|href)=")//' | grep -vE '^https?://'); do

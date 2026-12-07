@@ -6,3 +6,4 @@ target/
 
 *.md
 !/README.md
+!/CLAUDE.md
