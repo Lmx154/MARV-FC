@@ -14,7 +14,7 @@ _spec = importlib.util.spec_from_file_location("units", os.path.join(HERE, "unit
 units = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(units)
 
-WATCHED = ("crates/fw-flight/flight-critical.lock", "tools/mem-budget.toml", "tools/cores.toml", "tools/safety.toml")
+WATCHED = ("crates/fw-flight/flight-critical.lock", "tools/mem-budget.toml", "tools/cores.toml", "tools/safety.toml", "tools/sim-table.txt")
 ROOT_PACKAGE = "marv-v2-firmware"
 
 

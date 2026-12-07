@@ -32,6 +32,15 @@ Every gate that needs no hardware, stopping at the first failing step:
                   tools/mem-budget.toml, tools/cores.toml and tools/safety.toml changed, and which tests of main have a changed
                   body or are gone (by package and fn name, the body compared as tokens without comments; `names only` when
                   identifiers alone differ, `renamed` when the same body stands under another name); it fails only on a tool error
+  8. sim          full run only, after the review list: when the sibling checkout MARV-sim (next to this repository's root) exists,
+                  in it cargo build --release -p marv-sim --locked, then python3 -I tools/m2_suite.py <dir> 8; its stdout, the
+                  scenario table, must equal tools/sim-table.txt byte for byte; on a difference the diff (stored first) and
+                  `git describe --always --dirty` of MARV-sim are printed and the step fails. MARV-sim builds this tree by path, and
+                  its scenarios are not editable from here, so a behaviour change that edited unit tests would hide shows here.
+                  With no such directory (CI, a git worktree) the step prints `check: step 8 SKIPPED: no MARV-sim checkout next to
+                  this one, the simulator suite was not run` and goes on, and the last line says the suite was SKIPPED.
+                  To refresh the table, from the MARV-sim root run the two commands above and write the suite's stdout to
+                  tools/sim-table.txt; the table is the owner's to change, like a budget
 fast: only steps 0 to 3 and 5 (no test, no ELF, no gate), not with --negative, and its last line says so.
 res: only steps 6 and 7, step 7 tools/res.sh (stack fit, SRAM budget); arch: only steps 5 to 7, step 7 tools/arch.sh
 (check-ram-code with its timer-queue, interrupt-ownership, logging, critical-section and panic-path checks, place --check, the S4
@@ -87,6 +96,8 @@ interrupt-save gate).
                      outside the guard, a defmt::todo!), and reports one unfulfilled expectation: the #[expect] on a function
                      holding a defmt::unimplemented!, which this clippy does not honour for a defmt macro; that is why
                      defmt::panic! and defmt::unwrap! are not in clippy.toml, and the control fails when it changes
+  sim                a copy of the suite's table with the first ` PASS ` of the hover row turned into ` FAIL `: the step's comparison
+                     with tools/sim-table.txt fails, the unaltered table still passes it (only when step 8 ran; no second suite run)
   then (also on failure) the default ELF is built again, so the release ELF is never left a negative-control build
 Nothing is flashed. Exit 0 only if every step gave the required result.
 USAGE
@@ -98,6 +109,7 @@ fail() {
 }
 
 negative=0
+sim_ran=0
 selector=""
 readme_max_lines=60
 query=()
@@ -144,6 +156,10 @@ fi
 
 set_key() {
     awk -v sec="[$1]" -v key="$2" -v val="$3" '/^\[/ {s = ($0 == sec)} s && $1 == key {$0 = key " = " val} {print}' tools/mem-budget.toml >"$4"
+}
+
+sim_same() {
+    cmp -s tools/sim-table.txt "$1"
 }
 
 negative_arch() {
@@ -224,6 +240,22 @@ log="$work/check-${selector:-gates}.log"
 if [ -z "$selector" ]; then
     echo "== review list (against main, not a gate)"
     python3 tools/review.py || fail "review"
+    echo "== step 8: sim"
+    sim_dir="$(cd .. && pwd)/MARV-sim"
+    if [ -d "$sim_dir" ]; then
+        sim_ran=1
+        (cd "$sim_dir" && cargo build --release -p marv-sim --locked) || fail "sim: build"
+        mkdir "$work/sim-out"
+        (cd "$sim_dir" && python3 -I tools/m2_suite.py "$work/sim-out" 8) >"$work/sim-table.txt" || fail "sim: suite"
+        if ! sim_same "$work/sim-table.txt"; then
+            diff tools/sim-table.txt "$work/sim-table.txt"
+            echo "MARV-sim revision: $(git -C "$sim_dir" describe --always --dirty)"
+            fail "sim: the suite's table differs from tools/sim-table.txt"
+        fi
+        echo "sim: the suite's table equals tools/sim-table.txt"
+    else
+        echo "check: step 8 SKIPPED: no MARV-sim checkout next to this one, the simulator suite was not run"
+    fi
 fi
 
 if [ "$negative" -eq 1 ] && [ "$selector" != arch ]; then
@@ -385,6 +417,17 @@ if [ "$negative" -eq 1 ] && [ -z "$selector" ]; then
     listed="$(grep -c '^REVIEW test ' "$work/check-review.log")"
     echo "negative review: review.py --files exit $status (0 required), changed line naming the edited test $changed, gone line naming the removed test $gone, names-only line naming the test with a renamed constant $names, renamed line naming the test with a new name $renamed (1 each required), REVIEW test lines $listed (4 required)"
     { [ "$status" -eq 0 ] && [ "$changed" -eq 1 ] && [ "$gone" -eq 1 ] && [ "$names" -eq 1 ] && [ "$renamed" -eq 1 ] && [ "$listed" -eq 4 ]; } || fail "negative control review"
+    if [ "$sim_ran" -eq 1 ]; then
+        echo "== negative control: sim"
+        sed '/^hover /s/ PASS / FAIL /' "$work/sim-table.txt" >"$work/sim-table-fail.txt"
+        sim_same "$work/sim-table.txt"
+        clean=$?
+        sim_same "$work/sim-table-fail.txt"
+        altered=$?
+        cmp -s "$work/sim-table.txt" "$work/sim-table-fail.txt" && fail "negative sim: the hover row was not altered in the copy"
+        echo "negative sim: the unaltered table against tools/sim-table.txt exit $clean (0 required); the table with the first PASS of the hover row turned into FAIL exit $altered (1 required)"
+        { [ "$clean" -eq 0 ] && [ "$altered" -eq 1 ]; } || fail "negative control sim"
+    fi
     echo "== negative control: lint-contracts"
     cargo clippy --release --example lint_negative -- -D warnings >"$work/check-lint-contracts.log" 2>&1
     status=$?
@@ -399,4 +442,8 @@ if [ "$negative" -eq 1 ] && [ -z "$selector" ]; then
     [ "$ignored" -eq 1 ] || fail "negative control lint-contracts: clippy now honours #[expect(clippy::disallowed_macros)] on a function for a defmt macro, so defmt::panic! and defmt::unwrap! can be banned in clippy.toml with an #[expect] at each use"
 fi
 restore_default || fail "restore build"
-echo "check: all steps passed"
+if [ -z "$selector" ] && [ "$sim_ran" -eq 0 ]; then
+    echo "check: all steps passed, the simulator suite SKIPPED"
+else
+    echo "check: all steps passed"
+fi
