@@ -2,8 +2,18 @@ use fw_core::calib::GRAVITY_MPS2;
 use fw_core::esc::ANSWER_US;
 use marv_card::{K_F, MASS, MAX_ROTOR_SPEED};
 
+pub const CARD_WEIGHT_N: f32 = MASS * GRAVITY_MPS2;
+
 pub fn full_thrust_n(pilot_thrust_max_g: f32) -> f32 {
-    (pilot_thrust_max_g * (MASS * GRAVITY_MPS2)).min(4.0 * K_F * MAX_ROTOR_SPEED * MAX_ROTOR_SPEED)
+    full_thrust_ref_n(pilot_thrust_max_g, CARD_WEIGHT_N)
+}
+
+pub fn full_thrust_ref_n(pilot_thrust_max_g: f32, weight_ref_n: f32) -> f32 {
+    (pilot_thrust_max_g * weight_ref_n).min(4.0 * K_F * MAX_ROTOR_SPEED * MAX_ROTOR_SPEED)
+}
+
+pub fn mass_ratio(weight_ref_n: f32) -> f32 {
+    weight_ref_n / CARD_WEIGHT_N
 }
 
 pub const PILOT_SPEED_XY_MIN_MPS: f32 = 3.0;

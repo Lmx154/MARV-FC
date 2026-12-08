@@ -91,6 +91,8 @@ pub const ID_BFS: u8 = 157;
 pub const ID_RCL: u8 = 158;
 pub const ID_LRN: u8 = 159;
 pub const ID_LRNM: u8 = 160;
+pub const ID_HREF: u8 = 161;
+pub const ID_HADP: u8 = 162;
 
 pub const FMT: RecordDef = def(ID_FMT, "FMT", "BBnNZ", "Type,Length,Name,Format,Columns");
 pub const PARM: RecordDef = def(ID_PARM, "PARM", "QNff", "TimeUS,Name,Value,Default");
@@ -186,6 +188,8 @@ pub const LRNM: RecordDef = def(
     "QBBfHfHfHfHfHfH",
     "TimeUS,M,K,T0,W0,T1,W1,T2,W2,T3,W3,T4,W4,T5,W5",
 );
+pub const HREF: RecordDef = def(ID_HREF, "HREF", "QfBBfffH", "TimeUS,RefN,Src,Lrn,MinN,MaxN,ThrMaxG,Lvl");
+pub const HADP: RecordDef = def(ID_HADP, "HADP", "QffHff", "TimeUS,OldN,NewN,NewLvl,Secs,HgtM");
 
 pub const NKF1: RecordDef = def(
     ID_NKF1,
@@ -209,9 +213,9 @@ pub const SPN: RecordDef = def(
     "TimeUS,PN,PE,PD,VN,VE,VD,Hdg",
 );
 
-pub const TYPES: [RecordDef; 32] = [
+pub const TYPES: [RecordDef; 34] = [
     FMT, PARM, MSG, IMU, BARO, MAG, GPS, BAT, RCIN, DEV, DSF, NAV, SETP, DMD, MOT, ESC, RCS, FDS,
-    GPA, GPV, NKF1, NKF2, NKI, MODE, SPN, PPS, PIDT, NTCH, BFS, RCL, LRN, LRNM,
+    GPA, GPV, NKF1, NKF2, NKI, MODE, SPN, PPS, PIDT, NTCH, BFS, RCL, LRN, LRNM, HREF, HADP,
 ];
 
 pub const HEADER_SEQUENCE_LEN: usize = TYPES.len() * FMT.length as usize;
@@ -785,6 +789,54 @@ pub fn encode_lrnm(out: &mut [u8], time_us: u64, motor: u8, knot: u8, theta_rads
     w.pos
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Href {
+    pub ref_n: f32,
+    pub source: u8,
+    pub learn: u8,
+    pub min_n: f32,
+    pub max_n: f32,
+    pub thr_max_g: f32,
+    pub level: u16,
+}
+
+pub fn encode_href(out: &mut [u8], time_us: u64, f: &Href) -> usize {
+    let Some(mut w) = Writer::start(out, &HREF) else {
+        return 0;
+    };
+    w.u64(time_us);
+    w.f32(f.ref_n);
+    w.u8(f.source);
+    w.u8(f.learn);
+    for v in [f.min_n, f.max_n, f.thr_max_g] {
+        w.f32(v);
+    }
+    w.u16(f.level);
+    w.pos
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Hadp {
+    pub old_n: f32,
+    pub new_n: f32,
+    pub new_level: u16,
+    pub secs_s: f32,
+    pub height_m: f32,
+}
+
+pub fn encode_hadp(out: &mut [u8], time_us: u64, f: &Hadp) -> usize {
+    let Some(mut w) = Writer::start(out, &HADP) else {
+        return 0;
+    };
+    w.u64(time_us);
+    w.f32(f.old_n);
+    w.f32(f.new_n);
+    w.u16(f.new_level);
+    w.f32(f.secs_s);
+    w.f32(f.height_m);
+    w.pos
+}
+
 pub fn encode_pps(out: &mut [u8], time_us: u64, edge_us: u64, latency_us: i32, pulses: u32, unpaired: u32) -> usize {
     let Some(mut w) = Writer::start(out, &PPS) else {
         return 0;
@@ -1041,6 +1093,10 @@ mod tests {
         out.push((ID_LRN, b[..n].to_vec()));
         let n = encode_lrnm(&mut b, 1, 2, 6, [1.0; 6], [2; 6]);
         out.push((ID_LRNM, b[..n].to_vec()));
+        let n = encode_href(&mut b, 1, &Href { ref_n: 9.8, source: 1, learn: 1, min_n: 4.5, max_n: 22.4, thr_max_g: 2.0, level: 642 });
+        out.push((ID_HREF, b[..n].to_vec()));
+        let n = encode_hadp(&mut b, 1, &Hadp { old_n: 8.96, new_n: 9.73, new_level: 642, secs_s: 12.0, height_m: 4.0 });
+        out.push((ID_HADP, b[..n].to_vec()));
         out
     }
 
@@ -1101,12 +1157,12 @@ mod tests {
     }
 
     #[test]
-    fn header_sequence_is_32_fmt_records() {
-        assert_eq!(TYPES.len(), 32);
-        assert_eq!(HEADER_SEQUENCE_LEN, 2848);
-        let mut buf = [0u8; 2858];
-        assert_eq!(write_header(&mut buf), 2848);
-        assert_eq!(write_header(&mut [0u8; 2847]), 0);
+    fn header_sequence_is_34_fmt_records() {
+        assert_eq!(TYPES.len(), 34);
+        assert_eq!(HEADER_SEQUENCE_LEN, 3026);
+        let mut buf = [0u8; 3036];
+        assert_eq!(write_header(&mut buf), 3026);
+        assert_eq!(write_header(&mut [0u8; 3025]), 0);
         for (i, def) in TYPES.iter().enumerate() {
             let rec = &buf[i * 89..(i + 1) * 89];
             assert_eq!(rec[..3], [0xA3, 0x95, 0x80]);
@@ -1195,9 +1251,36 @@ mod tests {
                 ("BFS", 18),
                 ("RCL", 44),
                 ("LRN", 60),
-                ("LRNM", 49)
+                ("LRNM", 49),
+                ("HREF", 31),
+                ("HADP", 29)
             ]
         );
+    }
+
+    #[test]
+    fn golden_href_and_hadp() {
+        let mut b = [0u8; 40];
+        let f = Href { ref_n: 9.8, source: 2, learn: 1, min_n: 4.5, max_n: 22.4, thr_max_g: 2.0, level: 642 };
+        assert_eq!(encode_href(&mut b, 7, &f), 31);
+        assert_eq!(b[..3], [0xA3, 0x95, 161]);
+        assert_eq!(b[3..11], 7u64.to_le_bytes());
+        assert_eq!(b[11..15], 9.8f32.to_le_bytes());
+        assert_eq!(b[15..17], [2, 1]);
+        assert_eq!(b[17..21], 4.5f32.to_le_bytes());
+        assert_eq!(b[21..25], 22.4f32.to_le_bytes());
+        assert_eq!(b[25..29], 2.0f32.to_le_bytes());
+        assert_eq!(b[29..31], 642u16.to_le_bytes());
+        assert_eq!(encode_href(&mut [0u8; 30], 7, &f), 0);
+        let a = Hadp { old_n: 8.96, new_n: 9.73, new_level: 642, secs_s: 12.0, height_m: 4.0 };
+        assert_eq!(encode_hadp(&mut b, 9, &a), 29);
+        assert_eq!(b[..3], [0xA3, 0x95, 162]);
+        assert_eq!(b[11..15], 8.96f32.to_le_bytes());
+        assert_eq!(b[15..19], 9.73f32.to_le_bytes());
+        assert_eq!(b[19..21], 642u16.to_le_bytes());
+        assert_eq!(b[25..29], 4.0f32.to_le_bytes());
+        assert_eq!(encode_hadp(&mut [0u8; 28], 9, &a), 0);
+        assert!(!FLIGHT_TYPES.iter().any(|d| d.type_id == ID_HREF || d.type_id == ID_HADP), "not part of the per-step block");
     }
 
     #[test]

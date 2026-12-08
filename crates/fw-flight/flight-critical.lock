@@ -1,9 +1,9 @@
 cb598be0fce98cb3 src/flight_critical/control/alloc.rs
-a16a9926f7553932 src/flight_critical/control/gnc.rs
+287978e383faa641 src/flight_critical/control/gnc.rs
 730dc0ae3145ac37 src/flight_critical/control/notch.rs
-d471a32541e8e9c4 src/flight_critical/control/pid.rs
-8b2723d1b6ee80ac src/flight_critical/control/tuning.rs
-c1a6e86b7e5ccb0d src/flight_critical/core_loop/step.rs
+effca4ccd317647c src/flight_critical/control/pid.rs
+06515e5bc92eb59b src/flight_critical/control/tuning.rs
+8886a210a2459ec7 src/flight_critical/core_loop/step.rs
 f9fdb0a903e30417 src/flight_critical/core_loop/step/althold_tests.rs
 190ac36093de0227 src/flight_critical/core_loop/step/auto_tests.rs
 6cba62701a65f905 src/flight_critical/core_loop/step/batt_tests.rs
@@ -15,6 +15,7 @@ da15402ac22a8ee8 src/flight_critical/core_loop/step/crash_tests.rs
 254d15b41e2a5f4f src/flight_critical/core_loop/step/n14_tests.rs
 c72f7a6e0115b3aa src/flight_critical/core_loop/step/notch_tests.rs
 367b0b3889da714b src/flight_critical/core_loop/step/position_tests.rs
+84c3a249c9518bca src/flight_critical/core_loop/step/ref_tests.rs
 4632d9688d94f787 src/flight_critical/core_loop/step/restart_tests.rs
 0250da64432fd1ab src/flight_critical/core_loop/step/station_tests.rs
 e6a108f432d2efc6 src/flight_critical/estimation/eskf.rs

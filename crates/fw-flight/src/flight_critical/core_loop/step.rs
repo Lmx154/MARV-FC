@@ -11,7 +11,8 @@ use crate::gnc::{
 use crate::mahony::DT_MAX_US;
 use crate::motor_learn::{self, Learner, Prior};
 use crate::quat;
-use crate::tuning::{Gains, PILOT_SPEED_XY_MAX_MPS, PILOT_SPEED_XY_MIN_MPS, Tuning, full_thrust_n};
+use crate::hover_ref::{self, HoverRef};
+use crate::tuning::{Gains, PILOT_SPEED_XY_MAX_MPS, PILOT_SPEED_XY_MIN_MPS, Tuning, full_thrust_ref_n, mass_ratio};
 use fw_core::calib::GRAVITY_MPS2;
 use fw_core::dflog::{self, FLIGHT_TYPES};
 use fw_core::esc::LINES;
@@ -110,6 +111,11 @@ const HOVER_MIN_G: f32 = 1.0 / GAIN_MAX;
 const HOVER_MAX_G: f32 = 1.0 / GAIN_MIN;
 
 const _: () = assert!((HOVER_MIN_G - 0.685).abs() < 0.005 && (HOVER_MAX_G - 1.61).abs() < 0.005);
+
+pub const HOVER_STEP_MIN_RATIO: f32 = 1.0 / GAIN_MAX;
+pub const HOVER_STEP_MAX_RATIO: f32 = 1.0 / GAIN_MIN;
+
+const _: () = assert!(hover_ref::STEP_MIN_RATIO == 1.0 / GAIN_MAX && hover_ref::STEP_MAX_RATIO == 1.0 / GAIN_MIN);
 
 const GAIN_MAX: f32 = 1.46;
 const GAIN_MIN: f32 = 0.62;
@@ -232,6 +238,7 @@ struct StickShaper {
     angle_max_rad: f32,
     pilot_y_rate_rads: f32,
     pilot_thrust_max_g: f32,
+    weight_ref_n: f32,
     pilot_speed_up_mps: f32,
     pilot_speed_dn_mps: f32,
     pilot_thr_dz_frac: f32,
@@ -399,8 +406,8 @@ impl StickShaper {
         } else {
             [1.0, 0.0, 0.0, 0.0]
         };
-        let hover = MASS * GRAVITY_MPS2;
-        let full = full_thrust_n(self.pilot_thrust_max_g);
+        let hover = self.weight_ref_n;
+        let full = full_thrust_ref_n(self.pilot_thrust_max_g, self.weight_ref_n);
         let thrust_n = if throttle <= 0.5 {
             2.0 * throttle * hover
         } else {
@@ -410,11 +417,11 @@ impl StickShaper {
     }
 
     fn throttle_for(&self, thrust_n: f32) -> f32 {
-        let hover = MASS * GRAVITY_MPS2;
+        let hover = self.weight_ref_n;
         if thrust_n <= hover {
             thrust_n / (2.0 * hover)
         } else {
-            0.5 + (thrust_n - hover) / (2.0 * (full_thrust_n(self.pilot_thrust_max_g) - hover))
+            0.5 + (thrust_n - hover) / (2.0 * (full_thrust_ref_n(self.pilot_thrust_max_g, self.weight_ref_n) - hover))
         }
     }
 
@@ -442,7 +449,10 @@ pub struct Flight<E: Estimator, C: Controller, A: Allocator> {
     sure_lifted: SureLifted,
     land_detect_us: u64,
     last_us: Option<u64>,
+    ground_thrust_g: f32,
     ground_thrust_n: f32,
+    weight_ref_n: f32,
+    hover_ref: HoverRef,
     floor_n: f32,
     full_n: f32,
     speed_pending: f32,
@@ -534,6 +544,7 @@ impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
                 angle_max_rad: tuning.angle_max_rad,
                 pilot_y_rate_rads: tuning.pilot_y_rate_rads,
                 pilot_thrust_max_g: tuning.pilot_thrust_max_g,
+                weight_ref_n: MASS * GRAVITY_MPS2,
                 pilot_speed_up_mps: tuning.pilot_speed_up_mps,
                 pilot_speed_dn_mps: tuning.pilot_speed_dn_mps,
                 pilot_thr_dz_frac: tuning.pilot_thr_dz_frac,
@@ -569,7 +580,10 @@ impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
             sure_lifted: SureLifted::new(),
             land_detect_us: tuning.land_detect_us,
             last_us: None,
+            ground_thrust_g: tuning.ground_thrust_g,
             ground_thrust_n: tuning.ground_thrust_g * MASS * GRAVITY_MPS2,
+            weight_ref_n: MASS * GRAVITY_MPS2,
+            hover_ref: HoverRef::new(),
             floor_n: CardAllocator::new().collective_min_n(),
             full_n: CardAllocator::new().collective_max_n(),
             speed_pending: tuning.pilot_speed_xy_mps,
@@ -691,6 +705,26 @@ impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
             self.gains_pending = gains;
         }
         ok
+    }
+
+    pub fn set_hover_settings(&mut self, settings: hover_ref::Settings) -> bool {
+        self.hover_ref.request(settings)
+    }
+
+    pub fn hover_settings(&self) -> hover_ref::Settings {
+        self.hover_ref.in_force()
+    }
+
+    pub fn weight_ref_n(&self) -> f32 {
+        self.weight_ref_n
+    }
+
+    pub fn take_hover_adoption(&mut self) -> Option<hover_ref::Adoption> {
+        self.hover_ref.take_adoption()
+    }
+
+    fn mass_ref(&self) -> f32 {
+        MASS * mass_ratio(self.weight_ref_n)
     }
 
     #[cfg(any(test, feature = "sim"))]
@@ -819,6 +853,14 @@ impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
             self.notch = self.notch_pending;
             self.gains = self.gains_pending;
             self.controller.set_gains(&self.gains);
+            if let Some(s) = self.hover_ref.apply() {
+                let w = s.weight_ref_n();
+                self.weight_ref_n = w;
+                self.ground_thrust_n = self.ground_thrust_g * self.mass_ref() * GRAVITY_MPS2;
+                self.shaper.weight_ref_n = w;
+                self.shaper.pilot_thrust_max_g = s.pilot_thrust_max_g;
+                self.controller.set_thrust_ref(w, s.pilot_thrust_max_g);
+            }
         }
         if !self.gate.armed() || !self.batt_request {
             self.batt_started = false;
@@ -952,7 +994,7 @@ impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
         let hover_valid = self.hover_us >= HOVER_VALID_US;
         let blind_start = match self.blind_trim_n {
             Some(c) => self.shaper.throttle_for(c),
-            None if hover_valid => self.shaper.throttle_for(self.hover_n - MASS * BLIND_BELOW_HOVER_MPS2),
+            None if hover_valid => self.shaper.throttle_for(self.hover_n - self.mass_ref() * BLIND_BELOW_HOVER_MPS2),
             None => BLIND_THROTTLE,
         };
         let blind_throttle = match self.probe_us {
@@ -1121,9 +1163,10 @@ impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
         let thrust_ok = demand.is_ok_and(|d| d.thrust_n >= self.ground_thrust_n);
         let low = allocation.is_none_or(|a| a.saturation.thrust_low);
         let floor = low;
+        let mass = self.mass_ref();
         self.lifted = self.gate.armed()
-            && (self.lifted || demand.is_ok_and(|d| d.thrust_n >= EVER_AIRBORNE_G * MASS * GRAVITY_MPS2));
-        let high = demand.is_ok_and(|d| d.thrust_n >= EVER_AIRBORNE_G * MASS * GRAVITY_MPS2);
+            && (self.lifted || demand.is_ok_and(|d| d.thrust_n >= EVER_AIRBORNE_G * mass * GRAVITY_MPS2));
+        let high = demand.is_ok_and(|d| d.thrust_n >= EVER_AIRBORNE_G * mass * GRAVITY_MPS2);
         self.sure_lifted.step(self.gate.armed(), self.lifted, high, dt_us);
         if !self.gate.armed() {
             self.airborne = false;
@@ -1215,9 +1258,9 @@ impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
                 self.blind_done = true;
                 if 2 * self.blind_finite >= self.blind_steps {
                     let a_m = self.blind_sum / self.blind_finite as f32;
-                    let mg = MASS * GRAVITY_MPS2;
-                    let first = if hover_valid { self.hover_n } else { mg } - MASS * BLIND_BELOW_HOVER_MPS2;
-                    let c = first - MASS * (BLIND_BELOW_HOVER_MPS2 - a_m);
+                    let mg = self.weight_ref_n;
+                    let first = if hover_valid { self.hover_n } else { mg } - mass * BLIND_BELOW_HOVER_MPS2;
+                    let c = first - mass * (BLIND_BELOW_HOVER_MPS2 - a_m);
                     self.blind_trim_n = c.is_finite().then(|| c.min(first).max(self.floor_n).min(self.full_n));
                 }
             }
@@ -1246,7 +1289,7 @@ impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
         }
         let mut hover_ok = false;
         if !self.gate.armed() {
-            self.hover_n = MASS * GRAVITY_MPS2;
+            self.hover_n = self.weight_ref_n;
             self.hover_us = 0;
         } else if let Ok(d) = demand
             && d.thrust_n.is_finite()
@@ -1266,12 +1309,20 @@ impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
             hover_ok = level;
             if level {
                 let dt_s = dt_us as f32 * 1e-6;
-                let mg = MASS * GRAVITY_MPS2;
+                let mg = self.weight_ref_n;
                 let h = self.hover_n + dt_s / (dt_s + HOVER_TC_S) * (d.thrust_n - self.hover_n);
-                self.hover_n = h.clamp(HOVER_MIN_G * mg, HOVER_MAX_G * mg);
+                self.hover_n = h.max(HOVER_MIN_G * mg).min(HOVER_MAX_G * mg);
                 self.hover_us = self.hover_us.saturating_add(dt_us);
             }
         }
+        self.hover_ref.step(&hover_ref::Sample {
+            armed: self.gate.armed(),
+            gate: hover_ok,
+            thrust_n: demand.map_or(f32::NAN, |d| d.thrust_n),
+            down_m: nav.position_m[2],
+            down_valid: nav.valid.position_d,
+            dt_us,
+        });
         if !was_armed && self.gate.armed() {
             self.learn_plateaus = 0;
         }
@@ -3078,3 +3129,7 @@ mod restart_tests;
 #[cfg(test)]
 #[path = "step/learn_tests.rs"]
 mod learn_tests;
+
+#[cfg(test)]
+#[path = "step/ref_tests.rs"]
+mod ref_tests;

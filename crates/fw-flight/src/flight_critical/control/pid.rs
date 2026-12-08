@@ -3,7 +3,7 @@ use crate::gnc::{Controller, NavState, RateLog, Refused, Saturation, Setpoint, T
 use crate::mahony::DT_MAX_US;
 use crate::notch::{Notch, usable_hz};
 use crate::quat::{conj_quat, down_in_body_norm, mul_quat, pt1_any};
-use crate::tuning::{Gains, Tuning, full_thrust_n};
+use crate::tuning::{Gains, Tuning, full_thrust_n, full_thrust_ref_n, mass_ratio};
 use fw_core::calib::GRAVITY_MPS2;
 use fw_core::esc::LINES;
 use marv_card::MASS;
@@ -91,6 +91,8 @@ pub struct CascadedPid {
     k_rp_per_s: f32,
     k_y_per_s: f32,
     fltd_hz: f32,
+    ground_thrust_g: f32,
+    mass_ref: f32,
     ground_thrust_n: f32,
     axes: [Axis; 3],
     t_prev_us: Option<u64>,
@@ -137,6 +139,8 @@ impl CascadedPid {
             k_rp_per_s: tuning.atc_ang_rp_p_per_s,
             k_y_per_s: tuning.atc_ang_yaw_p_per_s,
             fltd_hz: tuning.atc_rat_fltd_hz,
+            ground_thrust_g: tuning.ground_thrust_g,
+            mass_ref: MASS,
             ground_thrust_n: tuning.ground_thrust_g * MASS * GRAVITY_MPS2,
             axes: [
                 Axis::new(p0, i0, d0, m0),
@@ -199,7 +203,7 @@ impl CascadedPid {
         let e_v = v_sp - v_d;
         let a_d = self.velz_p_per_s * e_v + self.alt_i_down_mps2 + a_ff;
         let cos = down_in_body_norm(nav.attitude_quat)[2];
-        let wanted = MASS * (GRAVITY_MPS2 - a_d) * tilt_factor(cos, self.tilt_cos_min, self.tilt_inverted_gain);
+        let wanted = self.mass_ref * (GRAVITY_MPS2 - a_d) * tilt_factor(cos, self.tilt_cos_min, self.tilt_inverted_gain);
         let thrust_n = wanted.max(0.0).min(self.thrust_full_n);
         let at_min = wanted <= 0.0 || limited.thrust_low;
         let at_max = wanted >= self.thrust_full_n || limited.thrust_high;
@@ -436,6 +440,13 @@ impl Controller for CascadedPid {
         (a0.kp_nm_per_rads, a0.ki_nm_per_rad, a0.kd_nm_per_rads2, a0.imax_nm) = (p0, i0, d0, m0);
         (a1.kp_nm_per_rads, a1.ki_nm_per_rad, a1.kd_nm_per_rads2, a1.imax_nm) = (p1, i1, d1, m1);
         (a2.kp_nm_per_rads, a2.ki_nm_per_rad, a2.imax_nm) = (p2, i2, m2);
+    }
+
+    fn set_thrust_ref(&mut self, weight_ref_n: f32, pilot_thrust_max_g: f32) {
+        let mass = MASS * mass_ratio(weight_ref_n);
+        self.mass_ref = mass;
+        self.ground_thrust_n = self.ground_thrust_g * mass * GRAVITY_MPS2;
+        self.thrust_full_n = full_thrust_ref_n(pilot_thrust_max_g, weight_ref_n);
     }
 
     fn attitude_setpoint_quat(&self) -> [f32; 4] {

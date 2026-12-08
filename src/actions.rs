@@ -50,6 +50,10 @@ pub fn motor_spin() -> bool {
 
 static SAVE_WAKE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
+pub fn wake_saver() {
+    SAVE_WAKE.signal(());
+}
+
 pub fn admit_learn<R>(
     action: Action,
     req: &CommandRequest,
@@ -436,7 +440,12 @@ pub async fn flash_saver() -> ! {
         loop {
             SAVE_WAKE.wait().await;
             let Some((action, generation)) = BOOK.lock(|b| b.borrow_mut().saver_job(now())) else {
-                defmt::info!("[INFO] flash saver: wake with no job");
+                if crate::flight::hover_save_due(BOOK.lock(|b| b.borrow_mut().busy(now()))) {
+                    let _window = crate::psram::flash_window().await;
+                    crate::flight::hover_save();
+                } else {
+                    defmt::info!("[INFO] flash saver: wake with no job");
+                }
                 continue;
             };
             #[cfg(feature = "arm-after-admit")]

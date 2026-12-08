@@ -40,6 +40,11 @@
 # closure's constants carry are longer, and the figure counts extents up to the next symbol), so rodata_core1 is set again by
 # the rule above from that ELF; the other classes unchanged.
 #
+# A1, 2026-12-08, adaptive thrust (owner: "Raise the budget"): the learned hover reference (hover_ref, HREF/HADP records,
+# the HOVREF text) on core 1 and its parameters, save and adoption polling on core 0. code_core1 203 186 B (+5 308 B over
+# 3ad8103), code_core0 2 540 B (the hover_values lock kept in SRAM), rodata_core0 44 759 B, bss_pools 101 296 B: each set
+# again by the rule above from that ELF; the other classes unchanged.
+#
 # `unallocated` is the core-0 stack region (_stack_start - _stack_end) minus `stack_required`, the figure the link
 # ASSERT in memory.x enforces (the 26 204 B floor, kept at or above the static chains, + 2 048 B margin). It must stay
 # at or above `reserve_min`; 25 332 B today (25 700 B at I3, 16 996 B at I2, 21 092 B at I1, 3 684 B before I1).
@@ -52,11 +57,11 @@ rc_irq_max = 9400
 
 [class.code_core1]
 # code in .ram_text that core 1's closure reaches (tools/check-ram-code.py); growth here is flight-core code
-max = 198876   # 196892 + 1984
+max = 205234   # 203186 + 2048 (A1; 196892 + 1984 before)
 
 [class.code_core0]
 # code in .ram_text that only core 0 runs: sram-keep.x (1 896 B) and the linker's thunks
-max = 2192   # 1936 + 256 (I2; 2098 at I1, 19342 under the globs)
+max = 2796   # 2540 + 256 (A1: the hover_values lock in sram-keep.x; 1936 at I2, 2098 at I1, 19342 under the globs)
 
 [class.ram_text_gaps]
 # alignment bytes between the functions of .ram_text
@@ -68,7 +73,7 @@ max = 12393   # 12137 + 256 (I6; 12114 at I3)
 
 [class.rodata_core0]
 # constants only core 0 reads that stay in SRAM: those of the archives in memory-ram-rodata.x (fw_settings 9 355 B among them)
-max = 43734   # 43286 + 448 (I3; 51962 before, every .rodata in .ram_text)
+max = 45207   # 44759 + 448 (A1; 43286 at I3, 51962 before, every .rodata in .ram_text)
 
 [class.data]
 # .data: flash routines, qmi-psram, flight::LOG (16 440 B), the statics with a non-zero start value
@@ -76,7 +81,7 @@ max = 29824   # 29504 + 320
 
 [class.bss_pools]
 # the task pools, `<task>::POOL` (99 816 B exactly; the reference ledger's ~97 000 leaves out those under 1 KB)
-max = 100840   # 99816 + 1024
+max = 102320   # 101296 + 1024 (A1; 99816 before)
 
 [class.bss_estimators]
 # flight::STEER_CORE, VERT, STEER, LEARNER

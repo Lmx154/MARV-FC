@@ -937,6 +937,7 @@ async fn supervise() -> ! {
         if tick.is_multiple_of(10) {
             battery.tick(now.as_micros());
             flight::refusal_texts(&mut refusal_seen);
+            flight::hover_poll();
             PING.store(ping.wrapping_add(1), Ordering::Release);
             KICK.kick(KICK_PING);
             first_ping_at.get_or_insert(now);
@@ -973,6 +974,7 @@ async fn supervise() -> ! {
             rc::stat(now);
             esc::stat(now);
             flight::stat();
+            flight::hover_retry();
             calibration::stat();
             watchdog::stat();
         }
@@ -1176,6 +1178,7 @@ async fn main(spawner: Spawner) {
     flight::init_notch();
     flight::init_gdn();
     flight::init_gains();
+    flight::init_hover();
     let [imu1_offsets, imu2_offsets] = calibration::readers();
     #[cfg(feature = "fake-armed")]
     settings::fake_arm();

@@ -1,5 +1,5 @@
 use core::cell::RefCell;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
@@ -17,6 +17,7 @@ use fw_flight::eskf::{Biases, Eskf, EskfError, EskfStats, NominalState, RING};
 use fw_flight::eskf_out::{EskfSteer, SteerMix};
 use fw_flight::gate::MotorCommand;
 use fw_flight::gnc::{NavState, Sensors, Setpoint};
+use fw_flight::hover_ref::{Adoption, Settings as HoverSettings};
 use fw_flight::imu::{ImuSample, SampleSink};
 use fw_flight::motor_learn::{Learner, LiveMap};
 use fw_flight::pid::CascadedPid;
@@ -479,6 +480,152 @@ pub fn push_gdn(why: &str) {
     );
 }
 
+pub static FLIGHT_HOVER: TripleBuffer<HoverSettings> = TripleBuffer::new(HoverSettings::DEFAULT);
+
+static HOVER_WRITER: Mutex<CriticalSectionRawMutex, RefCell<Option<TripleWriter<'static, HoverSettings>>>> =
+    Mutex::new(RefCell::new(None));
+
+pub fn init_hover() {
+    let Some(writer) = FLIGHT_HOVER.take_writer() else {
+        defmt::panic!("[FAIL] HOV_* writer taken twice");
+    };
+    HOVER_WRITER.lock(|w| *w.borrow_mut() = Some(writer));
+    push_hover("boot");
+}
+
+pub fn hover_values() -> Option<fw_settings::hover::Values> {
+    use mavlink_device::ParamStore;
+    crate::store::with(|p| core::array::from_fn(|k| p.get((fw_settings::hover::AT + k) as u16)))
+}
+
+fn hover_write(writes: &[(usize, mavlink_device::ParamValue)]) -> bool {
+    use mavlink_device::ParamStore;
+    crate::store::with(|p| {
+        let mut ok = true;
+        for &(k, v) in writes {
+            ok &= p.set((fw_settings::hover::AT + k) as u16, v).is_ok();
+        }
+        ok
+    })
+    .unwrap_or(false)
+}
+
+pub fn push_hover(why: &str) {
+    let (s, note) = match hover_values() {
+        Some(values) => fw_settings::hover::settings(&values),
+        None => (HoverSettings::DEFAULT, Some("store not ready, the default reference")),
+    };
+    HOVER_WRITER.lock(|w| {
+        if let Some(writer) = w.borrow_mut().as_mut() {
+            writer.write(s);
+        }
+    });
+    defmt::info!(
+        "[INFO] HOVREF {=f32} N, level {=u16} ({=str}), HOV_LEARN {=bool}, bounds {=f32}..{=f32} N, PILOT_THR_MAX_G {=f32} pushed to the flight core ({=str}); it takes effect disarmed",
+        s.ref_n,
+        fw_flight::hover_ref::hover_level(s.ref_n),
+        s.source.text(),
+        s.learn,
+        s.min_n,
+        s.max_n,
+        s.pilot_thrust_max_g,
+        why
+    );
+    if let Some(note) = note {
+        defmt::warn!("[INFO] HOVREF: {=str}", note);
+        if why == "boot" {
+            crate::text_fmt(mavlink_device::dialect::MavSeverity::MAV_SEVERITY_WARNING, format_args!("HOVREF {}", note));
+        }
+    }
+}
+
+pub static HOVER_ADOPTED: Seqlock<Option<(u32, Adoption)>> = Seqlock::new(None);
+
+static HOVER_SEEN: AtomicU32 = AtomicU32::new(0);
+
+static HOVER_SAVE: AtomicBool = AtomicBool::new(false);
+
+static HOVER_TRIES: AtomicU32 = AtomicU32::new(0);
+
+const HOVER_TRIES_MAX: u32 = 3;
+
+fn armed_core0() -> bool {
+    crate::esc::flight_spin() || crate::settings::HANDSHAKE.armed() || crate::actions::motor_spin()
+}
+
+pub fn hover_poll() {
+    use mavlink_device::dialect::MavSeverity;
+    let Some(Some((n, a))) = HOVER_ADOPTED.try_read(4) else {
+        return;
+    };
+    if n == HOVER_SEEN.swap(n, Ordering::Relaxed) {
+        return;
+    }
+    defmt::info!(
+        "[INFO] HOVREF learned: {=f32} -> {=f32} N, level {=u16}, {=f32} s of gated hover {=f32} m above arming",
+        a.old_n,
+        a.new_n,
+        a.new_level,
+        a.accumulated_s,
+        a.mean_height_m
+    );
+    let tenths = (a.new_n * 10.0 + 0.5) as u32;
+    crate::text_fmt(
+        MavSeverity::MAV_SEVERITY_INFO,
+        format_args!("HOVREF {}.{} N (lvl {}) learned", tenths / 10, tenths % 10, a.new_level),
+    );
+    match hover_write(&fw_settings::hover::adopted(a.new_n)) {
+        true => {
+            HOVER_TRIES.store(0, Ordering::Relaxed);
+            HOVER_SAVE.store(true, Ordering::Relaxed);
+            push_hover("learned");
+            hover_retry();
+        }
+        false => {
+            defmt::warn!("[INFO] HOVREF learned value not stored in the parameters; in force until reboot");
+            crate::text(MavSeverity::MAV_SEVERITY_WARNING, "HOVREF not stored: in force until reboot");
+        }
+    }
+}
+
+pub fn hover_retry() {
+    if fw_settings::hover::save_due(HOVER_SAVE.load(Ordering::Relaxed), armed_core0(), false) {
+        crate::actions::wake_saver();
+    }
+}
+
+pub fn hover_save_due(busy: bool) -> bool {
+    fw_settings::hover::save_due(HOVER_SAVE.load(Ordering::Relaxed), armed_core0(), busy)
+}
+
+pub fn hover_save() {
+    use mavlink_device::dialect::MavSeverity;
+    if armed_core0() {
+        return;
+    }
+    match crate::settings::save() {
+        Ok(_) => {
+            HOVER_SAVE.store(false, Ordering::Relaxed);
+            defmt::info!("[INFO] HOVREF learned value saved");
+            crate::text(MavSeverity::MAV_SEVERITY_INFO, "HOVREF saved");
+        }
+        Err(why) if !fw_settings::hover::counts_as_try(why) => {
+            defmt::info!("[INFO] HOVREF save refused ({=str}), not a try; it waits for disarmed", why);
+        }
+        Err(why) => {
+            let tries = HOVER_TRIES.fetch_add(1, Ordering::Relaxed) + 1;
+            defmt::warn!("[INFO] HOVREF save failed ({=str}), try {=u32} of {=u32}", why, tries, HOVER_TRIES_MAX);
+            if tries >= HOVER_TRIES_MAX {
+                HOVER_SAVE.store(false, Ordering::Relaxed);
+                crate::text_fmt(
+                    MavSeverity::MAV_SEVERITY_WARNING,
+                    format_args!("HOVREF not saved: {}; in force until reboot", why),
+                );
+            }
+        }
+    }
+}
+
 pub static FLIGHT_PACK_V: TripleBuffer<Option<PackReading>> = TripleBuffer::new(None);
 
 pub static LEARN_MAP: Seqlock<Option<LiveMap>> = Seqlock::new(None);
@@ -538,6 +685,9 @@ pub struct Stepper {
     gdn: TripleReader<'static, GdnSet>,
     gains: TripleReader<'static, Gains>,
     pack: TripleReader<'static, Option<PackReading>>,
+    hover: TripleReader<'static, HoverSettings>,
+    hover_adopted: SeqlockWriter<'static, Option<(u32, Adoption)>>,
+    hover_count: u32,
     learn_map: SeqlockWriter<'static, Option<LiveMap>>,
     station: crate::station::Core1,
     log: LogProducer<'static, LOG_BYTES>,
@@ -585,6 +735,9 @@ impl Stepper {
             gdn: FLIGHT_GDN.take_reader()?,
             gains: FLIGHT_GAINS.take_reader()?,
             pack: FLIGHT_PACK_V.take_reader()?,
+            hover: FLIGHT_HOVER.take_reader()?,
+            hover_adopted: HOVER_ADOPTED.take_writer()?,
+            hover_count: 0,
             learn_map: LEARN_MAP.take_writer()?,
             station: crate::station::Core1::new()?,
             log: LOG.take_producer()?,
@@ -701,6 +854,10 @@ impl SampleSink for Stepper {
         let (gdn, gdn_fresh) = self.gdn.read();
         if gdn_fresh {
             self.flight.set_mission(gdn);
+        }
+        let (hover, hover_fresh) = self.hover.read();
+        if hover_fresh {
+            self.flight.set_hover_settings(hover);
         }
         let esc = crate::esc::ESC.try_read(1);
         let erpm = esc.map_or([None; LINES], |s| s.lines.map(|l| l.erpm));
@@ -830,6 +987,7 @@ impl SampleSink for Stepper {
                 )
             });
         }
+        self.log_hover(&out);
         self.log_nav(&out);
         self.log_learner(&out, lrn_due, map_due);
         self.refusals(&out);
@@ -837,6 +995,35 @@ impl SampleSink for Stepper {
 }
 
 impl Stepper {
+    fn log_hover(&mut self, out: &StepOut) {
+        if out.armed && !self.was_armed {
+            let s = self.flight.hover_settings();
+            let f = dflog::Href {
+                ref_n: self.flight.weight_ref_n(),
+                source: s.source as u8,
+                learn: u8::from(s.learn),
+                min_n: s.min_n,
+                max_n: s.max_n,
+                thr_max_g: s.pilot_thrust_max_g,
+                level: fw_flight::hover_ref::hover_level(self.flight.weight_ref_n()),
+            };
+            self.log.push_with(dflog::HREF.length.into(), |b| dflog::encode_href(b, out.t_us, &f));
+        }
+        if let Some(a) = self.flight.take_hover_adoption() {
+            self.hover_count = self.hover_count.wrapping_add(1);
+            self.hover_adopted.write(Some((self.hover_count, a)));
+            let f = dflog::Hadp {
+                old_n: a.old_n,
+                new_n: a.new_n,
+                new_level: a.new_level,
+                secs_s: a.accumulated_s,
+                height_m: a.mean_height_m,
+            };
+            self.log.push_with(dflog::HADP.length.into(), |b| dflog::encode_hadp(b, out.t_us, &f));
+            self.push_msg(out.t_us, &fw_flight::hover_ref::adopt_msg(a.new_n, a.new_level));
+        }
+    }
+
     fn log_learner(&mut self, out: &StepOut, due: bool, map_due: bool) {
         use fw_flight::motor_learn::KNOTS;
         let disarmed = self.was_armed && !out.armed;

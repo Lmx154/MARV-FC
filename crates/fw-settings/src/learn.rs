@@ -10,7 +10,7 @@ const _: () = assert!(MOTORS == Saved::NONE.pairs.len());
 
 pub const COUNT: usize = META + MOTORS * PAIRS;
 
-pub const AT: usize = crate::COUNT - COUNT;
+pub const AT: usize = crate::COUNT - crate::hover::COUNT - COUNT;
 
 const CARD_HASH_MAX: i32 = 0x00FF_FFFF;
 
@@ -101,13 +101,13 @@ mod tests {
         assert_eq!(crate::TABLE[AT].name, "LRN_VER");
         assert_eq!(crate::TABLE[AT + 3].name, "LRN_M0_P0");
         assert_eq!(crate::TABLE[AT + 3 + PAIRS].name, "LRN_M1_P0");
-        assert_eq!(crate::TABLE[crate::COUNT - 1].name, "LRN_M3_P8");
+        assert_eq!(crate::TABLE[crate::COUNT - 1 - crate::hover::COUNT].name, "LRN_M3_P8");
         for m in 0..4 {
             for j in 0..PAIRS {
                 assert_eq!(TABLE[3 + m * PAIRS + j].name, std::format!("LRN_M{m}_P{j}"));
             }
         }
-        assert_eq!(crate::COUNT, 155);
+        assert_eq!(crate::COUNT, 164);
     }
 
     #[test]

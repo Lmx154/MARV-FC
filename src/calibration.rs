@@ -97,6 +97,9 @@ pub fn raise_push(mask: u32) {
     if mask & 1 != 0 {
         crate::flight::push_gains("parameters changed");
     }
+    if mask & 1 != 0 {
+        crate::flight::push_hover("parameters changed");
+    }
 }
 
 pub fn calibrating() -> bool {

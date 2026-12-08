@@ -228,9 +228,31 @@ impl ParamStore for Store {
     }
 
     fn set(&mut self, i: u16, v: ParamValue) -> Result<ParamValue, ParamError> {
+        use fw_settings::hover;
+        let k = usize::from(i).checked_sub(hover::AT).filter(|k| *k < hover::COUNT);
+        let mut station = None;
+        if let Some(k) = k {
+            let armed = crate::esc::flight_spin() || crate::settings::HANDSHAKE.armed() || crate::actions::motor_spin();
+            let values = crate::flight::hover_values().ok_or(ParamError::NotFound)?;
+            if let Err(why) = hover::admit(&values, k, v, armed) {
+                let name = hover::TABLE.get(k).map_or("?", |d| d.name);
+                defmt::info!("[INFO] param {=str} = {}: refused, {=str}", name, v, why);
+                crate::text_fmt(MavSeverity::MAV_SEVERITY_WARNING, format_args!("{}: {}", name, why));
+                return Err(ParamError::Rejected);
+            }
+            if let (hover::K_REF, ParamValue::F32(n)) = (k, v) {
+                station = Some(hover::written_by_station(n));
+            }
+        }
         let (result, notice, configure, live, name) = with(|p| {
+            let result = p.set(i, v);
+            if let (Ok(_), Some(writes)) = (result, station) {
+                for (j, value) in writes {
+                    let _ = p.set((hover::AT + j) as u16, value);
+                }
+            }
             (
-                p.set(i, v),
+                result,
                 p.take_notice(),
                 p.take_configure_mask(),
                 p.take_live_mask(),

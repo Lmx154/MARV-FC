@@ -221,6 +221,7 @@ pub trait Controller {
     fn reset(&mut self);
     fn set_speed_limit_xy(&mut self, _speed_mps: f32) {}
     fn set_gains(&mut self, _gains: &Gains) {}
+    fn set_thrust_ref(&mut self, _weight_ref_n: f32, _pilot_thrust_max_g: f32) {}
     fn attitude_setpoint_quat(&self) -> [f32; 4] {
         [0.0; 4]
     }
