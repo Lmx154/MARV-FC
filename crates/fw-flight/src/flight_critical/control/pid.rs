@@ -3,10 +3,9 @@ use crate::gnc::{Controller, NavState, RateLog, Refused, Saturation, Setpoint, T
 use crate::mahony::DT_MAX_US;
 use crate::notch::{Notch, usable_hz};
 use crate::quat::{conj_quat, down_in_body_norm, mul_quat, pt1_any};
-use crate::tuning::{Gains, Tuning, full_thrust_n, full_thrust_ref_n, mass_ratio};
+use crate::tuning::{Gains, Tuning, full_thrust_ref_n};
 use fw_core::calib::GRAVITY_MPS2;
 use fw_core::esc::LINES;
-use marv_card::MASS;
 
 fn tilt_factor(cos: f32, cos_min: f32, gain: f32) -> f32 {
     let inverted = (gain * cos).clamp(0.0, 1.0);
@@ -130,7 +129,8 @@ pub struct CascadedPid {
 }
 
 impl CascadedPid {
-    pub fn new(tuning: &Tuning, fs_hz: f32) -> Self {
+    pub fn new(tuning: &Tuning, fs_hz: f32, weight_ref_n: f32) -> Self {
+        let mass = weight_ref_n / GRAVITY_MPS2;
         let [p0, p1, p2] = tuning.atc_rat_p_nm_per_rads;
         let [i0, i1, i2] = tuning.atc_rat_i_nm_per_rad;
         let [d0, d1, d2] = tuning.atc_rat_d_nm_per_rads2;
@@ -140,8 +140,8 @@ impl CascadedPid {
             k_y_per_s: tuning.atc_ang_yaw_p_per_s,
             fltd_hz: tuning.atc_rat_fltd_hz,
             ground_thrust_g: tuning.ground_thrust_g,
-            mass_ref: MASS,
-            ground_thrust_n: tuning.ground_thrust_g * MASS * GRAVITY_MPS2,
+            mass_ref: mass,
+            ground_thrust_n: tuning.ground_thrust_g * mass * GRAVITY_MPS2,
             axes: [
                 Axis::new(p0, i0, d0, m0),
                 Axis::new(p1, i1, d1, m1),
@@ -156,7 +156,7 @@ impl CascadedPid {
             speed_dn_mps: tuning.pilot_speed_dn_mps,
             tilt_cos_min: tuning.thr_tilt_cos_min_norm,
             tilt_inverted_gain: tuning.thr_inverted_gain_ratio,
-            thrust_full_n: full_thrust_n(tuning.pilot_thrust_max_g),
+            thrust_full_n: full_thrust_ref_n(tuning.pilot_thrust_max_g, weight_ref_n),
             alt_i_down_mps2: 0.0,
             alt_active: false,
             posxy_p_per_s: tuning.psc_posxy_p_per_s,
@@ -443,7 +443,7 @@ impl Controller for CascadedPid {
     }
 
     fn set_thrust_ref(&mut self, weight_ref_n: f32, pilot_thrust_max_g: f32) {
-        let mass = MASS * mass_ratio(weight_ref_n);
+        let mass = weight_ref_n / GRAVITY_MPS2;
         self.mass_ref = mass;
         self.ground_thrust_n = self.ground_thrust_g * mass * GRAVITY_MPS2;
         self.thrust_full_n = full_thrust_ref_n(pilot_thrust_max_g, weight_ref_n);
@@ -505,7 +505,7 @@ mod tests {
     fn rates(roll_rads: f32) -> Setpoint {
         Setpoint::Rates {
             rates_rads: [roll_rads, 0.0, 0.0],
-            thrust_n: MASS * GRAVITY_MPS2,
+            thrust_n: crate::RIG_MASS_KG * GRAVITY_MPS2,
         }
     }
 
@@ -513,7 +513,7 @@ mod tests {
     fn integrator_holds_when_its_axis_is_limited() {
         let tuning = Tuning::DEFAULT;
         let imax = tuning.atc_rat_imax_nm[0];
-        let mut pid = CascadedPid::new(&tuning, 800.0);
+        let mut pid = CascadedPid::new(&tuning, 800.0, crate::hover_ref::Settings::DEFAULT.ref_n);
         let mut t = 0;
         let mut step = |pid: &mut CascadedPid, sp: f32, lim: bool| {
             pid.update(&nav(t), &rates(sp), &limited(lim)).unwrap();
@@ -565,7 +565,7 @@ mod tests {
             "ground_thrust_g {} outside [0.5/0.7, 1/1.3)",
             tuning.ground_thrust_g
         );
-        let threshold = tuning.ground_thrust_g * MASS * GRAVITY_MPS2;
+        let threshold = tuning.ground_thrust_g * crate::RIG_MASS_KG * GRAVITY_MPS2;
         let below = threshold * 0.999;
         let above = threshold * 1.001;
         assert!(below < threshold && threshold < above);
@@ -573,7 +573,7 @@ mod tests {
             rates_rads: [1.0, -0.5, 0.25],
             thrust_n,
         };
-        let mut pid = CascadedPid::new(&tuning, 800.0);
+        let mut pid = CascadedPid::new(&tuning, 800.0, crate::hover_ref::Settings::DEFAULT.ref_n);
         let mut t = 0;
         let mut step = |pid: &mut CascadedPid, thrust_n: f32| {
             let out = pid
@@ -651,8 +651,8 @@ mod tests {
     #[test]
     fn altitude_thrust_is_the_weight_at_rest_and_follows_the_velocity_law() {
         let t = Tuning::DEFAULT;
-        let hover = MASS * GRAVITY_MPS2;
-        let mut pid = CascadedPid::new(&t, 800.0);
+        let hover = crate::RIG_MASS_KG * GRAVITY_MPS2;
+        let mut pid = CascadedPid::new(&t, 800.0, crate::hover_ref::Settings::DEFAULT.ref_n);
         let out = pid.update(&alt_nav(0, 3.0, 0.0), &alt(3.0, 0.0), &limited(false)).unwrap();
         assert_eq!(out.thrust_n, hover);
         assert_eq!(pid.vertical_integrator(), 0.0);
@@ -662,24 +662,24 @@ mod tests {
             .unwrap();
         let v_sp = t.psc_posz_p_per_s * err;
         assert!(v_sp < t.pilot_speed_dn_mps);
-        let want = MASS * (GRAVITY_MPS2 - t.psc_velz_p_per_s * v_sp);
+        let want = crate::RIG_MASS_KG * (GRAVITY_MPS2 - t.psc_velz_p_per_s * v_sp);
         assert!((out.thrust_n - want).abs() <= 1e-4 * hover, "{} vs {want}", out.thrust_n);
-        let mut pid = CascadedPid::new(&t, 800.0);
+        let mut pid = CascadedPid::new(&t, 800.0, crate::hover_ref::Settings::DEFAULT.ref_n);
         pid.update(&alt_nav(0, 0.0, 0.0), &alt(0.0, 0.0), &limited(false)).unwrap();
         let out = pid.update(&alt_nav(PERIOD_US, 0.0, 0.0), &alt(100.0, 0.0), &limited(false)).unwrap();
-        let want = MASS * (GRAVITY_MPS2 - t.psc_velz_p_per_s * t.pilot_speed_dn_mps);
+        let want = crate::RIG_MASS_KG * (GRAVITY_MPS2 - t.psc_velz_p_per_s * t.pilot_speed_dn_mps);
         assert!((out.thrust_n - want).abs() <= 1e-3 * hover);
         let out = pid.update(&alt_nav(2 * PERIOD_US, 0.0, 0.0), &alt(-100.0, 0.0), &limited(false)).unwrap();
-        let want = (MASS * (GRAVITY_MPS2 + t.psc_velz_p_per_s * t.pilot_speed_up_mps))
-            .min(full_thrust_n(t.pilot_thrust_max_g));
+        let want = (crate::RIG_MASS_KG * (GRAVITY_MPS2 + t.psc_velz_p_per_s * t.pilot_speed_up_mps))
+            .min(full_thrust_ref_n(t.pilot_thrust_max_g, crate::RIG_MASS_KG * GRAVITY_MPS2));
         assert!((out.thrust_n - want).abs() <= 1e-3 * hover);
     }
 
     #[test]
     fn the_tilt_factor_at_each_cosine_and_the_thrust_it_gives() {
         let t = Tuning::DEFAULT;
-        let hover = MASS * GRAVITY_MPS2;
-        let full = full_thrust_n(t.pilot_thrust_max_g);
+        let hover = crate::RIG_MASS_KG * GRAVITY_MPS2;
+        let full = full_thrust_ref_n(t.pilot_thrust_max_g, crate::RIG_MASS_KG * GRAVITY_MPS2);
         let table = [(1.0, 1.0), (0.5, 2.0), (0.1, 10.0), (0.05, 5.0), (0.0, 0.0), (-0.1, 0.0)];
         for (cos, factor) in table {
             let (cos_min, gain) = (t.thr_tilt_cos_min_norm, t.thr_inverted_gain_ratio);
@@ -687,7 +687,7 @@ mod tests {
             let a = libm::acosf(cos);
             let mut n = alt_nav(0, 0.0, 0.0);
             n.attitude_quat = [libm::cosf(a / 2.0), libm::sinf(a / 2.0), 0.0, 0.0];
-            let mut pid = CascadedPid::new(&t, 800.0);
+            let mut pid = CascadedPid::new(&t, 800.0, crate::hover_ref::Settings::DEFAULT.ref_n);
             let out = pid.update(&n, &alt(0.0, 0.0), &limited(false)).unwrap();
             let want = (hover * factor).min(full);
             assert!((out.thrust_n - want).abs() <= 1e-3 * hover, "cos {cos}: {} vs {want}", out.thrust_n);
@@ -705,11 +705,11 @@ mod tests {
             ("high flag, e_v > 0", false, true, 1.0, 0.0, false, 1.0),
         ];
         for (name, low, high, v_ff, v_d, frozen, sign) in cases {
-            let mut pid = CascadedPid::new(&t, 800.0);
+            let mut pid = CascadedPid::new(&t, 800.0, crate::hover_ref::Settings::DEFAULT.ref_n);
             let (i, _) = run_alt(&mut pid, v_ff, v_d, flags(low, high), 200);
             if frozen {
                 assert_eq!(i, 0.0, "{name}");
-                let mut off = CascadedPid::new(&t, 800.0);
+                let mut off = CascadedPid::new(&t, 800.0, crate::hover_ref::Settings::DEFAULT.ref_n);
                 off.antiwindup_off = true;
                 let (i, _) = run_alt(&mut off, v_ff, v_d, flags(low, high), 200);
                 assert!(i * sign > 0.0, "{name}: control {i}");
@@ -717,19 +717,19 @@ mod tests {
                 assert!(i * sign > 0.0, "{name}: {i}");
             }
         }
-        let full = full_thrust_n(t.pilot_thrust_max_g);
-        let mut pid = CascadedPid::new(&t, 800.0);
+        let full = full_thrust_ref_n(t.pilot_thrust_max_g, crate::RIG_MASS_KG * GRAVITY_MPS2);
+        let mut pid = CascadedPid::new(&t, 800.0, crate::hover_ref::Settings::DEFAULT.ref_n);
         let (i, thrust) = run_alt(&mut pid, t.pilot_speed_dn_mps, -t.pilot_speed_dn_mps, flags(false, false), 200);
         assert_eq!(thrust, 0.0);
         assert_eq!(i, 0.0, "own minimum clamp");
-        let mut off = CascadedPid::new(&t, 800.0);
+        let mut off = CascadedPid::new(&t, 800.0, crate::hover_ref::Settings::DEFAULT.ref_n);
         off.antiwindup_off = true;
         assert!(run_alt(&mut off, t.pilot_speed_dn_mps, -t.pilot_speed_dn_mps, flags(false, false), 200).0 > 0.0);
-        let mut pid = CascadedPid::new(&t, 800.0);
+        let mut pid = CascadedPid::new(&t, 800.0, crate::hover_ref::Settings::DEFAULT.ref_n);
         let (i, thrust) = run_alt(&mut pid, 0.0, 3.0 * t.pilot_speed_dn_mps, flags(false, false), 200);
         assert_eq!(thrust, full);
         assert_eq!(i, 0.0, "own maximum clamp");
-        let mut off = CascadedPid::new(&t, 800.0);
+        let mut off = CascadedPid::new(&t, 800.0, crate::hover_ref::Settings::DEFAULT.ref_n);
         off.antiwindup_off = true;
         assert!(run_alt(&mut off, 0.0, 3.0 * t.pilot_speed_dn_mps, flags(false, false), 200).0 < 0.0);
     }
@@ -737,13 +737,13 @@ mod tests {
     #[test]
     fn the_integrator_starts_at_0_at_each_entry_and_stays_within_its_limit() {
         let t = Tuning::DEFAULT;
-        let mut pid = CascadedPid::new(&t, 800.0);
+        let mut pid = CascadedPid::new(&t, 800.0, crate::hover_ref::Settings::DEFAULT.ref_n);
         let (i, thrust) = run_alt(&mut pid, 0.0, 0.5, flags(false, false), 400);
         assert!(i < 0.0 && thrust > 0.0);
         pid.update(&nav(10_000), &rates(0.0), &limited(false)).unwrap();
         let out = pid.update(&alt_nav(10_000 + PERIOD_US, 0.0, 0.5), &alt(0.0, 0.0), &flags(false, false)).unwrap();
         assert_eq!(pid.vertical_integrator(), 0.0);
-        let want = MASS * (GRAVITY_MPS2 - t.psc_velz_p_per_s * -0.5);
+        let want = crate::RIG_MASS_KG * (GRAVITY_MPS2 - t.psc_velz_p_per_s * -0.5);
         assert!((out.thrust_n - want).abs() <= 1e-4 * want, "{} vs {want}", out.thrust_n);
         run_alt(&mut pid, 0.0, 0.5, flags(false, false), 400);
         assert!(pid.vertical_integrator() < 0.0);
@@ -762,22 +762,22 @@ mod tests {
     #[test]
     fn the_ground_rule_in_altitude_uses_this_steps_clamped_thrust() {
         let t = Tuning::DEFAULT;
-        let ground = t.ground_thrust_g * MASS * GRAVITY_MPS2;
+        let ground = t.ground_thrust_g * crate::RIG_MASS_KG * GRAVITY_MPS2;
         let tilted = |v_ff: f32| Setpoint::Altitude {
             attitude_quat: [libm::cosf(0.05), libm::sinf(0.05), 0.0, 0.0],
             heading_rate_rads: 0.0,
             down_m: 0.0,
             velocity_d_mps: v_ff,
         };
-        let low = MASS * (GRAVITY_MPS2 - t.psc_velz_p_per_s * t.pilot_speed_dn_mps);
+        let low = crate::RIG_MASS_KG * (GRAVITY_MPS2 - t.psc_velz_p_per_s * t.pilot_speed_dn_mps);
         assert!(low < ground);
-        let mut pid = CascadedPid::new(&t, 800.0);
+        let mut pid = CascadedPid::new(&t, 800.0, crate::hover_ref::Settings::DEFAULT.ref_n);
         for k in 0..200u64 {
             let out = pid.update(&alt_nav(k * PERIOD_US, 0.0, 0.0), &tilted(t.pilot_speed_dn_mps), &limited(false)).unwrap();
             assert!(out.thrust_n < ground);
             assert_eq!(pid.axes[0].i_nm, 0.0, "step {k}");
         }
-        let mut pid = CascadedPid::new(&t, 800.0);
+        let mut pid = CascadedPid::new(&t, 800.0, crate::hover_ref::Settings::DEFAULT.ref_n);
         for k in 0..200u64 {
             pid.update(&alt_nav(k * PERIOD_US, 0.0, 0.0), &tilted(0.0), &limited(false)).unwrap();
         }
@@ -863,7 +863,7 @@ mod tests {
         let cmds: [[f32; 2]; 4] = [[1.0, 0.0], [-1.0, 0.0], [0.0, 1.0], [0.0, -1.0]];
         for yaw in YAWS {
             for c in cmds {
-                let mut pid = CascadedPid::new(&t, 800.0);
+                let mut pid = CascadedPid::new(&t, 800.0, crate::hover_ref::Settings::DEFAULT.ref_n);
                 pid.update(&pnav(0, [0.0; 3], [0.0; 3], yaw), &pos([0.0; 3], [c[0], c[1], 0.0], yaw), &limited(false)).unwrap();
                 let a = accel_ne(pid.attitude_setpoint_quat());
                 let want = [t.psc_velxy_p_per_s * c[0], t.psc_velxy_p_per_s * c[1]];
@@ -888,11 +888,11 @@ mod tests {
         let t = Tuning::DEFAULT;
         let norm = |p: [f32; 2]| libm::sqrtf(p[0] * p[0] + p[1] * p[1]);
         for (n, yaw) in YAWS.into_iter().enumerate() {
-            let mut pid = CascadedPid::new(&t, 800.0);
+            let mut pid = CascadedPid::new(&t, 800.0, crate::hover_ref::Settings::DEFAULT.ref_n);
             let end = point_mass(&mut pid, yaw, [1.2, 1.6], 40.0, |_| [0.0; 2]);
             std::println!("yaw {} deg: 2 m -> {:.5} m after 40 s", n * 90, norm(end));
             assert!(norm(end) < 0.01, "yaw {yaw}: {end:?}");
-            let mut flipped = CascadedPid::new(&t, 800.0);
+            let mut flipped = CascadedPid::new(&t, 800.0, crate::hover_ref::Settings::DEFAULT.ref_n);
             flipped.rotation_flipped = true;
             let end = point_mass(&mut flipped, yaw, [1.2, 1.6], 10.0, |_| [0.0; 2]);
             std::println!("  control, rotation sign flipped: {:.3} m after 10 s", norm(end));
@@ -907,7 +907,7 @@ mod tests {
     #[test]
     fn n5_p1_drag_and_steady_wind_the_offset_without_the_integrator_and_zero_with_it() {
         let t = Tuning::DEFAULT;
-        let c = DRAG_N_PER_MS / MASS;
+        let c = DRAG_N_PER_MS / crate::RIG_MASS_KG;
         let norm = |p: [f32; 2]| libm::sqrtf(p[0] * p[0] + p[1] * p[1]);
         for (n, yaw) in YAWS.into_iter().enumerate() {
             for wind in [[5.0_f32, 0.0], [0.0, 5.0]] {
@@ -916,12 +916,12 @@ mod tests {
                 let want = a_w / (t.psc_posxy_p_per_s * t.psc_velxy_p_per_s);
                 let mut no_i = t;
                 no_i.psc_velxy_i_per_s2 = 0.0;
-                let mut pid = CascadedPid::new(&no_i, 800.0);
+                let mut pid = CascadedPid::new(&no_i, 800.0, crate::hover_ref::Settings::DEFAULT.ref_n);
                 let end = point_mass(&mut pid, yaw, [0.0; 2], 80.0, drag);
                 std::println!("yaw {} wind {wind:?}: no integrator offset {:.4} m (a_w/(kp kv) = {want:.4}); ", n * 90, norm(end));
                 near_f(norm(end), want, 0.02 * want);
                 assert!(end[0] * wind[0] + end[1] * wind[1] > 0.0);
-                let mut pid = CascadedPid::new(&t, 800.0);
+                let mut pid = CascadedPid::new(&t, 800.0, crate::hover_ref::Settings::DEFAULT.ref_n);
                 let end = point_mass(&mut pid, yaw, [0.0; 2], 200.0, drag);
                 std::println!("  with the integrator: {:.5} m after 200 s", norm(end));
                 assert!(norm(end) < 0.01, "{end:?}");
@@ -938,7 +938,7 @@ mod tests {
         let t = Tuning::DEFAULT;
         let a_max = GRAVITY_MPS2 * libm::tanf(t.angle_max_rad);
         let run = |off: bool| {
-            let mut pid = CascadedPid::new(&t, 800.0);
+            let mut pid = CascadedPid::new(&t, 800.0, crate::hover_ref::Settings::DEFAULT.ref_n);
             pid.antiwindup_off = off;
             let mut worst_tilt: f32 = 0.0;
             let mut worst_i: f32 = 0.0;
@@ -958,7 +958,7 @@ mod tests {
         std::println!("control, anti-windup off: peak tilt {:.4} deg, peak |I| {i:.4}", tilt.to_degrees());
         assert!(tilt <= t.angle_max_rad + 1e-5);
         assert!(i > 0.5 * a_max && i <= a_max * (1.0 + 1e-5), "{i}");
-        let mut pid = CascadedPid::new(&t, 800.0);
+        let mut pid = CascadedPid::new(&t, 800.0, crate::hover_ref::Settings::DEFAULT.ref_n);
         pid.update(&pnav(0, [0.0; 3], [10.0, 0.0, 0.0], 0.0), &pos([0.0; 3], [0.0; 3], 0.0), &limited(false)).unwrap();
         pid.xy_i_mps2 = [4.0, 0.0];
         let mut last = 4.0;
@@ -972,7 +972,7 @@ mod tests {
         for yaw in YAWS {
             for (px, py) in [(50.0, 0.0), (0.0, -50.0), (-3.0, 4.0), (0.0, 0.0)] {
                 for (vx, vy) in [(0.0, 0.0), (15.0, 0.0), (-8.0, 12.0)] {
-                    let mut pid = CascadedPid::new(&t, 800.0);
+                    let mut pid = CascadedPid::new(&t, 800.0, crate::hover_ref::Settings::DEFAULT.ref_n);
                     for k in 0..3u64 {
                         pid.update(&pnav(k * PERIOD_US, [0.0; 3], [vx, vy, 0.0], yaw), &pos([px, py, 0.0], [3.0, -2.0, 0.0], yaw), &limited(false)).unwrap();
                         worst = worst.max(tilt_of(pid.attitude_setpoint_quat()));
@@ -987,7 +987,7 @@ mod tests {
     fn the_velocity_setpoint_is_limited_to_the_speed_in_force() {
         let t = Tuning::DEFAULT;
         for speed in [3.0_f32, 3.1, t.pilot_speed_xy_mps] {
-            let mut pid = CascadedPid::new(&t, 800.0);
+            let mut pid = CascadedPid::new(&t, 800.0, crate::hover_ref::Settings::DEFAULT.ref_n);
             pid.set_speed_limit_xy(speed);
             pid.update(&pnav(0, [0.0; 3], [0.0; 3], 0.0), &pos([100.0, 0.0, 0.0], [0.0; 3], 0.0), &limited(false)).unwrap();
             let a = accel_ne(pid.attitude_setpoint_quat());
@@ -1000,7 +1000,7 @@ mod tests {
     fn n2_the_entry_zeroes_the_horizontal_integrator_and_does_not_advance_it() {
         let t = Tuning::DEFAULT;
         for keep in [false, true] {
-            let mut pid = CascadedPid::new(&t, 800.0);
+            let mut pid = CascadedPid::new(&t, 800.0, crate::hover_ref::Settings::DEFAULT.ref_n);
             pid.entry_keeps_integrator = keep;
             for k in 0..4_000u64 {
                 pid.update(&pnav(k * PERIOD_US, [0.0; 3], [0.0; 3], 0.0), &pos([0.0; 3], [0.5, 0.0, 0.0], 0.0), &limited(false)).unwrap();
@@ -1009,7 +1009,7 @@ mod tests {
             assert!(wound[0] > 0.5, "{wound:?}");
             let others: [(&str, Setpoint); 2] = [
                 ("Altitude", alt(0.0, 0.0)),
-                ("Attitude", Setpoint::Attitude { attitude_quat: [1.0, 0.0, 0.0, 0.0], heading_rate_rads: 0.0, thrust_n: MASS * GRAVITY_MPS2 }),
+                ("Attitude", Setpoint::Attitude { attitude_quat: [1.0, 0.0, 0.0, 0.0], heading_rate_rads: 0.0, thrust_n: crate::RIG_MASS_KG * GRAVITY_MPS2 }),
             ];
             for (name, other) in others {
                 let mut pid2 = pid;
@@ -1036,8 +1036,8 @@ mod tests {
     fn n3_altitude_and_position_share_the_vertical_loop_bit_for_bit() {
         let t = Tuning::DEFAULT;
         let run = |clear: bool| {
-            let mut stay = CascadedPid::new(&t, 800.0);
-            let mut change = CascadedPid::new(&t, 800.0);
+            let mut stay = CascadedPid::new(&t, 800.0, crate::hover_ref::Settings::DEFAULT.ref_n);
+            let mut change = CascadedPid::new(&t, 800.0, crate::hover_ref::Settings::DEFAULT.ref_n);
             change.position_clears_alt_active = clear;
             let mut same = true;
             for k in 0..3_000u64 {
@@ -1062,8 +1062,8 @@ mod tests {
     #[test]
     fn position_with_a_far_target_height_asks_the_same_thrust_as_altitude() {
         let t = Tuning::DEFAULT;
-        let mut a = CascadedPid::new(&t, 800.0);
-        let mut p = CascadedPid::new(&t, 800.0);
+        let mut a = CascadedPid::new(&t, 800.0, crate::hover_ref::Settings::DEFAULT.ref_n);
+        let mut p = CascadedPid::new(&t, 800.0, crate::hover_ref::Settings::DEFAULT.ref_n);
         let n = pnav(0, [0.0, 0.0, 0.0], [0.0; 3], 0.0);
         let ra = a.update(&n, &alt(1.0, 0.0), &limited(false)).unwrap();
         let rp = p.update(&n, &pos([0.0, 0.0, 1.0], [0.0; 3], 0.0), &limited(false)).unwrap();
@@ -1100,9 +1100,9 @@ mod tests {
     #[test]
     fn a_notch_with_no_weight_leaves_the_torques_bit_identical() {
         let t = Tuning::DEFAULT;
-        let base = run_noisy(&mut CascadedPid::new(&t, 800.0), 3000, |_| {});
+        let base = run_noisy(&mut CascadedPid::new(&t, 800.0, crate::hover_ref::Settings::DEFAULT.ref_n), 3000, |_| {});
         let same = |f1: [Option<f32>; LINES], on: bool| {
-            let got = run_noisy(&mut CascadedPid::new(&t, 800.0), 3000, |p| p.set_rotor_hz(f1, on));
+            let got = run_noisy(&mut CascadedPid::new(&t, 800.0, crate::hover_ref::Settings::DEFAULT.ref_n), 3000, |p| p.set_rotor_hz(f1, on));
             got.iter().zip(base.iter()).all(|(a, b)| {
                 a.0.iter().zip(b.0.iter()).all(|(x, y)| x.to_bits() == y.to_bits())
                     && a.1.iter().zip(b.1.iter()).all(|(x, y)| x.to_bits() == y.to_bits())
@@ -1120,7 +1120,7 @@ mod tests {
     #[test]
     fn rate_log_reports_the_frequencies_the_switch_and_the_loop() {
         let t = Tuning::DEFAULT;
-        let mut pid = CascadedPid::new(&t, 800.0);
+        let mut pid = CascadedPid::new(&t, 800.0, crate::hover_ref::Settings::DEFAULT.ref_n);
         pid.set_rotor_hz([Some(100.0), None, Some(f32::NAN), Some(0.0)], true);
         let mut n = nav(0);
         n.rates_rads = [0.25, -0.5, 1.0];
@@ -1145,7 +1145,7 @@ mod tests {
     fn the_d_term_acts_on_the_filtered_measurement_not_on_the_error() {
         let tuning = Tuning::DEFAULT;
         assert!(tuning.atc_rat_d_nm_per_rads2[0] > 0.0);
-        let mut pid = CascadedPid::new(&tuning, 800.0);
+        let mut pid = CascadedPid::new(&tuning, 800.0, crate::hover_ref::Settings::DEFAULT.ref_n);
         pid.update(&nav(0), &rates(0.0), &limited(false)).unwrap();
         pid.update(&nav(PERIOD_US), &rates(5.0), &limited(false)).unwrap();
         assert_eq!(pid.rate_log().d_nm, [0.0; 3], "a setpoint step");
@@ -1169,7 +1169,7 @@ mod tests {
     #[test]
     fn the_attitude_error_gives_rates_by_the_angle_gains_plus_the_heading_rate_along_down() {
         let t = Tuning::DEFAULT;
-        let pid = CascadedPid::new(&t, 800.0);
+        let pid = CascadedPid::new(&t, 800.0, crate::hover_ref::Settings::DEFAULT.ref_n);
         let (s, c) = (libm::sinf(0.05), libm::cosf(0.05));
         let level = [1.0, 0.0, 0.0, 0.0];
         let near = |got: [f32; 3], want: [f32; 3]| got.iter().zip(want).all(|(g, w)| (g - w).abs() <= 1e-6);
@@ -1184,7 +1184,7 @@ mod tests {
 
     #[test]
     fn the_attitude_setpoint_is_the_latest_position_updates_and_zero_after_any_other_update() {
-        let mut pid = CascadedPid::new(&Tuning::DEFAULT, 800.0);
+        let mut pid = CascadedPid::new(&Tuning::DEFAULT, 800.0, crate::hover_ref::Settings::DEFAULT.ref_n);
         let position = |t: u64| (pnav(t, [0.0; 3], [0.0; 3], 0.0), pos([5.0, 0.0, 0.0], [0.0; 3], 0.0));
         let (n, sp) = position(0);
         pid.update(&n, &sp, &limited(false)).unwrap();

@@ -25,11 +25,6 @@ mod gnss;
 mod i2cbus;
 mod imu1;
 mod imu2;
-#[cfg(feature = "inject-imu")]
-mod imu_inject;
-#[cfg(any(feature = "inject", feature = "inject-mag"))]
-mod inject;
-mod learn;
 mod led;
 mod logdl;
 mod logger;
@@ -91,17 +86,10 @@ bind_interrupts!(struct Irqs {
     USBCTRL_IRQ => InterruptHandler<USB>;
 });
 
-#[cfg(not(feature = "f4-negative"))]
 bind_interrupts!(pub struct DmaIrqs {
     DMA_IRQ_0 => dma::InterruptHandler<DMA_CH0>, dma::InterruptHandler<DMA_CH1>,
         dma::InterruptHandler<DMA_CH2>, dma::InterruptHandler<DMA_CH3>,
         dma::InterruptHandler<DMA_CH5>;
-});
-#[cfg(feature = "f4-negative")]
-bind_interrupts!(pub struct DmaIrqs {
-    DMA_IRQ_0 => dma::InterruptHandler<DMA_CH0>, dma::InterruptHandler<DMA_CH1>,
-        dma::InterruptHandler<DMA_CH2>, dma::InterruptHandler<DMA_CH3>,
-        dma::InterruptHandler<DMA_CH5>, dma::InterruptHandler<embassy_rp::peripherals::DMA_CH6>;
 });
 
 type UsbDriver = Driver<'static, USB>;
@@ -216,7 +204,6 @@ fn core1_main(
     esc_test: fw_core::xcore::TripleReader<'static, fw_core::esc::TestCmd>,
     flight_rc: Option<fw_core::xcore::TripleReader<'static, fw_core::rc::RcSample>>,
     steer: Option<&'static mut crate::flight::BoardMix>,
-    learner: Option<&'static mut fw_flight::motor_learn::Learner>,
 ) -> ! {
     let table = CORE1_VECTOR_TABLE.0.get() as u32;
     // SAFETY: MARV-S-015
@@ -252,7 +239,7 @@ fn core1_main(
         if let Ok(token) = fbeat() {
             spawner.spawn(token);
         }
-        if let Ok(token) = imu1::task(imu1, imu1_period_us, flight_rc, steer, learner) {
+        if let Ok(token) = imu1::task(imu1, imu1_period_us, flight_rc, steer) {
             spawner.spawn(token);
         }
         if let Ok(token) = imu2::task(imu2, imu2_period_us) {
@@ -997,91 +984,6 @@ async fn beat0() -> ! {
     .await
 }
 
-#[cfg(feature = "stall-core0")]
-#[embassy_executor::task]
-async fn stall() {
-    watchdog::RUNNING0.store(task::TEST, Ordering::Relaxed);
-    Timer::after(Duration::from_secs(20)).await;
-    watchdog::RUNNING0.store(task::TEST, Ordering::Relaxed);
-    if !watchdog::HANG_ARMED.swap(false, Ordering::Relaxed) {
-        return;
-    }
-    let imus = [("IMU1", &imu1::CELLS), ("IMU2", &imu2::CELLS)];
-    let before = imus.map(|(_, cells)| cells.read());
-    let begun = Instant::now();
-    while begun.elapsed() < Duration::from_millis(1200) {
-        core::hint::spin_loop();
-    }
-    let ended = Instant::now();
-    let after = imus.map(|(_, cells)| cells.read());
-    for (((name, _), before), after) in imus.iter().zip(before).zip(after) {
-        let (s0, e0) = before.map_or((0, 0), |s| (s.samples, s.health.errors));
-        let (s1, e1) = after.map_or((0, 0), |s| (s.samples, s.health.errors));
-        defmt::info!(
-            "[INFO] stall-core0: spun from {=u64} to {=u64} ms; {=str} samples {=u32} -> {=u32} (+{=u32}), errors {=u32} -> {=u32}",
-            begun.as_millis(),
-            ended.as_millis(),
-            name,
-            s0,
-            s1,
-            s1.wrapping_sub(s0),
-            e0,
-            e1
-        );
-    }
-}
-
-#[cfg(feature = "stack-negative")]
-#[inline(never)]
-fn stack_dive(limit: u32, depth: u32) -> u32 {
-    let mut frame = [0u32; 64];
-    for (i, w) in frame.iter_mut().enumerate() {
-        // SAFETY: MARV-S-016
-        unsafe { core::ptr::write_volatile(w, 0x5AC0_0000 | i as u32) };
-    }
-    let below = if cortex_m::register::msp::read() > limit {
-        stack_dive(limit, depth + 1)
-    } else {
-        depth
-    };
-    core::hint::black_box(&frame);
-    below
-}
-
-#[cfg(feature = "stack-negative")]
-#[embassy_executor::task]
-async fn stack_negative() {
-    watchdog::RUNNING0.store(task::TEST, Ordering::Relaxed);
-    Timer::after(Duration::from_secs(10)).await;
-    watchdog::RUNNING0.store(task::TEST, Ordering::Relaxed);
-    if !watchdog::HANG_ARMED.swap(false, Ordering::Relaxed) {
-        return;
-    }
-    unsafe extern "C" {
-        static _stack_end: u32;
-    }
-    let end = core::ptr::addr_of!(_stack_end) as u32;
-    let probe = (end - 1024) as *const u32;
-    // SAFETY: MARV-S-017
-    let before = unsafe { core::ptr::read_volatile(probe) };
-    defmt::info!(
-        "[INFO] stack-negative: _stack_end {=u32:#010x}, MSP {=u32:#010x}, MSPLIM {=u32:#010x}; diving to {=u32:#010x}",
-        end,
-        cortex_m::register::msp::read(),
-        cortex_m::register::msplim::read(),
-        end - 2048
-    );
-    let depth = stack_dive(end - 2048, 0);
-    // SAFETY: MARV-S-017
-    let after = unsafe { core::ptr::read_volatile(probe) };
-    defmt::error!(
-        "[FAIL] stack-negative: recursed {=u32} frames to 2 KiB below _stack_end and no fault; word at _stack_end-1024 {=u32:#010x} -> {=u32:#010x}",
-        depth,
-        before,
-        after
-    );
-}
-
 fn imu_setups() -> (
     fw_settings::imu::Imu1Setup,
     fw_settings::imu::Imu2Setup,
@@ -1154,23 +1056,15 @@ async fn main(spawner: Spawner) {
     );
 
     interrupt::DMA_IRQ_0.disable();
-    #[cfg(feature = "f4-negative")]
-    let _channel = embassy_rp::dma::Channel::new(p.DMA_CH6, DmaIrqs);
     let dma_irq0_on = interrupt::DMA_IRQ_0.is_enabled();
     check(
         !dma_irq0_on,
         "DMA_IRQ_0 not enabled on core 0, enabled",
         u32::from(dma_irq0_on),
     );
-    #[cfg(feature = "f4-negative")]
-    interrupt::DMA_IRQ_0.disable();
 
     store::init();
     settings::init(p.FLASH);
-    #[cfg(feature = "guard-negative")]
-    settings::guard_negative();
-    #[cfg(feature = "corrupt-newest")]
-    settings::corrupt_newest();
     settings::boot();
     let (imu1_setup, imu2_setup, board) = imu_setups();
     calibration::init(board);
@@ -1222,7 +1116,6 @@ async fn main(spawner: Spawner) {
     let steer_core = flight::steer_core();
     let vert = flight::vert();
     let steer = flight::steer(steer_core, vert);
-    let learner = flight::learner();
     unsafe extern "C" {
         static __vector_table: u32;
         static __vector_table_end: u32;
@@ -1244,7 +1137,6 @@ async fn main(spawner: Spawner) {
             esc_test,
             flight_rc,
             steer,
-            learner,
         )
     });
 
@@ -1300,14 +1192,6 @@ async fn main(spawner: Spawner) {
     watchdog::start_monitor(wd);
     #[cfg(feature = "hang-flight")]
     spawner.spawn(defmt::unwrap!(watchdog::hang_flight_arm()));
-    #[cfg(feature = "stall-core0")]
-    spawner.spawn(defmt::unwrap!(stall()));
-    #[cfg(feature = "stack-negative")]
-    spawner.spawn(defmt::unwrap!(stack_negative()));
-    #[cfg(feature = "save-loop")]
-    spawner.spawn(defmt::unwrap!(settings::save_loop()));
-    #[cfg(feature = "lease-hold")]
-    spawner.spawn(defmt::unwrap!(settings::lease_hold()));
     #[cfg(feature = "xip-park")]
     spawner.spawn(defmt::unwrap!(xip_park::task()));
 

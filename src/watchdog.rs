@@ -352,7 +352,7 @@ pub fn reboot_ack_handed(now_ms: u32) {
     }
 }
 
-#[cfg(any(feature = "hang-core0", feature = "spin-1s", feature = "hang-irqoff"))]
+#[cfg(any(feature = "hang-core0", feature = "hang-irqoff"))]
 pub fn hang_point_core0() {
     if Instant::now() < Instant::from_secs(20) || !HANG_ARMED.swap(false, Ordering::Relaxed) {
         return;
@@ -378,21 +378,6 @@ pub fn hang_point_core0() {
         loop {
             core::hint::spin_loop();
         }
-    }
-    #[cfg(feature = "spin-1s")]
-    {
-        defmt::info!(
-            "[INFO] spin-1s: BARO spins 1.0 s from {=u64} ms",
-            begun.as_millis()
-        );
-        while begun.elapsed() < Duration::from_millis(1000) {
-            core::hint::spin_loop();
-        }
-        defmt::info!(
-            "[INFO] spin-1s: spun from {=u64} to {=u64} ms",
-            begun.as_millis(),
-            Instant::now().as_millis()
-        );
     }
 }
 

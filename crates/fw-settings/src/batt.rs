@@ -18,7 +18,7 @@ pub const FS_CRT_ACT: &str = "BATT_FS_CRT_ACT";
 
 pub const FS_COUNT: usize = 5;
 
-pub const FS_AT: usize = crate::COUNT - crate::hover::COUNT - crate::learn::COUNT - FS_COUNT;
+pub const FS_AT: usize = crate::COUNT - crate::hover::COUNT - FS_COUNT;
 
 const A_SCALE_PLACEHOLDER_V_PER_A: f32 = 0.02;
 

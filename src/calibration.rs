@@ -395,16 +395,6 @@ pub fn start_mag() -> bool {
     true
 }
 
-#[cfg(feature = "inject-mag-rotation")]
-fn injected(seq: u32) -> [f32; 3] {
-    let mut p = [10.0, -20.0, 30.0];
-    let i = (seq / 100 % 6) as usize;
-    if let Some(x) = p.get_mut(i / 2) {
-        *x += if i.is_multiple_of(2) { 50.0 } else { -50.0 };
-    }
-    p
-}
-
 fn observe_mag() -> Option<(MagOutcome, u8)> {
     let sample = MAG.latest.try_get();
     CORE0.lock(|c| {
@@ -417,11 +407,6 @@ fn observe_mag() -> Option<(MagOutcome, u8)> {
             ..
         }) = sample
         {
-            #[cfg(feature = "inject-mag-rotation")]
-            let raw = {
-                let _ = raw;
-                injected(seq)
-            };
             cal.push(seq, t_us, raw);
         }
         Some((cal.outcome(), cal.percent()))

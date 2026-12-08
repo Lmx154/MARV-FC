@@ -141,7 +141,7 @@ fn smallest(v: &[f32; 4]) -> f32 {
 mod tests {
     use super::*;
     use fw_core::calib::GRAVITY_MPS2;
-    use marv_card::{MASS, ROTORS};
+    use marv_card::ROTORS;
 
     const NO_FLAGS: Saturation = Saturation {
         roll: false,
@@ -178,7 +178,7 @@ mod tests {
     #[test]
     fn allocator_signs_follow_the_conventions() {
         let mut alloc = CardAllocator::new();
-        let hover = MASS * GRAVITY_MPS2;
+        let hover = crate::RIG_MASS_KG * GRAVITY_MPS2;
         let base = alloc.allocate(&demand(hover, [0.0; 3]));
         assert_eq!(base.saturation, NO_FLAGS);
         let w = libm::sqrtf(hover / (4.0 * K_F));
@@ -216,7 +216,7 @@ mod tests {
     #[test]
     fn allocator_gives_up_yaw_first() {
         let mut alloc = CardAllocator::new();
-        let hover = MASS * GRAVITY_MPS2;
+        let hover = crate::RIG_MASS_KG * GRAVITY_MPS2;
         let (tx, tz) = (0.1, 10.0);
         let d = demand(hover, [tx, 0.0, tz]);
         let (u, sat) = alloc.thrusts(&d);
@@ -253,7 +253,7 @@ mod tests {
     #[test]
     fn roll_and_pitch_are_given_up_after_yaw_and_the_collective_is_only_lowered() {
         let alloc = CardAllocator::new();
-        let hover = MASS * GRAVITY_MPS2;
+        let hover = crate::RIG_MASS_KG * GRAVITY_MPS2;
         let (u, sat) = alloc.thrusts(&demand(hover, [10.0, 0.0, 0.0]));
         assert!(sat.roll && sat.pitch && !sat.yaw, "{sat:?}");
         for t in u {

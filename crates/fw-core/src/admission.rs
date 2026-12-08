@@ -29,8 +29,6 @@ pub enum Action {
     Reboot,
     DeviceRestart(MarvDevice),
     DeviceSelfTest(MarvDevice),
-    LearnSave,
-    LearnClear,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,9 +48,7 @@ impl Action {
             Self::StorageReload
             | Self::StorageSave
             | Self::StorageDefaultsAll
-            | Self::StorageDefaultsCalibration
-            | Self::LearnSave
-            | Self::LearnClear => ActionClass::Storage,
+            | Self::StorageDefaultsCalibration => ActionClass::Storage,
             Self::Reboot => ActionClass::Reboot,
             Self::DeviceRestart(_) | Self::DeviceSelfTest(_) => ActionClass::Device,
         }
@@ -310,7 +306,7 @@ impl ActionBook {
         self.admit_action(action, req, link, armed, now_ms)
     }
 
-    pub fn admit_action(
+    fn admit_action(
         &mut self,
         action: Action,
         req: &CommandRequest,
@@ -364,10 +360,7 @@ impl ActionBook {
             .as_ref()
             .filter(|r| r.result.is_none())
             .filter(|r| {
-                matches!(
-                    r.action,
-                    Action::StorageSave | Action::StorageReload | Action::LearnSave | Action::LearnClear
-                )
+                matches!(r.action, Action::StorageSave | Action::StorageReload)
             })
             .map(|r| (r.action, r.generation))
     }
@@ -394,26 +387,22 @@ impl ActionBook {
     }
 
     pub fn finish(&mut self, now_ms: u64, result: MavResult) -> bool {
-        self.finish_outcome(now_ms, CommandOutcome::new(result))
+        self.finish_if(now_ms, None, result)
     }
 
-    pub fn finish_outcome(&mut self, now_ms: u64, outcome: CommandOutcome) -> bool {
-        self.finish_if(now_ms, None, outcome)
+    pub fn finish_job(&mut self, now_ms: u64, generation: u32, result: MavResult) -> bool {
+        self.finish_if(now_ms, Some(generation), result)
     }
 
-    pub fn finish_job(&mut self, now_ms: u64, generation: u32, outcome: CommandOutcome) -> bool {
-        self.finish_if(now_ms, Some(generation), outcome)
-    }
-
-    fn finish_if(&mut self, now_ms: u64, generation: Option<u32>, outcome: CommandOutcome) -> bool {
+    fn finish_if(&mut self, now_ms: u64, generation: Option<u32>, result: MavResult) -> bool {
         self.expire(now_ms);
         match self.slot.as_mut() {
             Some(run)
                 if run.result.is_none()
                     && generation.is_none_or(|g| g == run.generation)
-                    && outcome.result != MavResult::MAV_RESULT_IN_PROGRESS =>
+                    && result != MavResult::MAV_RESULT_IN_PROGRESS =>
             {
-                run.result = Some(outcome);
+                run.result = Some(CommandOutcome::new(result));
                 self.reap();
                 true
             }
@@ -1023,10 +1012,6 @@ mod tests {
         assert_eq!(d.effect, Effect::Start(Action::StorageSave));
     }
 
-    const LRN: MavCmd = MavCmd::MAV_CMD_USER_1;
-    const LRN_SAVE: [f32; 7] = [2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
-    const LRN_CLEAR: [f32; 7] = [3.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
-
     #[test]
     fn every_action_has_its_class_and_maximum_duration() {
         use Action::*;
@@ -1039,8 +1024,6 @@ mod tests {
             (StorageSave, ActionClass::Storage, STORAGE_MAX_MS),
             (StorageDefaultsAll, ActionClass::Storage, STORAGE_MAX_MS),
             (StorageDefaultsCalibration, ActionClass::Storage, STORAGE_MAX_MS),
-            (LearnSave, ActionClass::Storage, STORAGE_MAX_MS),
-            (LearnClear, ActionClass::Storage, STORAGE_MAX_MS),
             (Reboot, ActionClass::Reboot, REBOOT_MAX_MS),
             (DeviceRestart(MARV_DEVICE_IMU1), ActionClass::Device, DEVICE_MAX_MS),
             (DeviceSelfTest(MARV_DEVICE_MAG), ActionClass::Device, DEVICE_MAX_MS),
@@ -1087,74 +1070,26 @@ mod tests {
     }
 
     #[test]
-    fn admit_action_learn_armed_busy_retransmission() {
-        assert_eq!(Action::LearnSave.class(), ActionClass::Storage);
-        assert_eq!(Action::LearnClear.max_duration_ms(), STORAGE_MAX_MS);
-        let save = req(LRN, LRN_SAVE, GCS);
-        let mut b = ActionBook::new();
-        let d = b.admit_action(Action::LearnSave, &save, 1, true, 0);
-        assert_eq!(d.outcome.result, MavResult::MAV_RESULT_TEMPORARILY_REJECTED);
-        assert_eq!(d.effect, Effect::None);
-        assert_eq!(b.running(), None);
-        assert!(!b.busy(0));
-        admit(&mut b, &req(STO, SAVE, GCS), false, false, 10);
-        let d = b.admit_action(Action::LearnClear, &req(LRN, LRN_CLEAR, GCS), 1, false, 20);
-        assert_eq!(d.outcome.result, MavResult::MAV_RESULT_TEMPORARILY_REJECTED);
-        assert_eq!(d.effect, Effect::None);
-        assert_eq!(b.running(), Some(Action::StorageSave));
-        let mut b = ActionBook::new();
-        let d = b.admit_action(Action::LearnSave, &save, 1, false, 100);
-        assert_eq!(d.outcome, CommandOutcome::in_progress(0));
-        assert_eq!(d.effect, Effect::Start(Action::LearnSave));
-        assert_eq!(b.running(), Some(Action::LearnSave));
-        assert!(b.busy(100));
-        let d = admit(&mut b, &req(STO, SAVE, GCS), false, false, 110);
-        assert_eq!(d.outcome.result, MavResult::MAV_RESULT_TEMPORARILY_REJECTED);
-        let d = b.admit_action(Action::LearnClear, &req(LRN, LRN_CLEAR, GCS), 1, false, 110);
-        assert_eq!(d.outcome.result, MavResult::MAV_RESULT_TEMPORARILY_REJECTED);
-        let d = b.admit_action(Action::LearnSave, &req(LRN, LRN_SAVE, OTHER), 1, false, 110);
-        assert_eq!(d.outcome.result, MavResult::MAV_RESULT_TEMPORARILY_REJECTED);
-        for (armed, link) in [(false, 1), (true, 1), (true, 0)] {
-            let d = b.admit_action(Action::LearnSave, &save, link, armed, 120);
-            assert_eq!(d.outcome, CommandOutcome::in_progress(0));
-            assert_eq!(d.effect, Effect::None);
-        }
-        assert_eq!(b.running(), Some(Action::LearnSave));
-        assert_eq!(b.tick(100 + STORAGE_MAX_MS - 1), None);
-        assert_eq!(b.tick(100 + STORAGE_MAX_MS), Some(Action::LearnSave));
-        assert_eq!(
-            b.next_ack(1, 100 + STORAGE_MAX_MS).map(|a| a.outcome),
-            Some(CommandOutcome::new(MavResult::MAV_RESULT_FAILED))
-        );
-    }
-
-    #[test]
-    fn finish_outcome_carries_result_param2_in_the_late_ack() {
-        let save = req(LRN, LRN_SAVE, GCS);
-        for (result, code) in [
-            (MavResult::MAV_RESULT_ACCEPTED, 17),
-            (MavResult::MAV_RESULT_FAILED, 5),
-            (MavResult::MAV_RESULT_DENIED, 1),
-            (MavResult::MAV_RESULT_DENIED, 2),
-        ] {
+    fn finish_carries_the_result_in_the_late_ack() {
+        let save = req(STO, SAVE, GCS);
+        for result in [MavResult::MAV_RESULT_ACCEPTED, MavResult::MAV_RESULT_FAILED, MavResult::MAV_RESULT_DENIED] {
             let mut b = ActionBook::new();
-            b.admit_action(Action::LearnSave, &save, 1, false, 1_000);
-            let fin = CommandOutcome { result, progress: 0, result_param2: code };
-            assert!(!b.finish_outcome(1_100, CommandOutcome { result_param2: 9, ..CommandOutcome::in_progress(0) }));
-            assert!(b.finish_outcome(1_100, fin));
-            assert!(!b.finish_outcome(1_101, CommandOutcome::new(MavResult::MAV_RESULT_ACCEPTED)));
+            b.admit(&save, 1, false, false, 1_000);
+            let fin = CommandOutcome::new(result);
+            assert!(!b.finish(1_100, MavResult::MAV_RESULT_IN_PROGRESS));
+            assert!(b.finish(1_100, result));
+            assert!(!b.finish(1_101, MavResult::MAV_RESULT_ACCEPTED));
             assert_eq!(b.next_ack(0, 1_200), None);
             assert_eq!(
                 b.next_ack(1, 1_200),
-                Some(LateAck { command: LRN, target: GCS, outcome: fin })
+                Some(LateAck { command: STO, target: GCS, outcome: fin })
             );
             assert_eq!(b.next_ack(1, 1_201), None);
             assert!(!b.busy(1_201));
         }
         let mut b = ActionBook::new();
-        b.admit_action(Action::LearnClear, &req(LRN, LRN_CLEAR, GCS), 0, false, 0);
-        let late = CommandOutcome { result: MavResult::MAV_RESULT_ACCEPTED, progress: 0, result_param2: 3 };
-        assert!(!b.finish_outcome(STORAGE_MAX_MS, late));
+        b.admit(&req(STO, SAVE, GCS), 0, false, false, 0);
+        assert!(!b.finish(STORAGE_MAX_MS, MavResult::MAV_RESULT_ACCEPTED));
         assert_eq!(
             b.next_ack(0, STORAGE_MAX_MS).map(|a| a.outcome),
             Some(CommandOutcome::new(MavResult::MAV_RESULT_FAILED))
@@ -1184,11 +1119,11 @@ mod tests {
         assert_eq!(d.effect, Effect::Start(Action::StorageSave));
         let (_, new) = b.saver_job(t).expect("the new save is the job");
         assert_ne!(new, old);
-        assert!(!b.finish_job(t + 1, old, CommandOutcome::new(MavResult::MAV_RESULT_ACCEPTED)));
+        assert!(!b.finish_job(t + 1, old, MavResult::MAV_RESULT_ACCEPTED));
         assert_eq!(b.running(), Some(Action::StorageSave));
         assert_eq!(b.next_ack(0, t + 1), None, "no final ACK for the new save");
         let fin = CommandOutcome::new(MavResult::MAV_RESULT_FAILED);
-        assert!(b.finish_job(t + 2, new, fin));
+        assert!(b.finish_job(t + 2, new, fin.result));
         assert_eq!(b.next_ack(0, t + 2).map(|a| (a.target, a.outcome)), Some((OTHER, fin)));
     }
 
@@ -1199,8 +1134,6 @@ mod tests {
         let jobs = [
             (Action::StorageSave, req(STO, SAVE, GCS)),
             (Action::StorageReload, req(STO, [0.0; 7], GCS)),
-            (Action::LearnSave, req(LRN, LRN_SAVE, GCS)),
-            (Action::LearnClear, req(LRN, LRN_CLEAR, GCS)),
         ];
         for (action, r) in jobs {
             let mut b = ActionBook::new();
@@ -1268,16 +1201,8 @@ mod tests {
             hil: bool,
             now: u64,
         ) -> Decision;
-        fn admit_action(
-            &mut self,
-            action: Action,
-            r: &CommandRequest,
-            link: u8,
-            armed: bool,
-            now: u64,
-        ) -> Decision;
         fn progress(&mut self, now: u64, pct: u8);
-        fn finish(&mut self, now: u64, generation: u32, outcome: CommandOutcome) -> bool;
+        fn finish(&mut self, now: u64, generation: u32, result: MavResult) -> bool;
         fn job(&self) -> Option<u32>;
         fn poll(&mut self, link: u8, now: u64) -> Option<LateAck>;
     }
@@ -1293,21 +1218,11 @@ mod tests {
         ) -> Decision {
             ActionBook::admit(self, r, link, armed, hil, now)
         }
-        fn admit_action(
-            &mut self,
-            action: Action,
-            r: &CommandRequest,
-            link: u8,
-            armed: bool,
-            now: u64,
-        ) -> Decision {
-            ActionBook::admit_action(self, action, r, link, armed, now)
-        }
         fn progress(&mut self, now: u64, pct: u8) {
             self.set_progress(now, pct);
         }
-        fn finish(&mut self, now: u64, generation: u32, outcome: CommandOutcome) -> bool {
-            self.finish_job(now, generation, outcome)
+        fn finish(&mut self, now: u64, generation: u32, result: MavResult) -> bool {
+            self.finish_job(now, generation, result)
         }
         fn job(&self) -> Option<u32> {
             self.slot.as_ref().filter(|r| r.result.is_none()).map(|r| r.generation)
@@ -1322,7 +1237,6 @@ mod tests {
         RepeatFinal,
         AnyLink,
         NoPacing,
-        LoseParam2,
         StaleFinish,
     }
 
@@ -1349,28 +1263,14 @@ mod tests {
             }
             d
         }
-        fn admit_action(
-            &mut self,
-            action: Action,
-            r: &CommandRequest,
-            link: u8,
-            armed: bool,
-            now: u64,
-        ) -> Decision {
-            let d = self.inner.admit_action(action, r, link, armed, now);
-            if matches!(d.effect, Effect::Start(_)) {
-                self.origin = link;
-            }
-            d
-        }
         fn progress(&mut self, now: u64, pct: u8) {
             self.inner.set_progress(now, pct);
         }
-        fn finish(&mut self, now: u64, generation: u32, outcome: CommandOutcome) -> bool {
+        fn finish(&mut self, now: u64, generation: u32, result: MavResult) -> bool {
             if self.mode == Break::StaleFinish {
-                self.inner.finish_outcome(now, outcome)
+                self.inner.finish(now, result)
             } else {
-                self.inner.finish_job(now, generation, outcome)
+                self.inner.finish_job(now, generation, result)
             }
         }
         fn job(&self) -> Option<u32> {
@@ -1382,13 +1282,10 @@ mod tests {
             } else {
                 link
             };
-            if let Some(mut a) = self.inner.next_ack(real_link, now) {
+            if let Some(a) = self.inner.next_ack(real_link, now) {
                 if a.outcome.result == MavResult::MAV_RESULT_IN_PROGRESS {
                     self.last_progress = Some(a);
                 } else {
-                    if self.mode == Break::LoseParam2 {
-                        a.outcome.result_param2 = 0;
-                    }
                     self.last_final = Some(a);
                 }
                 return Some(a);
@@ -1424,8 +1321,6 @@ mod tests {
             (DEV, dev(4.0, 2.0)),
             (MavCmd::MAV_CMD_NAV_TAKEOFF, [0.0; 7]),
         ];
-        let mut extra = Rng(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1);
-        let learn: [(MavCmd, [f32; 7]); 2] = [(LRN, LRN_SAVE), (LRN, LRN_CLEAR)];
         let mut stale = Rng(seed.wrapping_mul(0x94D0_49BB_1331_11EB) | 1);
         let (mut cur_gen, mut prev_gen): (Option<u32>, Option<u32>) = (None, None);
         let mut now = rng.below(100_000);
@@ -1485,20 +1380,11 @@ mod tests {
             match rng.below(8) {
                 0 | 1 => {
                     let (cmd, params) = cmds[rng.below(8) as usize];
-                    let (cmd, params) = if extra.below(5) == 0 {
-                        learn[extra.below(2) as usize]
-                    } else {
-                        (cmd, params)
-                    };
                     let sender = senders[rng.below(2) as usize];
                     let link = rng.below(2) as u8;
                     let (armed, hil) = (rng.below(8) == 0, rng.below(6) == 0);
                     let r = req(cmd, params, sender);
-                    let d = match (cmd, params[0]) {
-                        (LRN, 2.0) => src.admit_action(Action::LearnSave, &r, link, armed, now),
-                        (LRN, _) => src.admit_action(Action::LearnClear, &r, link, armed, now),
-                        _ => src.admit(&r, link, armed, hil, now),
-                    };
+                    let d = src.admit(&r, link, armed, hil, now);
                     if let Effect::Start(_) = d.effect {
                         if cur.as_ref().is_some_and(|c| !c.final_seen) {
                             return Err(
@@ -1527,11 +1413,10 @@ mod tests {
                         MavResult::MAV_RESULT_FAILED,
                         MavResult::MAV_RESULT_DENIED,
                     ][rng.below(3) as usize];
-                    let code = [0, 1, 2, 5, 17][extra.below(5) as usize];
-                    let o = CommandOutcome { result: r, progress: 0, result_param2: code };
+                    let o = CommandOutcome::new(r);
                     let old = prev_gen.filter(|_| stale.below(3) == 0);
                     let generation = old.or(cur_gen).unwrap_or(0);
-                    let accepted = src.finish(now, generation, o);
+                    let accepted = src.finish(now, generation, r);
                     if accepted && old.is_some() {
                         return Err("a stale finish ended the action in the books".into());
                     }
@@ -1588,7 +1473,7 @@ mod tests {
 
     #[test]
     fn i5_3_checker_catches_broken_books() {
-        for mode in [Break::RepeatFinal, Break::AnyLink, Break::NoPacing, Break::LoseParam2, Break::StaleFinish] {
+        for mode in [Break::RepeatFinal, Break::AnyLink, Break::NoPacing, Break::StaleFinish] {
             let mut caught = 0u32;
             for seed in 1..=10_000u64 {
                 let mut b = Broken {

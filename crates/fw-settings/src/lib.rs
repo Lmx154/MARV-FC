@@ -24,7 +24,6 @@ pub mod flight;
 pub mod gnss;
 pub mod hover;
 pub mod imu;
-pub mod learn;
 pub mod led;
 pub mod mag;
 pub mod rc;
@@ -49,7 +48,6 @@ pub const COUNT: usize = baro::COUNT
     + gnss::SET_COUNT
     + flight::COUNT
     + batt::FS_COUNT
-    + learn::COUNT
     + hover::COUNT;
 
 const _: () = assert!(COUNT <= fw_core::record::MAX_ENTRIES);
@@ -174,12 +172,6 @@ const fn concat() -> [ParamDef; COUNT] {
         i += 1;
     }
     i = 0;
-    while i < learn::COUNT {
-        out[n] = learn::TABLE[i];
-        n += 1;
-        i += 1;
-    }
-    i = 0;
     while i < hover::COUNT {
         out[n] = hover::TABLE[i];
         n += 1;
@@ -211,9 +203,9 @@ mod tests {
     }
 
     #[test]
-    fn the_table_is_append_only_so_the_first_155_parameters_keep_their_names_and_order() {
-        const PINNED: usize = 155;
-        const PINNED_HASH: u64 = 493_131_526_296_514_680;
+    fn the_table_is_append_only_so_the_first_125_parameters_keep_their_names_and_order() {
+        const PINNED: usize = 125;
+        const PINNED_HASH: u64 = 12_331_475_701_037_419_061;
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
         for def in TABLE.iter().take(PINNED) {
             for byte in def.name.bytes().chain([0]) {
@@ -247,7 +239,6 @@ mod tests {
             .chain(gnss::SET_TABLE.iter())
             .chain(flight::TABLE.iter())
             .chain(batt::FS_TABLE.iter())
-            .chain(learn::TABLE.iter())
             .chain(hover::TABLE.iter());
         for def in &TABLE {
             assert_eq!(def.name, expected.next().unwrap().name);

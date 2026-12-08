@@ -22,7 +22,7 @@ Classes (see docs/resources.md R1 to R5 for the layout):
   ram_text gaps        alignment bytes between the symbols of .ram_text's code
   .data                the whole section: the flash-operation routines and qmi-psram's, the flight log ring, the statics with a non-zero start value
   .bss pools           the task pools, `<task>::POOL` (the futures, with the executor's task header)
-  .bss estimators      flight::STEER_CORE, VERT, STEER, LEARNER
+  .bss estimators      flight::STEER_CORE, VERT, STEER
   .bss core 1 stack    CORE1_STACK
   .bss settings        settings::BUFS
   .bss other           the rest of .bss
@@ -70,7 +70,7 @@ CLASSES = [
     ("rodata_core0", "constants, core 0 only", 51962),
     ("data", ".data", 29504),
     ("bss_pools", ".bss task pools", 97000),
-    ("bss_estimators", ".bss estimators + learner", 40824),
+    ("bss_estimators", ".bss estimators", 40824),
     ("bss_core1_stack", ".bss CORE1_STACK", 16416),
     ("bss_settings_bufs", ".bss settings::BUFS", 12289),
     ("bss_other", ".bss other", None),
@@ -304,7 +304,7 @@ DATA_RULES = [
     (crc.DATA_ROOT_RE, MUST, "core 1 (pointer handed over by core 0)",
      "the estimators' state: built by core 0, then read and written by core 1 at every IMU sample; the closure cannot see a pointer handed over at run time"),
     (r"flight::LOG$", MUST, "cross-core ring (core 1 writes, core 0 reads)", "the flight log ring: head and tail atomics, core 1 the producer"),
-    (r"flight::(FLIGHT_[A-Z_]+|LEARN_MAP)$", MUST, "cross-core triple buffer / seqlock", "core 0 publishes, core 1 reads (or the reverse) through atomics"),
+    (r"flight::FLIGHT_[A-Z_]+$", MUST, "cross-core triple buffer / seqlock", "core 0 publishes, core 1 reads (or the reverse) through atomics"),
     (r"(imu1|imu2)::CELLS$", MUST, "cross-core cells (core 1 task, core 0)", "ImuCells: atomics between core 0 and the IMU task"),
     (r"esc::ESC$", MUST, "cross-core seqlock (core 1 writes)", "Seqlock<EscStatus>: the esc task on core 1 publishes"),
     (r"settings::BUFS$", MUST, "XIP-off path: boot-ROM buffer",

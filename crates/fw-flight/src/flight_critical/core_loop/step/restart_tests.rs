@@ -145,7 +145,7 @@ fn log_346_trace_restarts_at_0_63_s_into_altitude_with_no_home() {
         let [x, _, z] = band(504);
         let f_x100 = (libm::sqrtf(x * x + z * z) * 100.0 + 0.5) as u32;
         assert_eq!(r.f.arm_note(), Some(ArmNote::Restart { t_ms: 630, f_x100, thr_x100: 74 }));
-        let mg = MASS * GRAVITY_MPS2;
+        let mg = crate::RIG_MASS_KG * GRAVITY_MPS2;
         for k in 1..=80u64 {
             r.fall_nav(stop, r.t + DT_US);
             let o = r.step((k % 8 == 0).then_some(true), 0.74, band(504 + k));
@@ -351,7 +351,7 @@ fn raw_log_346_replay_restarts() {
         assert_eq!(notes, [(621_318_540, FallNote::On)], "{switch6:?}");
         assert!(o.armed && o.motors.throttles().is_some(), "{switch6:?}: restart");
         assert!(matches!(r.f.arm_note(), Some(ArmNote::Restart { t_ms: 629, thr_x100: 74, .. })), "{:?}", r.f.arm_note());
-        let mg = MASS * GRAVITY_MPS2;
+        let mg = crate::RIG_MASS_KG * GRAVITY_MPS2;
         for k in 1..=80u64 {
             r.fall_nav(stop, r.t + DT_US);
             let o = r.step((k % 8 == 0).then_some(true), 0.741, band(k));

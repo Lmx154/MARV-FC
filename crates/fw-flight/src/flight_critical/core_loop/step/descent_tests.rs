@@ -48,7 +48,7 @@ impl Plant {
     }
 
     fn accel(&self) -> f32 {
-        GRAVITY_MPS2 - (self.gain * self.thrust / MASS + self.k * self.v + self.kq * self.v * libm::fabsf(self.v))
+        GRAVITY_MPS2 - (self.gain * self.thrust / crate::RIG_MASS_KG + self.k * self.v + self.kq * self.v * libm::fabsf(self.v))
     }
 
     fn step(&mut self, rc: Option<(bool, f32, Switch3)>) -> StepOut {
@@ -200,7 +200,7 @@ fn fx2_land_from_5_m_descends_at_0_5_m_s() {
 
 fn quadratic_plant(gain: f32) -> Plant {
     let mut p = Plant::new(gain, 0.05, 0.0, 0.0);
-    p.kq = (GRAVITY_MPS2 - gain * p.f.floor_n / MASS) / (15.0 * 15.0);
+    p.kq = (GRAVITY_MPS2 - gain * p.f.floor_n / crate::RIG_MASS_KG) / (15.0 * 15.0);
     p
 }
 
@@ -317,7 +317,7 @@ fn fx2_hover_below_the_latch_hold_and_land_fly_altitude() {
     p.station = true;
     p.step(Some((false, 0.0, Switch3::Low)));
     p.step(Some((true, 0.0, Switch3::Low)));
-    let (climb, hover) = (p.f.shaper.throttle_for(1.03 * MASS * GRAVITY_MPS2 / 1.46), p.f.shaper.throttle_for(MASS * GRAVITY_MPS2 / 1.46));
+    let (climb, hover) = (p.f.shaper.throttle_for(1.03 * crate::RIG_MASS_KG * GRAVITY_MPS2 / 1.46), p.f.shaper.throttle_for(crate::RIG_MASS_KG * GRAVITY_MPS2 / 1.46));
     let (mut thr, mut latch) = (0.0f32, false);
     while p.d > -3.0 {
         thr = (thr + 0.2 * DT_US as f32 * 1e-6).min(climb);
@@ -484,7 +484,7 @@ fn n18_land_entered_descending_at_3_and_6_m_s_never_climbs() {
         while p.v < v_entry {
             assert!(p.step(Some((true, 0.3, Switch3::Low))).armed && p.d < -20.0);
         }
-        let thr = p.f.shaper.throttle_for(MASS * (GRAVITY_MPS2 - p.kq * v_entry * v_entry));
+        let thr = p.f.shaper.throttle_for(crate::RIG_MASS_KG * (GRAVITY_MPS2 - p.kq * v_entry * v_entry));
         for _ in 0..400 {
             p.step(Some((true, thr, Switch3::Low)));
         }

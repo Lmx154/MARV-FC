@@ -19,9 +19,6 @@ claim = "The read is a volatile byte read of the first canary byte, which is map
 [MARV-S-007]
 claim = "The adapter owns the three peripherals for the whole run and builds a bus from them only while no other bus or pin object made from them exists: in new, and in restart after the old bus was dropped and the bus clear's pins went out of scope."
 
-[MARV-S-008]
-claim = "The register comes from the PAC, and the DMA block has an atomic SET alias at offset 0x2000 and a CLR alias at 0x3000 (RP2350 datasheet, atomic register access), so the aliased address is a register too."
-
 [MARV-S-009]
 claim = "The bus was dropped before the call and the pins are released again when the function returns, before the next bus is built; this is the caller's contract."
 
@@ -42,12 +39,6 @@ claim = "The read is of the executing core's own ACTLR register in the System Co
 
 [MARV-S-015]
 claim = "The access is to the executing core's own VTOR, and the table it is set to is 512-aligned and was filled by core 0 before this core started."
-
-[MARV-S-016]
-claim = "The write is through a valid, aligned reference to a local."
-
-[MARV-S-017]
-claim = "The pointer is 1024 bytes below the 8-aligned end of the statics, a word inside the statics just below the stack, which exist and are only read here, never written."
 
 [MARV-S-018]
 claim = "The source is the words of core 0's vector table in flash, bounded by the linker script and at most the size of core 1's table, and nothing else touches core 1's table before core 1 starts."

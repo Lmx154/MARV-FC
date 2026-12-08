@@ -26,11 +26,9 @@ const _: () = assert!(REGION_END as usize == FLASH_SIZE);
 
 const PONG_FRESH_MAX_MS: u32 = 100;
 const SKIP_TEXTS: usize = 4;
-const FOREIGN: usize = if cfg!(feature = "save-foreign") { 2 } else { 0 };
 
 pub static HANDSHAKE: Handshake = Handshake::new();
 pub static SAVE_EPOCH: AtomicU32 = AtomicU32::new(0);
-pub static GUARD_REFUSALS: AtomicU32 = AtomicU32::new(0);
 
 #[derive(Clone, Copy)]
 struct Window {
@@ -106,7 +104,6 @@ fn guarded(flash: &mut Chip, op: Op<'_>) -> Result<(), &'static str> {
         ),
     };
     if from < REGION_START || to > REGION_END || from >= to {
-        GUARD_REFUSALS.fetch_add(1, Ordering::Relaxed);
         defmt::error!(
             "[FAIL] settings: {=str} of {=u32:#x}..{=u32:#x} refused, outside the settings region {=u32:#x}..{=u32:#x}",
             what,
@@ -353,7 +350,7 @@ pub fn save() -> Result<u64, &'static str> {
 }
 
 fn write_record(st: &mut Storage) -> Result<u64, &'static str> {
-    let mut entries: [Option<Entry>; store::COUNT + FOREIGN] = [None; store::COUNT + FOREIGN];
+    let mut entries: [Option<Entry>; store::COUNT] = [None; store::COUNT];
     let count = store::with(|p| {
         let mut n = 0usize;
         for (name, value) in p.non_default() {
@@ -365,8 +362,6 @@ fn write_record(st: &mut Storage) -> Result<u64, &'static str> {
         n
     })
     .ok_or("store not ready")?;
-    #[cfg(feature = "save-foreign")]
-    let count = add_foreign(&mut entries, count);
     let sector = st.write_sector;
     let sequence = st.next_sequence;
     let at = offset(sector);
@@ -442,299 +437,9 @@ fn write_record(st: &mut Storage) -> Result<u64, &'static str> {
     Ok(stall_us)
 }
 
-#[cfg(feature = "corrupt-newest")]
-pub fn corrupt_newest() {
-    let _ = with_storage(|st| {
-        let [a, b, _] = &mut *st.bufs;
-        if read(&mut st.flash, Sector::A, a).is_err() || read(&mut st.flash, Sector::B, b).is_err()
-        {
-            defmt::error!("[INFO] corrupt-newest: read failed, nothing changed");
-            return;
-        }
-        let Boot::Current { sector, record } = record::choose(a, b).boot else {
-            defmt::info!("[INFO] corrupt-newest: no valid record, nothing changed");
-            return;
-        };
-        let bytes: &[u8; SECTOR_LEN] = if sector == Sector::A { a } else { b };
-        let count = record.declared_count();
-        let candidates = [
-            (count > 0).then_some(record::HEADER_LEN + 20),
-            Some(record::HEADER_LEN + record::ENTRY_LEN * count),
-            Some(0),
-        ];
-        let Some((k, old)) = candidates
-            .into_iter()
-            .flatten()
-            .find_map(|k| bytes.get(k).copied().filter(|&v| v != 0).map(|v| (k, v)))
-        else {
-            return;
-        };
-        let result = guarded(
-            &mut st.flash,
-            Op::Program {
-                offset: offset(sector) + k as u32,
-                bytes: &[0x00],
-            },
-        );
-        defmt::info!(
-            "[INFO] corrupt-newest: byte {=usize} of sector {=str} (sequence {=u32}) {=u8:#04x} -> 0x00: {=str}",
-            k,
-            sector_name(sector),
-            record.sequence(),
-            old,
-            if result.is_ok() {
-                "programmed"
-            } else {
-                "FAILED"
-            }
-        );
-    });
-}
-
-#[cfg(feature = "save-foreign")]
-fn add_foreign(entries: &mut [Option<Entry>], mut count: usize) -> usize {
-    use core::sync::atomic::AtomicBool;
-    static DONE: AtomicBool = AtomicBool::new(false);
-    if DONE.swap(true, Ordering::Relaxed) {
-        return count;
-    }
-    let (Ok(unknown), Ok(odr)) = (ParamName::new("ZZZ_UNKNOWN"), ParamName::new("BARO_ODR_HZ"))
-    else {
-        return count;
-    };
-    for (name, value) in [(unknown, ParamValue::I32(1)), (odr, ParamValue::I32(33))] {
-        if let Some(entry) = entries
-            .iter_mut()
-            .flatten()
-            .find(|e| e.name.as_str() == name.as_str())
-        {
-            entry.value = value;
-        } else if let Some(slot) = entries.get_mut(count) {
-            *slot = Some(Entry { name, value });
-            count += 1;
-        }
-    }
-    defmt::warn!("[INFO] save-foreign: this save also stores ZZZ_UNKNOWN = 1 and BARO_ODR_HZ = 33");
-    count
-}
-
-#[cfg(feature = "guard-negative")]
-pub fn guard_negative() {
-    let _ = with_storage(|st| {
-        let before = GUARD_REFUSALS.load(Ordering::Relaxed);
-        let results = [
-            guarded(
-                &mut st.flash,
-                Op::Erase {
-                    from: REGION_START - SECTOR,
-                    to: REGION_START,
-                },
-            ),
-            guarded(
-                &mut st.flash,
-                Op::Program {
-                    offset: REGION_END,
-                    bytes: &[0x00],
-                },
-            ),
-            guarded(
-                &mut st.flash,
-                Op::Program {
-                    offset: REGION_START,
-                    bytes: &[],
-                },
-            ),
-        ];
-        let counted = GUARD_REFUSALS.load(Ordering::Relaxed).wrapping_sub(before);
-        let by_guard = results
-            .iter()
-            .filter(|r| **r == Err("refused by the range guard"))
-            .count();
-        if by_guard == 3 && counted == 3 {
-            defmt::info!(
-                "[PASS] guard-negative: 3 of 3 refused by the guard before any flash call, GUARD_REFUSALS {=u32}",
-                counted
-            );
-        } else {
-            defmt::error!(
-                "[FAIL] guard-negative: {=usize} of 3 refused by the guard, GUARD_REFUSALS +{=u32}",
-                by_guard,
-                counted
-            );
-        }
-    });
-}
-
 #[cfg(feature = "fake-armed")]
 pub fn fake_arm() {
     HANDSHAKE.set_permit(true);
     let armed = HANDSHAKE.try_arm();
     defmt::info!("[INFO] fake-armed: armed flag set at boot: {=bool}", armed);
-}
-
-#[cfg(feature = "lease-hold")]
-#[embassy_executor::task]
-pub async fn lease_hold() {
-    use embassy_futures::join::join;
-    use embassy_time::{Duration, Timer};
-
-    Timer::after(Duration::from_secs(30)).await;
-    let t0 = Instant::now();
-    for (hold_ms, want_busy) in [(1000u64, true), (100, false)] {
-        let remaps_before = crate::psram::remaps();
-        let (dropped_us, (result, ended_us)) = join(
-            async {
-                let lease = crate::psram::lease().await;
-                defmt::info!(
-                    "[INFO] lease-hold: lease taken ({=bool}) at {=u64} us, held {=u64} ms across an await",
-                    lease.is_some(),
-                    t0.elapsed().as_micros(),
-                    hold_ms
-                );
-                Timer::after(Duration::from_millis(hold_ms)).await;
-                drop(lease);
-                let t = t0.elapsed().as_micros();
-                defmt::info!("[INFO] lease-hold: lease dropped at {=u64} us", t);
-                t
-            },
-            async {
-                Timer::after(Duration::from_millis(20)).await;
-                defmt::info!("[INFO] lease-hold: save requested at {=u64} us", t0.elapsed().as_micros());
-                let result = {
-                    let _window = crate::psram::flash_window().await;
-                    save()
-                };
-                let t = t0.elapsed().as_micros();
-                defmt::info!(
-                    "[INFO] lease-hold: save ended at {=u64} us: {=str}",
-                    t,
-                    match result {
-                        Ok(_) => "verified",
-                        Err(e) => e,
-                    }
-                );
-                (result, t)
-            },
-        )
-        .await;
-        let remaps = crate::psram::remaps().wrapping_sub(remaps_before);
-        let pass = if want_busy {
-            matches!(result, Err("storage busy")) && remaps == 0 && ended_us < dropped_us
-        } else {
-            result.is_ok() && remaps > 0 && ended_us > dropped_us
-        };
-        defmt::info!(
-            "[{=str}] lease-hold: hold {=u64} ms: save {=str}, flash operations (remaps) {=u32}, save ended {=str} the lease was dropped",
-            if pass { "PASS" } else { "FAIL" },
-            hold_ms,
-            if result.is_ok() { "verified" } else { "refused" },
-            remaps,
-            if ended_us < dropped_us { "before" } else { "after" }
-        );
-        Timer::after(Duration::from_secs(2)).await;
-    }
-}
-
-#[cfg(feature = "save-loop")]
-#[embassy_executor::task]
-pub async fn save_loop() {
-    use embassy_time::{Duration, Timer};
-
-    use crate::device::{BARO, SAVE_DISCARDS, STATE_CHANGES};
-    use crate::imu1::CELLS;
-
-    const SAVES: u32 = 100;
-    Timer::after(Duration::from_secs(60)).await;
-    if !crate::watchdog::HANG_ARMED.load(Ordering::Relaxed) {
-        defmt::warn!("[INFO] save-loop: not run after a watchdog reset");
-        return;
-    }
-    let mut params = store::Store;
-    let Some(index) = ParamName::new("BARO_IIR_T")
-        .ok()
-        .and_then(|n| params.find(&n))
-    else {
-        defmt::error!("[FAIL] save-loop: BARO_IIR_T not found");
-        return;
-    };
-    let imu_before = CELLS.read();
-    let baro_before = BARO.status();
-    let changes_before = STATE_CHANGES.load(Ordering::Relaxed);
-    let discards_before = SAVE_DISCARDS.load(Ordering::Relaxed);
-    defmt::info!("[INFO] save-loop: {=u32} saves start", SAVES);
-    let (mut verified, mut min_us, mut max_us, mut sum_us, mut last) =
-        (0u32, u64::MAX, 0u64, 0u64, 0i32);
-    for i in 0..SAVES {
-        let value = if i % 2 == 0 { 1 } else { 3 };
-        let _ = params.set(index, ParamValue::I32(value));
-        let saved = {
-            let _window = crate::psram::flash_window().await;
-            save()
-        };
-        match saved {
-            Ok(stall_us) => {
-                verified += 1;
-                min_us = min_us.min(stall_us);
-                max_us = max_us.max(stall_us);
-                sum_us += stall_us;
-                last = value;
-            }
-            Err(e) => defmt::warn!("[INFO] save-loop: save {=u32} FAILED: {=str}", i + 1, e),
-        }
-        Timer::after(Duration::from_secs(1)).await;
-    }
-    let imu_after = CELLS.read();
-    let baro_after = BARO.status();
-    let (im0, ig0, il0, ie0, it0) = imu_before.map_or((0, 0, 0, 0, 0), |s| {
-        (
-            s.missed_edges,
-            s.max_gap_us,
-            s.long_gaps,
-            s.health.errors,
-            s.health.timeouts,
-        )
-    });
-    let (im1, ig1, il1, ie1, it1) = imu_after.map_or((0, 0, 0, 0, 0), |s| {
-        (
-            s.missed_edges,
-            s.max_gap_us,
-            s.long_gaps,
-            s.health.errors,
-            s.health.timeouts,
-        )
-    });
-    defmt::info!(
-        "[INFO] save-loop summary: {=u32} saves, {=u32} verified, stall min {=u64} max {=u64} mean {=u64} us; device transitions {=u32}; IMU1 missed edges +{=u32}, long gaps +{=u32}, largest gap {=u64} -> {=u64} us, errors +{=u32}, timeouts +{=u32}; BARO timeouts +{=u32}, missed edges +{=u32}, errors +{=u32}, largest gap {=u64} us; save windows discarded {=u32}; guard refusals {=u32}; last value saved BARO_IIR_T = {=i32}",
-        SAVES,
-        verified,
-        if verified > 0 { min_us } else { 0 },
-        max_us,
-        sum_us / u64::from(verified.max(1)),
-        STATE_CHANGES
-            .load(Ordering::Relaxed)
-            .wrapping_sub(changes_before),
-        im1.wrapping_sub(im0),
-        il1.wrapping_sub(il0),
-        ig0,
-        ig1,
-        ie1.wrapping_sub(ie0),
-        it1.wrapping_sub(it0),
-        baro_after
-            .health
-            .timeouts
-            .wrapping_sub(baro_before.health.timeouts),
-        baro_after
-            .missed_edges
-            .wrapping_sub(baro_before.missed_edges),
-        baro_after
-            .health
-            .errors
-            .wrapping_sub(baro_before.health.errors),
-        baro_after.max_gap_us,
-        SAVE_DISCARDS
-            .load(Ordering::Relaxed)
-            .wrapping_sub(discards_before),
-        GUARD_REFUSALS.load(Ordering::Relaxed),
-        last
-    );
 }

@@ -396,7 +396,7 @@ fn closed_loop_vertical_lead_while_braking_shrinks_with_the_accel_feed_forward()
         let m = mission(&[(0.0, 0.0, 30.0)], R);
         let mut g = LegGuidance::new();
         assert!(g.enter([0.0, 0.0, -5.0], HOME, &ORIGIN, &m, 0, 3.0));
-        let mut pid = CascadedPid::new(&t, 800.0);
+        let mut pid = CascadedPid::new(&t, 800.0, crate::hover_ref::Settings::DEFAULT.ref_n);
         let (mut d, mut vd) = (-5.0f32, 0.0f32);
         let (mut lead, mut over, mut thr) = (0.0f32, 0.0f32, (f32::MAX, 0.0f32));
         let all = Valid { tilt: true, heading: true, rates: true, velocity_ne: true, velocity_d: true, position_ne: true, position_d: true };
@@ -418,7 +418,7 @@ fn closed_loop_vertical_lead_while_braking_shrinks_with_the_accel_feed_forward()
                 lead = lead.max(o.down_m - d);
             }
             over = over.max(-30.0 - d);
-            vd += (fw_core::calib::GRAVITY_MPS2 - thrust / marv_card::MASS) * dt;
+            vd += (fw_core::calib::GRAVITY_MPS2 - thrust / crate::RIG_MASS_KG) * dt;
             d += vd * dt;
         }
         assert_eq!(g.phase(), LegPhase::Done);
@@ -788,7 +788,7 @@ fn closed_loop_corner_overshoot_drops_with_the_arrival_gate_and_the_accel_feed_f
                 [(ends[k][0] - a[0]) / l, (ends[k][1] - a[1]) / l]
             })
             .collect();
-        let mut pid = CascadedPid::new(&t, 800.0);
+        let mut pid = CascadedPid::new(&t, 800.0, crate::hover_ref::Settings::DEFAULT.ref_n);
         pid.set_speed_limit_xy(crate::hands_off::speed_limit_xy_mps(cruise));
         let all = Valid { tilt: true, heading: true, rates: true, velocity_ne: true, velocity_d: true, position_ne: true, position_d: true };
         let none = Saturation { roll: false, pitch: false, yaw: false, thrust_low: false, thrust_high: false };

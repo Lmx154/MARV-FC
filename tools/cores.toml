@@ -19,7 +19,7 @@ handlers = ["^__rustc::rust_begin_unwind$"]
 [core1.panic.callers]
 "^core::panicking::panic$" = 16
 "^core::panicking::panic_fmt$" = 7
-"^core::panicking::panic_bounds_check$" = 8
+"^core::panicking::panic_bounds_check$" = 5
 "^core::panicking::panic_const::panic_const_async_fn_resumed$" = 43
 "^core::panicking::panic_const::panic_const_div_by_zero$" = 2
 "^core::panicking::panic_const::panic_const_rem_by_zero$" = 0

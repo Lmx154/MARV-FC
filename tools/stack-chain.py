@@ -314,7 +314,7 @@ except (KeyError, TypeError, AttributeError) as e:
 # arguments); the stack's size is spawn_core1's const generic SIZE (embassy-rp 0.10.0 multicore.rs:190, 246-264).
 CORE1_ENTRY_ARGS = 8
 SPAWN_CORE1 = re.compile(r"^embassy_rp::multicore::spawn_core1::<.*, (\d+)>$")
-# S4: the settings flash work, which runs only in thread mode (the flash saver task, main at boot, save-loop's task).
+# S4: the settings flash work, which runs only in thread mode (the flash saver task, main at boot).
 SAVE_FNS = re.compile(r"(?<!\w)marv_v2_firmware::settings::(save|reload|guarded|load_from_flash)(::|$)")
 
 SITE_KIND = [

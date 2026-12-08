@@ -117,9 +117,10 @@ pub mod guidance;
 #[path = "flight_critical/modes/hands_off.rs"]
 pub mod hands_off;
 pub mod station;
-pub mod motor_learn;
-pub mod learn_store;
 pub mod hover_ref;
+
+#[cfg(test)]
+pub(crate) const RIG_MASS_KG: f32 = 0.914;
 
 #[cfg(all(any(feature = "sim", feature = "sim-fault"), target_os = "none"))]
 compile_error!("sim hooks must not be built into the board image");

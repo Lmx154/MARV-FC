@@ -282,31 +282,17 @@ impl DeviceAdapter for Bmm350Adapter {
     }
 }
 
-#[cfg(not(feature = "inject-mag"))]
-type Adapter = Bmm350Adapter;
-#[cfg(feature = "inject-mag")]
-type Adapter = crate::inject::Inject<Bmm350Adapter>;
-
 pub fn adapter(
     i2c: Peri<'static, I2C0>,
     scl: Peri<'static, PIN_13>,
     sda: Peri<'static, PIN_12>,
     int: Peri<'static, PIN_4>,
-) -> Adapter {
-    wrap(Bmm350Adapter::new(i2c, scl, sda, int))
-}
-
-#[cfg(not(feature = "inject-mag"))]
-fn wrap(adapter: Bmm350Adapter) -> Adapter {
-    adapter
-}
-#[cfg(feature = "inject-mag")]
-fn wrap(adapter: Bmm350Adapter) -> Adapter {
-    crate::inject::Inject::new_mag(adapter)
+) -> Bmm350Adapter {
+    Bmm350Adapter::new(i2c, scl, sda, int)
 }
 
 #[embassy_executor::task]
-pub async fn task(mut adapter: Adapter) -> ! {
+pub async fn task(mut adapter: Bmm350Adapter) -> ! {
     fw_flight::tagged(
         &crate::watchdog::RUNNING0,
         fw_core::watchdog::task::MAG,

@@ -255,35 +255,18 @@ impl ImuAdapter for Icm45686Adapter {
     }
 }
 
-#[cfg(not(feature = "inject-imu1"))]
-pub type Adapter = Icm45686Adapter;
-#[cfg(feature = "inject-imu1")]
-pub type Adapter = crate::imu_inject::Inject<Icm45686Adapter>;
-
-pub fn adapter(parts: Parts) -> Adapter {
-    #[cfg(not(feature = "inject-imu1"))]
-    return Icm45686Adapter::new(parts);
-    #[cfg(feature = "inject-imu1")]
-    return crate::imu_inject::Inject::new(Icm45686Adapter::new(parts), &CELLS, INJECT);
+pub fn adapter(parts: Parts) -> Icm45686Adapter {
+    Icm45686Adapter::new(parts)
 }
-
-#[cfg(feature = "inject-imu1-persistent")]
-const INJECT: crate::imu_inject::Mode = crate::imu_inject::Mode::Persistent;
-#[cfg(all(
-    feature = "inject-imu1-missed-edge",
-    not(feature = "inject-imu1-persistent")
-))]
-const INJECT: crate::imu_inject::Mode = crate::imu_inject::Mode::MissedEdge;
 
 #[embassy_executor::task]
 pub async fn task(
-    adapter: Adapter,
+    adapter: Icm45686Adapter,
     period_us: u32,
     rc: Option<TripleReader<'static, fw_core::rc::RcSample>>,
     steer: Option<&'static mut crate::flight::BoardMix>,
-    learner: Option<&'static mut fw_flight::motor_learn::Learner>,
 ) -> ! {
-    let task = crate::flight::Stepper::new(rc, steer, learner, period_us).and_then(|stepper| {
+    let task = crate::flight::Stepper::new(rc, steer, period_us).and_then(|stepper| {
         ImuTask::new(
             &CELLS,
             adapter,

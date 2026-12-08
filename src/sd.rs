@@ -60,11 +60,6 @@ type LogFile<'f, 'v, 'a> = File<'f, &'v mut Volume<'a>, DefaultTimeProvider, Los
 static SIZES: ConstStaticCell<[u32; LOG_SLOTS]> = ConstStaticCell::new([ABSENT; LOG_SLOTS]);
 static HEADER: ConstStaticCell<[u8; HEADER_SEQUENCE_LEN]> =
     ConstStaticCell::new([0; HEADER_SEQUENCE_LEN]);
-#[cfg(feature = "log-verify")]
-#[repr(C, align(4))]
-struct VerifyBuf([u8; PIECE]);
-#[cfg(feature = "log-verify")]
-static VERIFY_BUF: ConstStaticCell<VerifyBuf> = ConstStaticCell::new(VerifyBuf([0; PIECE]));
 
 const READ_CHUNK: usize = 10 * CHUNK;
 const READER_IDLE: Duration = Duration::from_secs(2);
@@ -323,15 +318,8 @@ async fn run(mut parts: Parts) -> ! {
         sizes: SIZES.take(),
         header,
         written: 0,
-        inject_calls: 0,
         handover,
         read_buf: READ_BUF.take(),
-        #[cfg(feature = "inject-sd-write-fail")]
-        injected: false,
-        #[cfg(any(feature = "inject-log-small-volume", feature = "inject-log-delete-big"))]
-        pretend_told: false,
-        #[cfg(feature = "log-verify")]
-        verify_buf: &mut VERIFY_BUF.take().0,
     };
     let mut row = Row {
         dev,
@@ -458,11 +446,6 @@ async fn session(parts: &mut Parts, row: &mut Row, w: &mut LogState) {
 async fn open(card: &mut Sd<'_>) -> Result<Partition, Fault> {
     let t = Instant::now();
     let info = card.init().await;
-    #[cfg(feature = "inject-sd-no-card")]
-    let info: Result<pio_sdmmc::CardInfo, CardError> = {
-        let _ = info;
-        Err(CardError::NoCard)
-    };
     let info = match info {
         Ok(info) => info,
         Err(CardError::NoCard) => return Err(Fault::NoCard),
@@ -483,10 +466,6 @@ async fn open(card: &mut Sd<'_>) -> Result<Partition, Fault> {
         return Err(Fault::Error(card_kind(&e)));
     }
     let [mut block0] = block0;
-    #[cfg(feature = "inject-sd-wrong-format")]
-    if let Some(kind) = block0.as_bytes_mut().get_mut(0x1be + 4) {
-        *kind = 0x07;
-    }
     let bytes: &[u8; 512] = block0
         .as_bytes_mut()
         .first_chunk()
@@ -511,15 +490,8 @@ struct LogState {
     sizes: &'static mut [u32; LOG_SLOTS],
     header: &'static mut [u8; HEADER_SEQUENCE_LEN],
     written: u64,
-    inject_calls: u8,
     handover: LogProducer<'static, HANDOVER_BYTES>,
     read_buf: &'static mut [u8; READ_CHUNK],
-    #[cfg(feature = "inject-sd-write-fail")]
-    injected: bool,
-    #[cfg(any(feature = "inject-log-small-volume", feature = "inject-log-delete-big"))]
-    pretend_told: bool,
-    #[cfg(feature = "log-verify")]
-    verify_buf: &'static mut [u8; PIECE],
 }
 
 impl LogState {
@@ -638,8 +610,6 @@ async fn mounted(
             return row.failed(op, Fault::Error(kind), began);
         }
     };
-    #[cfg(feature = "log-verify")]
-    verify(&fs, lastlog.or(listing.max), row.dev, w.verify_buf).await;
     let logged = logging(&fs, part, row, op, began, mount_us, &listing, lastlog, w).await;
     if let Err(kind) = logged {
         let _ = own_frame(pin!(None), || fs.unmount()).await;
@@ -750,7 +720,7 @@ async fn logging(
                 break;
             };
             let (piece, _) = w.consumer.peek_up_to(len);
-            let written = write_piece(&mut file, piece, row.dev, &mut w.inject_calls).await;
+            let written = write_piece(&mut file, piece, row.dev).await;
             row.dev.mark();
             let len = piece.len();
             drop(lease);
@@ -893,7 +863,6 @@ async fn write_piece(
     file: &mut LogFile<'_, '_, '_>,
     piece: &[u8],
     dev: &'static Device,
-    inject_calls: &mut u8,
 ) -> Result<usize, (ErrorKind, usize)> {
     let mut done = 0;
     let mut retried = false;
@@ -902,22 +871,17 @@ async fn write_piece(
         && !rest.is_empty()
     {
         let began = Instant::now();
-        let result = if *inject_calls > 0 {
-            *inject_calls -= 1;
-            Err(ErrorKind::Bus)
-        } else {
-            match file.write(rest).await {
-                Ok(0) => Err(ErrorKind::Bus),
-                Ok(n) => Ok(n),
-                Err(e) => {
-                    defmt::info!(
-                        "[INFO] SD: write of {=usize} B failed after {=u64} us: {}",
-                        rest.len(),
-                        began.elapsed().as_micros(),
-                        defmt::Debug2Format(&e)
-                    );
-                    Err(fs_kind(&e))
-                }
+        let result = match file.write(rest).await {
+            Ok(0) => Err(ErrorKind::Bus),
+            Ok(n) => Ok(n),
+            Err(e) => {
+                defmt::info!(
+                    "[INFO] SD: write of {=usize} B failed after {=u64} us: {}",
+                    rest.len(),
+                    began.elapsed().as_micros(),
+                    defmt::Debug2Format(&e)
+                );
+                Err(fs_kind(&e))
             }
         };
         match result {
@@ -997,15 +961,6 @@ async fn serve<'f, 'v, 'a>(
             download.close().await;
             return End::Machine;
         }
-        #[cfg(feature = "inject-sd-write-fail")]
-        if !w.injected && log.opened_at.elapsed() >= Duration::from_secs(60) {
-            w.injected = true;
-            w.inject_calls = 6;
-            defmt::info!(
-                "[INFO] SD: inject-sd-write-fail: the next 6 write calls of log {=u32} fail",
-                log.number
-            );
-        }
         if w.pad_left > 0 {
             let n = w.pad_left.min(w.consumer.readable());
             w.consume(n);
@@ -1057,7 +1012,7 @@ async fn serve<'f, 'v, 'a>(
             };
             let (piece, _) = w.consumer.peek_up_to(need.min(readable));
             let began = Instant::now();
-            let written = write_piece(file, piece, dev, &mut w.inject_calls).await;
+            let written = write_piece(file, piece, dev).await;
             dev.mark();
             let len = piece.len();
             drop(lease);
@@ -1377,12 +1332,7 @@ async fn clean_up(
     row: &mut Row,
     w: &mut LogState,
 ) -> Result<bool, ErrorKind> {
-    #[allow(unused_mut, reason = "mutated only when an inject-log-* feature is on")]
-    let mut volume_bytes = u64::from(part.blocks) * 512;
-    #[cfg(any(feature = "inject-log-small-volume", feature = "inject-log-delete-big"))]
-    if !core::mem::replace(&mut w.pretend_told, true) {
-        volume_bytes = pretend_volume(w, number);
-    }
+    let volume_bytes = u64::from(part.blocks) * 512;
     loop {
         let n = match plan_cleanup(volume_bytes, RESERVE_BYTES, number, w.listing()) {
             CleanUp::Nothing => return Ok(false),
@@ -1424,133 +1374,8 @@ async fn clean_up(
     }
 }
 
-#[cfg(any(feature = "inject-log-small-volume", feature = "inject-log-delete-big"))]
-fn pretend_volume(w: &LogState, number: u32) -> u64 {
-    #[cfg(feature = "inject-log-delete-big")]
-    {
-        let rank = |n: u32| (n + MAX_LOG_NUMBER - 1 - number) % MAX_LOG_NUMBER;
-        let largest = w
-            .listing()
-            .filter(|&(n, _)| n != number)
-            .max_by_key(|&(n, size)| (size, rank(n)));
-        let (volume, big) = match largest {
-            Some((big, size)) => {
-                let after: u64 = w
-                    .listing()
-                    .filter(|&(n, _)| rank(n) > rank(big))
-                    .map(|(_, size)| size)
-                    .sum();
-                (RESERVE_BYTES + after, Some((big, size)))
-            }
-            None => (
-                RESERVE_BYTES + w.listing().map(|(_, size)| size).sum::<u64>(),
-                None,
-            ),
-        };
-        defmt::info!(
-            "[INFO] SD: inject-log-delete-big: the planner is told a volume of {=u64} B, so every log up to the largest {} goes",
-            volume,
-            big
-        );
-        volume
-    }
-    #[cfg(not(feature = "inject-log-delete-big"))]
-    {
-        let _ = number;
-        let used: u64 = w.listing().map(|(_, size)| size).sum();
-        let volume = RESERVE_BYTES + used - 1;
-        defmt::info!(
-            "[INFO] SD: inject-log-small-volume: the planner is told a volume of {=u64} B (the reserve + the {=u64} B listed - 1) once",
-            volume,
-            used
-        );
-        volume
-    }
-}
-
-#[cfg(feature = "log-verify")]
-async fn verify(fs: &Fs<'_, '_>, number: Option<u32>, dev: &'static Device, buf: &mut [u8; PIECE]) {
-    use fw_core::dflog::TYPES;
-    use fw_core::dflog::walk::Walker;
-    let Some(n) = number else {
-        defmt::info!("[INFO] log-verify: no previous log");
-        return;
-    };
-    let path = log_path(n);
-    let path = as_str(&path);
-    let mut file = match fs.root_dir().open_file(path).await {
-        Ok(file) => file,
-        Err(e) => {
-            dev.mark();
-            defmt::info!(
-                "[INFO] log-verify: {=str} not opened: {}",
-                path,
-                defmt::Debug2Format(&e)
-            );
-            return;
-        }
-    };
-    let began = Instant::now();
-    let mut walker = Walker::new();
-    let mut size = 0u64;
-    loop {
-        let r = file.read(&mut buf[..]).await;
-        dev.mark();
-        match r {
-            Ok(0) => break,
-            Ok(k) => {
-                walker.feed(buf.get(..k).unwrap_or(&[]));
-                size += k as u64;
-            }
-            Err(e) => {
-                defmt::info!(
-                    "[INFO] log-verify: read failed at {=u64} B: {}",
-                    size,
-                    defmt::Debug2Format(&e)
-                );
-                break;
-            }
-        }
-    }
-    let _ = file.close().await;
-    dev.mark();
-    let s = walker.summary();
-    defmt::info!(
-        "[INFO] log-verify: {=str}: {=u64} B read in {=u64} ms; records {=u32}, bad bytes {=u32}, tail bytes {=usize}, began with FMT {=bool}, FMT matched {=u32} mismatched {=u32}",
-        path,
-        size,
-        began.elapsed().as_millis(),
-        s.records,
-        s.bad_bytes,
-        s.tail_bytes,
-        s.began_with_fmt,
-        s.fmt_matched,
-        s.fmt_mismatched
-    );
-    for (def, t) in TYPES.iter().zip(s.types.iter()) {
-        let span_us = t.last_time_us.saturating_sub(t.first_time_us);
-        let rate = if span_us > 0 && t.count > 1 {
-            (t.count - 1) as f32 * 1.0e6 / span_us as f32
-        } else {
-            0.0
-        };
-        defmt::info!(
-            "[INFO] log-verify: {=str}: count {=u32}, TimeUS first {=u64} last {=u64}, rate {=f32}/s",
-            def.name,
-            t.count,
-            t.first_time_us,
-            t.last_time_us,
-            rate
-        );
-    }
-}
-
 fn register_checks() {
-    #[cfg(feature = "sd-irq-negative")]
-    alias_write(pac::DMA.inte(0), BIT, 0x2000);
     let inte = [0, 1, 2, 3].map(|n| pac::DMA.inte(n).read());
-    #[cfg(feature = "sd-irq-negative")]
-    alias_write(pac::DMA.inte(0), BIT, 0x3000);
     defmt::info!(
         "[INFO] SD checks after the bus was built: INTE0 {=u32:#010x} INTE1 {=u32:#010x} INTE2 {=u32:#010x} INTE3 {=u32:#010x}",
         inte[0],
@@ -1582,15 +1407,4 @@ fn register_checks() {
         "SD: DMA_IRQ_1 not enabled on core 1 (0 not read, 1 off, 2 on)",
         u32::from(core1),
     );
-}
-
-#[cfg(feature = "sd-irq-negative")]
-fn alias_write(reg: pac::common::Reg<u32, pac::common::RW>, bits: u32, alias: usize) {
-    // SAFETY: MARV-S-008
-    unsafe {
-        pac::common::Reg::<u32, pac::common::RW>::from_ptr(
-            reg.as_ptr().cast::<u8>().wrapping_add(alias).cast(),
-        )
-    }
-    .write_value(bits);
 }

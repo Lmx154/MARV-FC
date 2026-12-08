@@ -1,7 +1,6 @@
 use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
 use fw_core::battery::{CELL_KNOWN_OK, Config, Level, Monitor, Notices, Sample as Volts};
-use fw_flight::step::PackReading;
 use mavlink_device::dialect::MavSeverity;
 
 use crate::device::{BATT, Reading, Sample};
@@ -44,7 +43,6 @@ pub fn event(seen: &mut u32) -> Option<Event> {
 pub struct Watch {
     monitor: Monitor,
     descent_seen: u8,
-    pack: Option<fw_core::xcore::TripleWriter<'static, Option<PackReading>>>,
 }
 
 impl Watch {
@@ -52,7 +50,6 @@ impl Watch {
         Self {
             monitor: Monitor::new(),
             descent_seen: 0,
-            pack: None,
         }
     }
 
@@ -71,12 +68,6 @@ impl Watch {
             }),
             _ => None,
         };
-        if self.pack.is_none() {
-            self.pack = crate::flight::FLIGHT_PACK_V.take_writer();
-        }
-        if let (Some(w), Some(Sample { reading: Reading::Batt { voltage_v, .. }, t_us, .. })) = (self.pack.as_mut(), latest) {
-            w.write(Some(PackReading { pack_v: voltage_v, t_us }));
-        }
         let update = self.monitor.step(&cfg, now_us / 1000, armed, sample);
         let known_ok = if self.monitor.known_not_critical() { CELL_KNOWN_OK } else { 0 };
         CELL.store(update.cell | known_ok, Ordering::Relaxed);

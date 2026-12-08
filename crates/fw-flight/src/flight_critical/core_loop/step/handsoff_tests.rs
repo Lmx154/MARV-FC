@@ -534,7 +534,7 @@ fn blind_is_level_with_the_collective_0_3_m_s2_below_hover() {
     }
     let o = fly.lose();
     assert_eq!(fly.state(), State::Blind);
-    let want = MASS * (GRAVITY_MPS2 - BLIND_BELOW_HOVER_MPS2);
+    let want = crate::RIG_MASS_KG * (GRAVITY_MPS2 - BLIND_BELOW_HOVER_MPS2);
     for o in [o, fly.quiet(), fly.quiet()] {
         assert_eq!(o.mode, Mode::Angle);
         match o.setpoint {
@@ -1107,7 +1107,7 @@ impl Fly {
 }
 
 fn ground_n() -> f32 {
-    Tuning::DEFAULT.ground_thrust_g * MASS * GRAVITY_MPS2
+    Tuning::DEFAULT.ground_thrust_g * crate::RIG_MASS_KG * GRAVITY_MPS2
 }
 
 fn on_floor(o: &StepOut) -> bool {
@@ -1278,7 +1278,7 @@ fn e3_in_the_air_below_the_ground_threshold_the_acceleration_condition_is_false_
         assert_eq!(fly.state(), State::Land);
         fly.f.timer_off = true;
         let dt = DT_US as f32 * 1e-6;
-        let mut thrust = MASS * GRAVITY_MPS2;
+        let mut thrust = crate::RIG_MASS_KG * GRAVITY_MPS2;
         for _ in 0..800 {
             let mut n = fly.cell.get();
             n.velocity_mps[2] = LAND_SPEED_MPS;
@@ -1292,7 +1292,7 @@ fn e3_in_the_air_below_the_ground_threshold_the_acceleration_condition_is_false_
         fly.cell.set(n);
         let (mut low_steps, mut max_still, mut disarmed) = (0u32, 0u64, false);
         for _ in 0..8_000 {
-            let f = if gain.is_nan() { AT_REST } else { [0.0, 0.0, -gain * thrust / MASS] };
+            let f = if gain.is_nan() { AT_REST } else { [0.0, 0.0, -gain * thrust / crate::RIG_MASS_KG] };
             let o = fly.quiet_f(f);
             if !o.armed {
                 disarmed = true;
@@ -1441,20 +1441,20 @@ fn e3_in_the_air_tilted_20_deg_below_the_ground_threshold_does_not_disarm() {
     n.attitude_quat = euler_q(20f32.to_radians(), 0.0, 90f32.to_radians());
     fly.cell.set(n);
     let dt = DT_US as f32 * 1e-6;
-    let mut thrust = MASS * GRAVITY_MPS2;
+    let mut thrust = crate::RIG_MASS_KG * GRAVITY_MPS2;
     for _ in 0..800 {
         let mut n = fly.cell.get();
         n.velocity_mps[2] = LAND_SPEED_MPS;
         n.position_m[2] += LAND_SPEED_MPS * dt;
         fly.cell.set(n);
-        thrust = fly.quiet_f([0.0, 0.0, -thrust / MASS]).demand.map_or(0.0, |d| d.thrust_n);
+        thrust = fly.quiet_f([0.0, 0.0, -thrust / crate::RIG_MASS_KG]).demand.map_or(0.0, |d| d.thrust_n);
     }
     let mut n = fly.cell.get();
     n.velocity_mps[2] = 0.0;
     fly.cell.set(n);
     let (mut low_steps, mut max_still) = (0u32, 0u64);
     for k in 0..8_000 {
-        let o = fly.quiet_f([0.0, 0.0, -thrust / MASS]);
+        let o = fly.quiet_f([0.0, 0.0, -thrust / crate::RIG_MASS_KG]);
         assert!(o.armed && fly.state() == State::Land, "step {k}");
         thrust = o.demand.map_or(0.0, |d| d.thrust_n);
         low_steps += u32::from(thrust < ground_n());
@@ -1946,7 +1946,7 @@ fn thrust_of(o: &StepOut) -> f32 {
 #[test]
 fn n4_blind_probe_on_the_ground_reaches_the_threshold_and_stops_within_3_s() {
     let mut fly = blind_fly();
-    let blind_n = MASS * (GRAVITY_MPS2 - BLIND_BELOW_HOVER_MPS2);
+    let blind_n = crate::RIG_MASS_KG * (GRAVITY_MPS2 - BLIND_BELOW_HOVER_MPS2);
     let (mut first_still, mut prev, mut min_thrust) = (None::<u64>, f32::INFINITY, f32::INFINITY);
     let floor_n = fly.f.floor_n;
     for k in 0..20_000u32 {
@@ -1957,7 +1957,7 @@ fn n4_blind_probe_on_the_ground_reaches_the_threshold_and_stops_within_3_s() {
             std::println!("BLIND on the ground: stopped {since} us after (b) first held; lowest ramp collective {min_thrust} N (floor {floor_n} N)");
             assert_eq!(fly.state(), State::Stop);
             assert!(since <= 3_000_000 + 3 * DT_US && since + DT_US >= 3_000_000, "{since} us");
-            assert!(min_thrust > floor_n && min_thrust - floor_n < 0.01 * MASS * GRAVITY_MPS2, "the ramp reached the floor");
+            assert!(min_thrust > floor_n && min_thrust - floor_n < 0.01 * crate::RIG_MASS_KG * GRAVITY_MPS2, "the ramp reached the floor");
             return;
         }
         assert_eq!(fly.state(), State::Blind, "step {k}");
@@ -1983,10 +1983,10 @@ fn n4_blind_probe_on_the_ground_reaches_the_threshold_and_stops_within_3_s() {
 fn blind_air_run(gain: f32, seconds: u64) -> (bool, u32, u32, f32, f32) {
     let mut fly = blind_fly();
     let (k, dt) = (0.197 / 0.914, DT_US as f32 * 1e-6);
-    let (mut v, mut d, mut thrust) = (0.0f32, 0.0f32, MASS * (GRAVITY_MPS2 - BLIND_BELOW_HOVER_MPS2));
+    let (mut v, mut d, mut thrust) = (0.0f32, 0.0f32, crate::RIG_MASS_KG * (GRAVITY_MPS2 - BLIND_BELOW_HOVER_MPS2));
     let (mut started, mut aborted, mut min_thrust, mut was) = (0u32, 0u32, f32::INFINITY, None::<u64>);
     for _ in 0..(seconds * 1_000_000 / DT_US) {
-        let lift = gain * thrust / MASS + k * v;
+        let lift = gain * thrust / crate::RIG_MASS_KG + k * v;
         v += (GRAVITY_MPS2 - lift) * dt;
         d += v * dt;
         let o = fly.quiet_f([0.0, 0.0, -lift]);
@@ -2049,7 +2049,7 @@ fn e2_run(home: bool) -> std::vec::Vec<(f32, f32, f32, f32)> {
             };
             out.push((-d, f.land_rate_mps.expect("descending"), vff, thrust_of(&o)));
         }
-        v += (GRAVITY_MPS2 - thrust_of(&o) / MASS) * dt;
+        v += (GRAVITY_MPS2 - thrust_of(&o) / crate::RIG_MASS_KG) * dt;
         d += v * dt;
         let mut n = cell.get();
         n.position_m[2] = d;
@@ -2064,7 +2064,7 @@ fn e2_run(home: bool) -> std::vec::Vec<(f32, f32, f32, f32)> {
 fn e2_land_descends_1_5_above_10_m_over_home_0_5_below_and_the_change_steps_no_thrust() {
     let run = e2_run(true);
     let dt = DT_US as f32 * 1e-6;
-    let entry = (run[1].3 - run[0].3).abs().max((run[0].3 - MASS * GRAVITY_MPS2).abs());
+    let entry = (run[1].3 - run[0].3).abs().max((run[0].3 - crate::RIG_MASS_KG * GRAVITY_MPS2).abs());
     let mut worst = 0.0f32;
     assert_eq!(run[0].1, 0.0);
     let mut ramped = false;
@@ -2275,7 +2275,7 @@ fn n1_ns_walk_every_stop_after_the_first_airborne_latch_has_a_cause() {
     assert!(total[4] > 0, "no arm-OFF report held: {total:?}");
 }
 
-const MG: f32 = MASS * GRAVITY_MPS2;
+const MG: f32 = crate::RIG_MASS_KG * GRAVITY_MPS2;
 
 impl Fly {
     fn angle(&mut self, thr: f32) -> StepOut {
@@ -2356,8 +2356,8 @@ fn n11_a_nan_commanded_collective_leaves_h_unchanged() {
     let tuning = Tuning::DEFAULT;
     let cell = Cell::new(nav_at(-10.0, ALTITUDE));
     let nan = Cell::new(false);
-    let pid = crate::pid::CascadedPid::new(&tuning, 800.0);
-    let mut f = Flight::new(super::althold_tests::Fake(&cell), NanThrust { pid, nan: &nan }, crate::alloc::CardAllocator::new(), &tuning, handshake());
+    let pid = crate::pid::CascadedPid::new(&tuning, 800.0, crate::hover_ref::Settings::DEFAULT.ref_n);
+    let mut f = Flight::new(super::althold_tests::Fake(&cell), NanThrust { pid, nan: &nan }, crate::alloc::CardAllocator::new(), &tuning, handshake(), crate::hover_ref::Settings::DEFAULT.ref_n);
     let mut t = 1_000_000;
     let mut step = |f: &mut Flight<super::althold_tests::Fake, NanThrust, crate::alloc::CardAllocator>, arm: bool, thr: f32| {
         t += DT_US;
@@ -2421,13 +2421,13 @@ fn n11_blind_flies_h_minus_0_3_m_once_valid_the_card_before_and_h_is_frozen() {
         for _ in 0..799 {
             let o = fly.quiet();
             assert_eq!(fly.state(), State::Blind);
-            let want = h - MASS * BLIND_BELOW_HOVER_MPS2;
+            let want = h - crate::RIG_MASS_KG * BLIND_BELOW_HOVER_MPS2;
             assert!((thrust_of(&o) - want).abs() <= 1e-5 * MG, "H {h}: {} vs {want}", thrust_of(&o));
         }
         assert!(fly.f.hover_n == h && fly.f.hover_us == HOVER_VALID_US, "frozen in BLIND");
         let mut fly = blind_with(h, HOVER_VALID_US - 1);
         let o = fly.quiet();
-        let card = MG - MASS * BLIND_BELOW_HOVER_MPS2;
+        let card = MG - crate::RIG_MASS_KG * BLIND_BELOW_HOVER_MPS2;
         assert!((thrust_of(&o) - card).abs() <= 1e-5 * MG, "before 10 s: the card's value");
     }
 }
@@ -2437,7 +2437,7 @@ fn blind_entry_accel(gain: f32) -> f32 {
     let dt = DT_US as f32 * 1e-6;
     let (mut v, mut d) = (0.0f32, -10.0f32);
     let mut plant = |fly: &Fly, o: &StepOut| {
-        v += (GRAVITY_MPS2 - gain * thrust_of(o) / MASS) * dt;
+        v += (GRAVITY_MPS2 - gain * thrust_of(o) / crate::RIG_MASS_KG) * dt;
         d += v * dt;
         let mut n = fly.cell.get();
         n.position_m[2] = d;
@@ -2453,7 +2453,7 @@ fn blind_entry_accel(gain: f32) -> f32 {
         let o = fly.quiet();
         if fly.state() == State::Blind {
             assert!(fly.f.hover_us >= HOVER_VALID_US, "H valid: {} us", fly.f.hover_us);
-            return GRAVITY_MPS2 - gain * thrust_of(&o) / MASS;
+            return GRAVITY_MPS2 - gain * thrust_of(&o) / crate::RIG_MASS_KG;
         }
         plant(&fly, &o);
     }
@@ -2476,7 +2476,7 @@ fn land_entry(thr: f32) -> (f32, f32, f32, f32, u32) {
     let dt = DT_US as f32 * 1e-6;
     let (mut v, mut d) = (0.0f32, -10.0f32);
     let mut plant = |fly: &Fly, o: &StepOut| {
-        v += (GRAVITY_MPS2 - thrust_of(o) / MASS) * dt;
+        v += (GRAVITY_MPS2 - thrust_of(o) / crate::RIG_MASS_KG) * dt;
         d += v * dt;
         let mut n = fly.cell.get();
         n.position_m[2] = d;
@@ -2521,10 +2521,10 @@ fn n11_land_starts_from_the_estimated_vertical_speed_no_entry_thrust_step() {
 
 fn blind_plant(h: f32, gain: f32, steps: u32) -> (f32, Option<f32>, u32, f32) {
     let mut fly = blind_with(h, HOVER_VALID_US);
-    let mut thrust = h - MASS * BLIND_BELOW_HOVER_MPS2;
+    let mut thrust = h - crate::RIG_MASS_KG * BLIND_BELOW_HOVER_MPS2;
     let (mut after, mut changes, mut prev, mut c_after) = (f32::NAN, 0u32, None, 0.0f32);
     for _ in 0..steps {
-        let o = fly.quiet_f([0.0, 0.0, -gain * thrust / MASS]);
+        let o = fly.quiet_f([0.0, 0.0, -gain * thrust / crate::RIG_MASS_KG]);
         if fly.state() != State::Blind {
             break;
         }
@@ -2532,7 +2532,7 @@ fn blind_plant(h: f32, gain: f32, steps: u32) -> (f32, Option<f32>, u32, f32) {
         if fly.f.blind_trim_n != prev {
             changes += 1;
         } else if prev.is_some() && after.is_nan() {
-            after = GRAVITY_MPS2 - gain * thrust / MASS;
+            after = GRAVITY_MPS2 - gain * thrust / crate::RIG_MASS_KG;
             c_after = thrust;
         }
         prev = fly.f.blind_trim_n;
@@ -2556,13 +2556,13 @@ fn n13_blind_correction_gives_0_3_down_once_and_is_clamped() {
         (MG / 1.46, 1.46, false),
     ] {
         let (a, trim, changes, c) = blind_plant(h, gain, 6_400);
-        let first = h - MASS * BLIND_BELOW_HOVER_MPS2;
+        let first = h - crate::RIG_MASS_KG * BLIND_BELOW_HOVER_MPS2;
         std::println!("N16 H {:.3} m g, gain {gain}: after the correction {a:.3} m/s^2 down, collective {:.4} m g (first second's {:.4}), changes {changes}", h / MG, c / MG, first / MG);
         if cut {
             assert!((a - 0.3).abs() <= 0.1, "H {h} gain {gain}: {a}");
         } else {
             assert!((c - first).abs() <= 1e-5 * MG, "H {h} gain {gain}: collective unchanged, {c} vs {first}");
-            let want = GRAVITY_MPS2 - gain * first / MASS;
+            let want = GRAVITY_MPS2 - gain * first / crate::RIG_MASS_KG;
             assert!((a - want).abs() <= 1e-3 && a > 0.4, "H {h} gain {gain}: {a} vs {want}");
         }
         assert!(c <= first + 1e-5 * MG, "H {h} gain {gain}: never above the first second's");
@@ -2583,11 +2583,11 @@ fn n16_blind_collective_never_exceeds_its_entry_value() {
         let bias = 4.0 * rng.unit() - 2.0;
         let ground = rng.chance(250);
         let mut fly = blind_with(h, HOVER_VALID_US);
-        let mut thrust = h - MASS * BLIND_BELOW_HOVER_MPS2;
+        let mut thrust = h - crate::RIG_MASS_KG * BLIND_BELOW_HOVER_MPS2;
         let mut entry = None::<f32>;
         let (mut sum, mut n) = (0.0f32, 0u32);
         for k in 0..2_400 {
-            let f = if ground { AT_REST } else { [0.0, 0.0, -gain * thrust / MASS + bias] };
+            let f = if ground { AT_REST } else { [0.0, 0.0, -gain * thrust / crate::RIG_MASS_KG + bias] };
             if k < 800 {
                 sum += GRAVITY_MPS2 + f[2];
                 n += 1;
@@ -2642,7 +2642,7 @@ fn n13_on_the_ground_the_correction_lowers_by_0_3_m_once_and_the_probe_still_sto
         changes += u32::from(fly.f.blind_trim_n != prev);
         prev = fly.f.blind_trim_n;
     }
-    let want = MG - 2.0 * MASS * BLIND_BELOW_HOVER_MPS2 + MASS * GRAVITY_MPS2 / 800.0;
+    let want = MG - 2.0 * crate::RIG_MASS_KG * BLIND_BELOW_HOVER_MPS2 + crate::RIG_MASS_KG * GRAVITY_MPS2 / 800.0;
     std::println!("N13 ground: corrected {prev:?} N (want {want}), changes {changes}, stopped {stopped}");
     assert!(prev.is_some_and(|c| (c - want).abs() <= 1e-3 * MG) && changes == 1 && stopped);
 }
@@ -2795,4 +2795,133 @@ fn n19_a_receiver_report_arms_only_with_the_mission_switch_off() {
         }
         assert_eq!(armed, arms, "{source:?} mission switch {mission}");
     }
+}
+
+fn pos_refusal_with(valid: Valid, airborne: bool) -> Option<hands_off::Refusal> {
+    let h: &'static Handshake = std::boxed::Box::leak(std::boxed::Box::new(Handshake::new()));
+    h.set_permit(true);
+    let tuning = Tuning::DEFAULT;
+    let cell = Cell::new(nav_at(0.0, valid));
+    let mut f = flight(&cell, h, &tuning);
+    f.timer_off = true;
+    let mut t = 1_000_000;
+    for (n, arm, thr, sw) in [(3u32, false, 0.0, Switch3::Low), (2, true, 0.0, Switch3::Low), (400, true, 0.6, Switch3::Low)] {
+        for _ in 0..n {
+            t += DT_US;
+            f.step(&input(t, Some(super::althold_tests::report(t, arm, thr, sw))));
+        }
+    }
+    assert!(f.lifted);
+    assert_eq!(f.refusals().0, None, "Angle selected: nothing refused");
+    f.airborne_forced = airborne;
+    if !airborne {
+        f.airborne = false;
+    }
+    t += DT_US;
+    let out = f.step(&input(t, Some(super::althold_tests::report(t, true, 0.6, Switch3::High))));
+    assert_eq!(out.selected, Mode::Position);
+    f.refusals().0
+}
+
+#[test]
+fn pos_refused_names_what_the_estimate_lacks() {
+    use hands_off::Refusal;
+    let full = Valid { heading: true, velocity_ne: true, position_ne: true, ..ALTITUDE };
+    assert_eq!(pos_refusal_with(ANGLE, true), Some(Refusal::NoHeight));
+    assert_eq!(pos_refusal_with(ALTITUDE, true), Some(Refusal::NoHeading));
+    assert_eq!(pos_refusal_with(Valid { heading: true, ..ALTITUDE }, true), Some(Refusal::NoPosition));
+    assert_eq!(pos_refusal_with(Valid { position_ne: false, ..full }, true), Some(Refusal::NoPosition));
+    assert_eq!(pos_refusal_with(full, false), Some(Refusal::NotAirborne));
+    assert_eq!(pos_refusal_with(full, true), None, "control: Position flown");
+}
+
+#[test]
+fn refusal_texts_are_edge_triggered_and_rate_limited() {
+    use hands_off::Refusal;
+    let text = |m: [u8; 32]| std::string::String::from_utf8(m.iter().copied().take_while(|&c| c != 0).collect()).unwrap();
+    assert_eq!(text(refusal_msg(false, Refusal::NoHeading)), "POS refused: no heading");
+    assert_eq!(text(refusal_msg(false, Refusal::NoPosition)), "POS refused: no position");
+    assert_eq!(text(refusal_msg(true, Refusal::NotAirborne)), "HOLD refused: not airborne");
+    assert_eq!(text(refusal_msg(true, Refusal::BattCrit)), "HOLD refused: batt-crit");
+    let mut g = RefusalText::new();
+    assert!(!g.due(None, 0));
+    assert!(g.due(Some(Refusal::NoHeading), 1_000), "first");
+    assert!(!g.due(Some(Refusal::NoHeading), 2_000), "held: once");
+    assert!(!g.due(None, 3_000));
+    assert!(!g.due(Some(Refusal::NoHeading), 4_000), "again within the gap: not yet");
+    assert!(g.due(Some(Refusal::NoHeading), 1_000 + REFUSAL_TEXT_GAP_US), "still refused after the gap");
+    assert!(!g.due(Some(Refusal::NoPosition), 1_500 + REFUSAL_TEXT_GAP_US), "a new reason within the gap: not yet");
+    assert!(g.due(Some(Refusal::NoPosition), 1_000 + 2 * REFUSAL_TEXT_GAP_US), "the new reason after the gap");
+    let mut g = RefusalText::new();
+    let n = (0..8000u64)
+        .filter(|k| g.due(if k % 2 == 0 { Some(Refusal::NoHeading) } else { None }, k * DT_US))
+        .count();
+    assert_eq!(n as u64, 8000 * DT_US / REFUSAL_TEXT_GAP_US);
+}
+
+fn marks_over(collective: impl Fn(f32) -> f32, seconds: f32) -> (bool, bool) {
+    let mut s = SureLifted::new();
+    let mut lifted = false;
+    let threshold = EVER_AIRBORNE_G * crate::RIG_MASS_KG * GRAVITY_MPS2;
+    let steps = (seconds * 1e6 / DT_US as f32) as u32;
+    for k in 0..steps {
+        let c = collective(k as f32 * DT_US as f32 * 1e-6);
+        lifted = lifted || c >= threshold;
+        s.step(true, lifted, c >= threshold, DT_US);
+    }
+    (lifted, s.get())
+}
+
+#[test]
+fn the_arm_transient_of_log_358_is_not_sure_lifted() {
+    let transient = |t: f32| if t < 1.07 { 3.51 - (3.51 - 0.82) * t / 1.07 } else { 0.82 };
+    let (lifted, sure) = marks_over(transient, 4.0);
+    assert!(lifted, "the shared low mark latches on the transient (unchanged)");
+    assert!(!sure, "the sure-lifted mark does not");
+    let takeoff = |t: f32| (0.82 + (8.97 - 0.82) * t / 0.5).min(8.97);
+    assert_eq!(marks_over(takeoff, 0.6), (true, false), "not yet");
+    assert_eq!(marks_over(takeoff, 1.0), (true, true));
+    let mut s = SureLifted::new();
+    for k in 0..800u64 {
+        s.step(true, true, k % 300 != 299, DT_US);
+    }
+    assert!(!s.get(), "never 0.5 s without a break");
+    for _ in 0..400 {
+        s.step(true, true, true, DT_US);
+    }
+    assert!(s.get());
+    s.step(true, true, false, DT_US);
+    assert!(s.get(), "latched while armed");
+    s.step(false, false, true, DT_US);
+    assert!(!s.get(), "cleared at a disarmed step");
+}
+
+fn ground_after_arm(throttle: f32) -> usize {
+    let h: &'static Handshake = std::boxed::Box::leak(std::boxed::Box::new(Handshake::new()));
+    h.set_permit(true);
+    let tuning = Tuning::DEFAULT;
+    let cell: &'static Cell<NavState> = std::boxed::Box::leak(std::boxed::Box::new(Cell::new(nav_at(0.0, ALTITUDE))));
+    let mut f = flight(cell, h, &tuning);
+    f.timer_off = true;
+    let mut t = 1_000_000;
+    let mut refused = 0;
+    for (n, arm, thr) in [(3u32, false, 0.0), (2, true, 0.0), (2400, true, throttle)] {
+        for _ in 0..n {
+            t += DT_US;
+            let i = input(t, Some(super::althold_tests::report(t, arm, thr, Switch3::High)));
+            if f.gate.armed() {
+                f.lifted = true;
+            }
+            f.step(&i);
+            refused += usize::from(f.refusals().0.is_some());
+        }
+    }
+    assert!(f.lifted);
+    refused
+}
+
+#[test]
+fn a_low_mark_set_on_the_ground_raises_no_pos_text() {
+    assert_eq!(ground_after_arm(0.0), 0, "no POS refusal on the ground");
+    assert!(ground_after_arm(0.6) > 0);
 }

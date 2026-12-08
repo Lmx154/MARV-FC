@@ -1,7 +1,7 @@
 use crate::alloc::CardAllocator;
 use crate::gnc::{Allocator, ThrustTorque};
 use crate::step::{HOVER_STEP_MAX_RATIO, HOVER_STEP_MIN_RATIO};
-use crate::tuning::{CARD_WEIGHT_N, Tuning};
+use crate::tuning::Tuning;
 
 pub const STEP_MIN_RATIO: f32 = HOVER_STEP_MIN_RATIO;
 pub const STEP_MAX_RATIO: f32 = HOVER_STEP_MAX_RATIO;
@@ -22,17 +22,6 @@ pub const THR_MAX_LO_G: f32 = 1.5;
 pub const THR_MAX_HI_G: f32 = 4.0;
 
 const _: () = assert!(LEARN_HI_S * 1e6 <= WINDOW_US as f32, "HOV_LRN_S at its maximum can still be reached in the window");
-
-const _: () = assert!(
-    MIN_LO_N >= 0.299 * CARD_WEIGHT_N
-        && MIN_LO_N <= 0.31 * CARD_WEIGHT_N
-        && MIN_HI_N >= CARD_WEIGHT_N
-        && MIN_HI_N <= 1.01 * CARD_WEIGHT_N
-        && MAX_LO_N == MIN_HI_N
-        && MAX_HI_N >= 3.0 * CARD_WEIGHT_N
-        && MAX_HI_N <= 3.03 * CARD_WEIGHT_N,
-    "the hard ranges are 30 to 100 % and 100 to 300 % of the card weight, to 0.1 N"
-);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
@@ -73,9 +62,9 @@ pub struct Settings {
 
 impl Settings {
     pub const DEFAULT: Settings = Settings {
-        ref_n: CARD_WEIGHT_N,
+        ref_n: 8.963_278,
         source: Source::Default,
-        learn: false,
+        learn: true,
         min_n: 4.5,
         max_n: 22.4,
         learn_s: 10.0,
@@ -330,7 +319,7 @@ mod tests {
     use super::*;
 
     const DT_US: u64 = 1_250;
-    const W: f32 = CARD_WEIGHT_N;
+    const W: f32 = Settings::DEFAULT.ref_n;
 
     fn learning() -> Settings {
         Settings { learn: true, ..Settings::DEFAULT }
@@ -356,7 +345,7 @@ mod tests {
     fn the_default_settings_are_accepted_and_give_the_card_weight_bit_for_bit() {
         assert!(Settings::DEFAULT.accepted());
         assert_eq!(Settings::DEFAULT.weight_ref_n().to_bits(), W.to_bits());
-        assert!(!Settings::DEFAULT.learn, "a flight built without settings does not learn");
+        assert!(Settings::DEFAULT.learn, "a flight built without settings learns");
         assert!((Settings::DEFAULT.min_n / W - 0.5).abs() < 0.01 && (Settings::DEFAULT.max_n / W - 2.5).abs() < 0.01);
     }
 
@@ -526,11 +515,10 @@ mod tests {
     }
 
     #[test]
-    fn the_card_hash_is_24_bits_nonzero_and_not_the_learner_hash() {
+    fn the_card_hash_is_24_bits_and_nonzero() {
         let h = card_hash();
         assert!(h > 0 && h <= 0x00FF_FFFF);
         assert_eq!(h, card_hash());
-        assert_ne!(h, crate::learn_store::card_hash());
     }
 
     #[test]

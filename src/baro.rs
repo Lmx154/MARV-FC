@@ -28,10 +28,7 @@ fn config() -> Config {
     Config::new()
 }
 
-#[cfg(not(feature = "inject-baro-hang"))]
 type Raw = I2c<'static, I2C1, i2c::Async>;
-#[cfg(feature = "inject-baro-hang")]
-type Raw = crate::i2cbus::hang::Hang<I2c<'static, I2C1, i2c::Async>>;
 type Bus = Timed<Raw>;
 
 static GATE: Gate = Gate::new();
@@ -175,7 +172,7 @@ impl DeviceAdapter for Bmp581Adapter {
     }
 
     async fn acquire(&mut self) -> Result<Reading, ErrorKind> {
-        #[cfg(any(feature = "hang-core0", feature = "spin-1s", feature = "hang-irqoff"))]
+        #[cfg(any(feature = "hang-core0", feature = "hang-irqoff"))]
         crate::watchdog::hang_point_core0();
         let chip = self.chip()?;
         let int = chip.interrupt_status().await.map_err(|e| kind(&e))?;
@@ -256,31 +253,17 @@ impl DeviceAdapter for Bmp581Adapter {
     }
 }
 
-#[cfg(not(feature = "inject"))]
-type Adapter = Bmp581Adapter;
-#[cfg(feature = "inject")]
-type Adapter = crate::inject::Inject<Bmp581Adapter>;
-
 pub fn adapter(
     i2c: Peri<'static, I2C1>,
     scl: Peri<'static, PIN_23>,
     sda: Peri<'static, PIN_22>,
     int: Peri<'static, PIN_21>,
-) -> Adapter {
-    wrap(Bmp581Adapter::new(i2c, scl, sda, int))
-}
-
-#[cfg(not(feature = "inject"))]
-fn wrap(adapter: Bmp581Adapter) -> Adapter {
-    adapter
-}
-#[cfg(feature = "inject")]
-fn wrap(adapter: Bmp581Adapter) -> Adapter {
-    crate::inject::Inject::new(adapter)
+) -> Bmp581Adapter {
+    Bmp581Adapter::new(i2c, scl, sda, int)
 }
 
 #[embassy_executor::task]
-pub async fn task(mut adapter: Adapter) -> ! {
+pub async fn task(mut adapter: Bmp581Adapter) -> ! {
     fw_flight::tagged(
         &crate::watchdog::RUNNING0,
         fw_core::watchdog::task::BARO,

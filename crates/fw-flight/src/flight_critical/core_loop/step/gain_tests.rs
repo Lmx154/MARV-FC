@@ -201,10 +201,10 @@ fn drive(pid: &mut CascadedPid, steps: usize, mut hook: impl FnMut(usize, &mut C
                 Setpoint::Attitude {
                     attitude_quat: [0.9, 0.3, 0.1, 0.2].map(|v| v / libm::sqrtf(0.9 * 0.9 + 0.3 * 0.3 + 0.1 * 0.1 + 0.2 * 0.2)),
                     heading_rate_rads: 1.0 * libm::sinf(x),
-                    thrust_n: MASS * GRAVITY_MPS2,
+                    thrust_n: crate::RIG_MASS_KG * GRAVITY_MPS2,
                 }
             } else {
-                Setpoint::Rates { rates_rads: [4.0, -4.0, 40.0], thrust_n: MASS * GRAVITY_MPS2 }
+                Setpoint::Rates { rates_rads: [4.0, -4.0, 40.0], thrust_n: crate::RIG_MASS_KG * GRAVITY_MPS2 }
             };
             let d = pid.update(&nav, &sp, &sat);
             std::format!("{d:?} {:?}", pid.rate_log())
@@ -226,15 +226,15 @@ fn tuned_set(i: Option<usize>) -> Gains {
 #[test]
 fn new_of_the_tuned_tuning_equals_new_of_the_defaults_then_set_gains() {
     let cases = (0..GAIN_COUNT).map(Some).chain([None]).chain([Some(99)]);
-    let plain = drive(&mut CascadedPid::new(&Tuning::DEFAULT, 800.0), 1_000, |_, _| {});
+    let plain = drive(&mut CascadedPid::new(&Tuning::DEFAULT, 800.0, crate::hover_ref::Settings::DEFAULT.ref_n), 1_000, |_, _| {});
     for case in cases {
         let g = match case {
             Some(99) => Gains::MAX,
             c => tuned_set(c),
         };
         let name = case.and_then(|i| GAIN_NAMES.get(i)).copied().unwrap_or("all or MAX");
-        let built = drive(&mut CascadedPid::new(&Tuning::DEFAULT.with_gains(g), 800.0), 1_000, |_, _| {});
-        let set = drive(&mut CascadedPid::new(&Tuning::DEFAULT, 800.0), 1_000, |k, p| {
+        let built = drive(&mut CascadedPid::new(&Tuning::DEFAULT.with_gains(g), 800.0, crate::hover_ref::Settings::DEFAULT.ref_n), 1_000, |_, _| {});
+        let set = drive(&mut CascadedPid::new(&Tuning::DEFAULT, 800.0, crate::hover_ref::Settings::DEFAULT.ref_n), 1_000, |k, p| {
             if k == 0 {
                 p.set_gains(&g);
             }
@@ -246,8 +246,8 @@ fn new_of_the_tuned_tuning_equals_new_of_the_defaults_then_set_gains() {
 
 #[test]
 fn set_gains_leaves_the_integrators_and_the_filter_memories_alone() {
-    let base = drive(&mut CascadedPid::new(&Tuning::DEFAULT, 800.0), 1_000, |_, _| {});
-    let every = drive(&mut CascadedPid::new(&Tuning::DEFAULT, 800.0), 1_000, |_, p| p.set_gains(&defaults()));
+    let base = drive(&mut CascadedPid::new(&Tuning::DEFAULT, 800.0, crate::hover_ref::Settings::DEFAULT.ref_n), 1_000, |_, _| {});
+    let every = drive(&mut CascadedPid::new(&Tuning::DEFAULT, 800.0, crate::hover_ref::Settings::DEFAULT.ref_n), 1_000, |_, p| p.set_gains(&defaults()));
     assert_eq!(base, every);
 }
 

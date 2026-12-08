@@ -9,17 +9,15 @@ use crate::gnc::{
     Sensors, Setpoint, ThrustTorque, Valid,
 };
 use crate::mahony::DT_MAX_US;
-use crate::motor_learn::{self, Learner, Prior};
 use crate::quat;
 use crate::hover_ref::{self, HoverRef};
-use crate::tuning::{Gains, PILOT_SPEED_XY_MAX_MPS, PILOT_SPEED_XY_MIN_MPS, Tuning, full_thrust_ref_n, mass_ratio};
+use crate::tuning::{Gains, PILOT_SPEED_XY_MAX_MPS, PILOT_SPEED_XY_MIN_MPS, Tuning, full_thrust_ref_n};
 use fw_core::calib::GRAVITY_MPS2;
 use fw_core::dflog::{self, FLIGHT_TYPES};
 use fw_core::esc::LINES;
 use fw_core::handshake::Handshake;
 use fw_core::mission::{GDN_TARGETS, GdnTargets};
 use fw_core::rc::{RcSample, Sticks, Switch3};
-use marv_card::MASS;
 #[cfg(test)]
 use marv_card::{K_F, MAX_ROTOR_SPEED};
 
@@ -28,19 +26,7 @@ pub struct FlightInputs {
     pub sensors: Sensors,
     pub rc: Option<RcSample>,
     pub erpm: [Option<(u32, u64)>; LINES],
-    pub pack_v: Option<PackReading>,
 }
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct PackReading {
-    pub pack_v: f32,
-    pub t_us: u64,
-}
-
-pub const PACK_V_MAX_AGE_US: u64 = 500_000;
-
-pub const PACK_VALID_MIN_V: f32 = 10.0;
-pub const PACK_VALID_MAX_V: f32 = 17.5;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StepOut {
@@ -107,22 +93,18 @@ const HOVER_VD_MAX_MPS: f32 = 0.6;
 const HOVER_TAN_ROLL_MAX: f32 = 0.087_488_66;
 const HOVER_SIN_PITCH_MAX: f32 = 0.087_155_74;
 
-const HOVER_MIN_G: f32 = 1.0 / GAIN_MAX;
-const HOVER_MAX_G: f32 = 1.0 / GAIN_MIN;
-
-const _: () = assert!((HOVER_MIN_G - 0.685).abs() < 0.005 && (HOVER_MAX_G - 1.61).abs() < 0.005);
-
 pub const HOVER_STEP_MIN_RATIO: f32 = 1.0 / GAIN_MAX;
 pub const HOVER_STEP_MAX_RATIO: f32 = 1.0 / GAIN_MIN;
+
+const HOVER_MIN_G: f32 = HOVER_STEP_MIN_RATIO;
+const HOVER_MAX_G: f32 = HOVER_STEP_MAX_RATIO;
+
+const _: () = assert!((HOVER_MIN_G - 0.685).abs() < 0.005 && (HOVER_MAX_G - 1.61).abs() < 0.005);
 
 const _: () = assert!(hover_ref::STEP_MIN_RATIO == 1.0 / GAIN_MAX && hover_ref::STEP_MAX_RATIO == 1.0 / GAIN_MIN);
 
 const GAIN_MAX: f32 = 1.46;
 const GAIN_MIN: f32 = 0.62;
-
-const _: () = assert!(
-    (GAIN_MAX - 1.30 * (1.0 + CARD_CHECK_FRAC)).abs() < 0.005 && (GAIN_MIN - 0.70 * (1.0 - CARD_CHECK_FRAC)).abs() < 0.005
-);
 
 pub const EVER_AIRBORNE_G: f32 = 0.5 / GAIN_MAX;
 
@@ -151,8 +133,6 @@ impl SureLifted {
         self.set
     }
 }
-
-pub const CARD_CHECK_FRAC: f32 = 0.12;
 
 const HOVER_VALID_US: u64 = 10_000_000;
 
@@ -512,11 +492,8 @@ pub struct Flight<E: Estimator, C: Controller, A: Allocator> {
     battery_critical: bool,
     battery_ok: bool,
     battery_low: bool,
-    learner: Option<&'static mut Learner>,
-    learn_erpm_t: [u64; LINES],
-    learn_volts: Option<f32>,
-    learn_plateaus: u16,
-    learn_ctx: Option<(bool, bool, bool)>,
+    #[cfg(test)]
+    hover_gate: bool,
     pos_refused: Option<hands_off::Refusal>,
     hold_refused: Option<hands_off::Refusal>,
 }
@@ -528,7 +505,9 @@ impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
         allocator: A,
         tuning: &Tuning,
         handshake: &'static Handshake,
+        weight_ref_n: f32,
     ) -> Self {
+        let mass = weight_ref_n / GRAVITY_MPS2;
         Self {
             estimator,
             controller,
@@ -544,7 +523,7 @@ impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
                 angle_max_rad: tuning.angle_max_rad,
                 pilot_y_rate_rads: tuning.pilot_y_rate_rads,
                 pilot_thrust_max_g: tuning.pilot_thrust_max_g,
-                weight_ref_n: MASS * GRAVITY_MPS2,
+                weight_ref_n,
                 pilot_speed_up_mps: tuning.pilot_speed_up_mps,
                 pilot_speed_dn_mps: tuning.pilot_speed_dn_mps,
                 pilot_thr_dz_frac: tuning.pilot_thr_dz_frac,
@@ -581,8 +560,8 @@ impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
             land_detect_us: tuning.land_detect_us,
             last_us: None,
             ground_thrust_g: tuning.ground_thrust_g,
-            ground_thrust_n: tuning.ground_thrust_g * MASS * GRAVITY_MPS2,
-            weight_ref_n: MASS * GRAVITY_MPS2,
+            ground_thrust_n: tuning.ground_thrust_g * mass * GRAVITY_MPS2,
+            weight_ref_n,
             hover_ref: HoverRef::new(),
             floor_n: CardAllocator::new().collective_min_n(),
             full_n: CardAllocator::new().collective_max_n(),
@@ -613,7 +592,7 @@ impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
             quiet_us: 0,
             probe_us: None,
             land_rate_mps: None,
-            hover_n: MASS * GRAVITY_MPS2,
+            hover_n: weight_ref_n,
             hover_us: 0,
             blind_us: 0,
             blind_sum: 0.0,
@@ -649,34 +628,11 @@ impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
             battery_critical: false,
             battery_ok: false,
             battery_low: false,
-            learner: None,
-            learn_erpm_t: [0; LINES],
-            learn_volts: None,
-            learn_plateaus: 0,
-            learn_ctx: None,
+            #[cfg(test)]
+            hover_gate: false,
             pos_refused: None,
             hold_refused: None,
         }
-    }
-
-    pub fn card_learner() -> Learner {
-        Learner::new(Prior::card(), marv_card::K_F, MASS * GRAVITY_MPS2)
-    }
-
-    pub fn set_learner(&mut self, learner: &'static mut Learner) {
-        self.learner = Some(learner);
-    }
-
-    pub fn learner(&self) -> Option<&Learner> {
-        self.learner.as_deref()
-    }
-
-    pub fn learn_v(&self) -> Option<f32> {
-        self.learn_volts
-    }
-
-    pub fn learn_plateaus(&self) -> u16 {
-        self.learn_plateaus
     }
 
     pub fn refusals(&self) -> (Option<hands_off::Refusal>, Option<hands_off::Refusal>) {
@@ -724,15 +680,15 @@ impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
     }
 
     fn mass_ref(&self) -> f32 {
-        MASS * mass_ratio(self.weight_ref_n)
+        self.weight_ref_n / GRAVITY_MPS2
     }
 
-    #[cfg(any(test, feature = "sim"))]
+    #[cfg(test)]
     pub fn set_heading_ok(&mut self, ok: bool) {
         self.heading_ok = ok;
     }
 
-    #[cfg(any(test, feature = "sim"))]
+    #[cfg(test)]
     pub fn set_battery_ok(&mut self, ok: bool) {
         self.battery_ok = ok;
     }
@@ -755,11 +711,6 @@ impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
 
     pub fn take_command_result(&mut self) -> Option<hands_off::CommandResult> {
         self.command_result.take()
-    }
-
-    pub fn card_check_pct(&self) -> Option<u16> {
-        let r = self.hover_n / (MASS * GRAVITY_MPS2);
-        (self.hover_us >= HOVER_VALID_US && libm::fabsf(r - 1.0) > CARD_CHECK_FRAC).then(|| (r * 100.0 + 0.5).min(999.0) as u16)
     }
 
     pub fn hands_off_state(&self) -> State {
@@ -1323,10 +1274,10 @@ impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
             down_valid: nav.valid.position_d,
             dt_us,
         });
-        if !was_armed && self.gate.armed() {
-            self.learn_plateaus = 0;
+        #[cfg(test)]
+        {
+            self.hover_gate = hover_ok;
         }
-        self.learn_ctx = Some((blind, self.still_us >= self.land_detect_us, hover_ok));
         StepOut {
             t_us,
             motors,
@@ -1340,57 +1291,6 @@ impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
             attitude_sp_quat,
             rate,
         }
-    }
-}
-
-impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
-    pub fn learn(&mut self, inputs: &FlightInputs, out: &StepOut) {
-        if let Some((blind, td, hover_ok)) = self.learn_ctx.take() {
-            self.learn_step(out.t_us, inputs, &out.motors, blind, td, hover_ok);
-        }
-    }
-
-    fn learn_step(&mut self, t_us: u64, inputs: &FlightInputs, motors: &MotorCommand, blind: bool, td: bool, hover_ok: bool) {
-        let cmd = motors.throttles().map_or([0; LINES], |th| th.map(|x| x.level()));
-        let rad_per_erpm = 2.0 / self.notch as f32 * core::f32::consts::TAU / 60.0;
-        let mut omega = [0.0; LINES];
-        let mut omega_t_us = [0; LINES];
-        let mut new_omega = [false; LINES];
-        for (m, e) in inputs.erpm.iter().enumerate().take(LINES) {
-            if let Some((erpm, t)) = *e
-                && let (Some(w), Some(wt), Some(n), Some(prev)) =
-                    (omega.get_mut(m), omega_t_us.get_mut(m), new_omega.get_mut(m), self.learn_erpm_t.get_mut(m))
-            {
-                *w = erpm as f32 * rad_per_erpm;
-                *wt = t;
-                *n = t > *prev;
-                *prev = t;
-            }
-        }
-        self.learn_volts = inputs
-            .pack_v
-            .filter(|&PackReading { pack_v: v, t_us: tv }| {
-                v.is_finite() && v > PACK_VALID_MIN_V && v < PACK_VALID_MAX_V && t_us.saturating_sub(tv) <= PACK_V_MAX_AGE_US
-            })
-            .map(|PackReading { pack_v: v, .. }| v);
-        let Some(learner) = self.learner.as_deref_mut() else {
-            return;
-        };
-        let events = learner.update(&motor_learn::Inputs {
-            t_us,
-            cmd,
-            omega_rads: omega,
-            omega_t_us,
-            new_omega,
-            pack_v: self.learn_volts.unwrap_or(0.0),
-            volts_valid: self.learn_volts.is_some(),
-            lifted: self.sure_lifted.get(),
-            blind,
-            touchdown: td,
-            hover_ok,
-        });
-        let n = events.iter().flatten().count() as u16;
-        self.learn_plateaus = self.learn_plateaus.saturating_add(n);
     }
 }
 
@@ -1596,16 +1496,6 @@ pub fn leg_msg(k: u8) -> [u8; 8] {
     m
 }
 
-pub fn card_msg(pct: u16) -> [u8; 19] {
-    let p = pct.min(999);
-    let digit = |n: u16| b'0' + (n % 10) as u8;
-    let h = if p >= 100 { digit(p / 100) } else { b' ' };
-    let t = if p >= 10 { digit(p / 10) } else { b' ' };
-    let mut m = *b"HOVER  00 % of card";
-    (m[6], m[7], m[8]) = (h, t, digit(p));
-    m
-}
-
 fn put(m: &mut [u8], at: usize, s: &[u8]) -> usize {
     for (d, &c) in m.iter_mut().skip(at).zip(s) {
         *d = c;
@@ -1772,45 +1662,6 @@ pub fn refusal_msg(hold: bool, r: hands_off::Refusal) -> [u8; 32] {
     m
 }
 
-pub fn learn_msg(top: [Option<u16>; LINES], plateaus: u16, kf_n_per_rads2: f32) -> [u8; 48] {
-    let mut m = [0u8; 48];
-    let mut n = put(&mut m, 0, b"LRN top ");
-    for (i, t) in top.iter().enumerate() {
-        if i > 0 {
-            n = put(&mut m, n, b"/");
-        }
-        n = match t {
-            Some(l) => put_dec(&mut m, n, u32::from(*l)),
-            None => put(&mut m, n, b"-"),
-        };
-    }
-    n = put(&mut m, n, b" plat ");
-    n = put_dec(&mut m, n, u32::from(plateaus));
-    n = put(&mut m, n, b" KF ");
-    let (mut v, mut e) = (kf_n_per_rads2, 0i32);
-    if v.is_finite() && v > 0.0 {
-        while v < 1.0 && e > -30 {
-            v *= 10.0;
-            e -= 1;
-        }
-        while v >= 10.0 && e < 30 {
-            v /= 10.0;
-            e += 1;
-        }
-    }
-    let mut d = (v * 10.0 + 0.5) as u32;
-    if d >= 100 {
-        d = 10;
-        e += 1;
-    }
-    n = put_dec(&mut m, n, d / 10);
-    n = put(&mut m, n, b".");
-    n = put_dec(&mut m, n, d % 10);
-    n = put(&mut m, n, if e < 0 { b"e-".as_slice() } else { b"e".as_slice() });
-    put_dec(&mut m, n, e.unsigned_abs());
-    m
-}
-
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ModeLog {
     last: Option<(u8, u8)>,
@@ -1941,7 +1792,7 @@ impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
     }
 
     pub fn sim_hover(&self) -> SimHover {
-        SimHover { weight_n: MASS * GRAVITY_MPS2, hover_n: self.hover_n, hover_valid: self.hover_us >= HOVER_VALID_US, blind_trim_n: self.blind_trim_n }
+        SimHover { weight_n: self.weight_ref_n, hover_n: self.hover_n, hover_valid: self.hover_us >= HOVER_VALID_US, blind_trim_n: self.blind_trim_n }
     }
 
     pub fn sim_td(&self) -> (u64, u64, bool) {
@@ -1977,13 +1828,12 @@ mod tests {
             },
             rc: None,
             erpm: [None; LINES],
-            pack_v: None,
         }
     }
 
     #[test]
     fn collective_follows_the_capped_map() {
-        let hover = MASS * GRAVITY_MPS2;
+        let hover = crate::RIG_MASS_KG * GRAVITY_MPS2;
         let physical = 4.0 * K_F * MAX_ROTOR_SPEED * MAX_ROTOR_SPEED;
         let nav = NavState {
             t_us: 0,
@@ -2002,10 +1852,11 @@ mod tests {
             tuning.pilot_thrust_max_g = cap;
             let mut flight = Flight::new(
                 Mahony::new(&tuning),
-                CascadedPid::new(&tuning, 800.0),
+                CascadedPid::new(&tuning, 800.0, crate::hover_ref::Settings::DEFAULT.ref_n),
                 CardAllocator::new(),
                 &tuning,
                 &HANDSHAKE,
+                crate::hover_ref::Settings::DEFAULT.ref_n,
             );
             flight.shaper.sticks.throttle_norm = throttle;
             match flight.shaper.angle(&nav) {
@@ -2027,10 +1878,11 @@ mod tests {
         let tuning = Tuning::DEFAULT;
         let mut flight = Flight::new(
             Mahony::new(&tuning),
-            CascadedPid::new(&tuning, 800.0),
+            CascadedPid::new(&tuning, 800.0, crate::hover_ref::Settings::DEFAULT.ref_n),
             CardAllocator::new(),
             &tuning,
             &HANDSHAKE,
+            crate::hover_ref::Settings::DEFAULT.ref_n,
         );
         let mut out = flight.step(&inputs(1234));
         assert_eq!(out.motors, MotorCommand::STOP);
@@ -2110,10 +1962,11 @@ mod tests {
             let tuning = Tuning::DEFAULT;
             let mut flight = Flight::new(
                 Mahony::new(&tuning),
-                CascadedPid::new(&tuning, 800.0),
+                CascadedPid::new(&tuning, 800.0, crate::hover_ref::Settings::DEFAULT.ref_n),
                 CardAllocator::new(),
                 &tuning,
                 handshake,
+                crate::hover_ref::Settings::DEFAULT.ref_n,
             );
             handshake.set_permit(true);
             let mut outs = std::vec::Vec::new();
@@ -2340,17 +2193,19 @@ mod tests {
         let tuning = Tuning::DEFAULT;
         let mut mahony = Flight::new(
             Mahony::new(&tuning),
-            CascadedPid::new(&tuning, 800.0),
+            CascadedPid::new(&tuning, 800.0, crate::hover_ref::Settings::DEFAULT.ref_n),
             CardAllocator::new(),
             &tuning,
             &A,
+            crate::hover_ref::Settings::DEFAULT.ref_n,
         );
         let mut baro = Flight::new(
             MahonyBaro::new(&tuning),
-            CascadedPid::new(&tuning, 800.0),
+            CascadedPid::new(&tuning, 800.0, crate::hover_ref::Settings::DEFAULT.ref_n),
             CardAllocator::new(),
             &tuning,
             &B,
+            crate::hover_ref::Settings::DEFAULT.ref_n,
         );
         A.set_permit(true);
         B.set_permit(true);
@@ -2390,10 +2245,11 @@ mod tests {
             let tuning = Tuning::DEFAULT;
             let mut flight = Flight::new(
                 MahonyBaro::new(&tuning),
-                CascadedPid::new(&tuning, 800.0),
+                CascadedPid::new(&tuning, 800.0, crate::hover_ref::Settings::DEFAULT.ref_n),
                 CardAllocator::new(),
                 &tuning,
                 handshake,
+                crate::hover_ref::Settings::DEFAULT.ref_n,
             );
             let mut eskf = shadow.map(|t| std::boxed::Box::new(Eskf::new(&t).unwrap()));
             handshake.set_permit(true);
@@ -2571,7 +2427,7 @@ mod tests {
                 valid,
                 accept,
             };
-            let mut flight = Flight::new(rec, rec, rec, &Tuning::DEFAULT, &HANDSHAKE);
+            let mut flight = Flight::new(rec, rec, rec, &Tuning::DEFAULT, &HANDSHAKE, crate::hover_ref::Settings::DEFAULT.ref_n);
             let out = flight.step(&inputs(10));
             assert_eq!(log.get(), calls);
             assert_eq!(out.allocation.is_some(), allocated);
@@ -2609,22 +2465,6 @@ mod tests {
         assert_eq!(&leg_msg(99), b"HO WP 99");
         assert_eq!(&leg_msg(100), b"HO WP 99");
         assert_eq!(&leg_msg(255), b"HO WP 99");
-    }
-
-    #[test]
-    fn card_check_pct_is_at_most_999() {
-        let log = Cell::new(0);
-        let rec = Rec {
-            log: &log,
-            valid: Valid::NONE,
-            accept: true,
-        };
-        let mut flight = Flight::new(rec, rec, rec, &Tuning::DEFAULT, &HANDSHAKE);
-        flight.hover_us = HOVER_VALID_US;
-        for ratio in [10.0, 20.0, 1000.0] {
-            flight.hover_n = ratio * MASS * GRAVITY_MPS2;
-            assert_eq!(flight.card_check_pct(), Some(999), "{ratio}");
-        }
     }
 
     #[test]
@@ -2799,7 +2639,7 @@ mod tests {
         let mut core = Eskf::new(&tuning).unwrap();
         core.armed_yaw_reset = true;
         let steer = EskfSteer::new(&mut core, &tuning).unwrap();
-        let mut flight = Flight::new(steer, CascadedPid::new(&tuning, 800.0), CardAllocator::new(), &tuning, handshake);
+        let mut flight = Flight::new(steer, CascadedPid::new(&tuning, 800.0, crate::hover_ref::Settings::DEFAULT.ref_n), CardAllocator::new(), &tuning, handshake, crate::hover_ref::Settings::DEFAULT.ref_n);
         handshake.set_permit(true);
         let mut world = World::new(&tuning);
         world.yaw = 0.4;
@@ -2825,7 +2665,7 @@ mod tests {
                 flight.estimator.inject_tilt(2.0_f32.to_radians());
             }
             let before = flight.estimator.core().stats().yaw_resets;
-            let out = flight.step(&FlightInputs { sensors, rc, erpm: [None; LINES], pack_v: None });
+            let out = flight.step(&FlightInputs { sensors, rc, erpm: [None; LINES] });
             if flight.estimator.core().stats().yaw_resets > before && t_us > 20_000_000 {
                 reset_at = Some(k);
             }
@@ -2890,7 +2730,7 @@ mod tests {
         let tuning = Tuning::DEFAULT;
         let (mut core, mut vz) = (Eskf::new(&tuning).unwrap(), EskfZ::with_aiding(&tuning, Aiding::ImuBaro).unwrap());
         let mix = SteerMix::new(EskfSteer::new(&mut core, &tuning).unwrap(), &mut vz);
-        let mut flight = Flight::new(mix, CascadedPid::new(&tuning, 800.0), CardAllocator::new(), &tuning, handshake);
+        let mut flight = Flight::new(mix, CascadedPid::new(&tuning, 800.0, crate::hover_ref::Settings::DEFAULT.ref_n), CardAllocator::new(), &tuning, handshake, crate::hover_ref::Settings::DEFAULT.ref_n);
         handshake.set_permit(true);
         let mut world = World::new(&tuning);
         world.yaw = 0.4;
@@ -2913,7 +2753,7 @@ mod tests {
             if Some(k) == poison_at {
                 poison(flight.estimator.vert_mut());
             }
-            let out = flight.step(&FlightInputs { sensors, rc, erpm: [None; LINES], pack_v: None });
+            let out = flight.step(&FlightInputs { sensors, rc, erpm: [None; LINES] });
             let z = flight.estimator.vert();
             recs.push(MixRec {
                 t_us,
@@ -3009,7 +2849,7 @@ mod tests {
         let mut core = Eskf::new(&tuning).unwrap();
         core.keep_started_at_timeout = keep;
         let steer = EskfSteer::new(&mut core, &tuning).unwrap();
-        let mut flight = Flight::new(steer, CascadedPid::new(&tuning, 800.0), CardAllocator::new(), &tuning, handshake);
+        let mut flight = Flight::new(steer, CascadedPid::new(&tuning, 800.0, crate::hover_ref::Settings::DEFAULT.ref_n), CardAllocator::new(), &tuning, handshake, crate::hover_ref::Settings::DEFAULT.ref_n);
         handshake.set_permit(true);
         flight.airborne_forced = true;
         let mut world = World::new(&tuning);
@@ -3035,7 +2875,7 @@ mod tests {
                 mission: false,
                 t_us,
             });
-            let out = flight.step(&FlightInputs { sensors, rc, erpm: [None; LINES], pack_v: None });
+            let out = flight.step(&FlightInputs { sensors, rc, erpm: [None; LINES] });
             recs.push(P2Rec {
                 t_us,
                 mode: out.mode,
@@ -3125,10 +2965,6 @@ mod descent_tests;
 #[cfg(test)]
 #[path = "step/restart_tests.rs"]
 mod restart_tests;
-
-#[cfg(test)]
-#[path = "step/learn_tests.rs"]
-mod learn_tests;
 
 #[cfg(test)]
 #[path = "step/ref_tests.rs"]

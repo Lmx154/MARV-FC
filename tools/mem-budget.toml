@@ -84,7 +84,7 @@ max = 29824   # 29504 + 320
 max = 102320   # 101296 + 1024 (A1; 99816 before)
 
 [class.bss_estimators]
-# flight::STEER_CORE, VERT, STEER, LEARNER
+# flight::STEER_CORE, VERT, STEER
 max = 41272   # 40824 + 448
 
 [class.bss_core1_stack]

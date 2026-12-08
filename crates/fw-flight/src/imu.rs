@@ -85,9 +85,6 @@ pub trait ImuAdapter {
     async fn restart<D: DelayNs>(&mut self, delay: &mut D) -> Result<(), ErrorKind>;
     async fn self_test<D: DelayNs>(&mut self, delay: &mut D) -> Verdict;
     fn calls(&self) -> u32;
-    fn injection(&self) -> (u32, u64) {
-        (0, 0)
-    }
     fn latency(&self) -> Latency {
         Latency::default()
     }
@@ -167,8 +164,6 @@ pub struct ImuStatus {
     pub attempt_failed_ms: u64,
     pub transitions: u32,
     pub ring: [Option<Transition>; TRANSITIONS],
-    pub inject: u32,
-    pub inject_since_us: u64,
     pub verifies: u32,
     pub verify_passes: u32,
     pub verify_last_us: u32,
@@ -214,8 +209,6 @@ impl ImuStatus {
         attempt_failed_ms: 0,
         transitions: 0,
         ring: [None; TRANSITIONS],
-        inject: 0,
-        inject_since_us: 0,
         verifies: 0,
         verify_passes: 0,
         verify_last_us: 0,
@@ -539,9 +532,6 @@ impl<'a, A: ImuAdapter, D: DelayNs, S: SampleSink> ImuTask<'a, A, D, S> {
         self.status.delays = count;
         self.status.delays_after_start =
             self.delays_at_start.map_or(0, |at| count.wrapping_sub(at));
-        let (inject, since) = self.adapter.injection();
-        self.status.inject = inject;
-        self.status.inject_since_us = since;
         self.status.latency = self.adapter.latency();
         self.writer.write(self.status);
     }

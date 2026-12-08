@@ -83,122 +83,25 @@ semihosting = "0.1"
 [features]
 # NEGATIVE CONTROL: core 1 is started but its liveness task is not spawned, so PONG never follows PING.
 no-fbeat = []
-# Fault injection around the barometer's adapter (src/inject.rs): after 5 s of good samples,
-# `acquire` fails 4 times in a row, once (transient), or every `acquire`, `recover` and `restart`
-# fails (persistent).
-inject-baro-transient = ["inject"]
-inject-baro-persistent = ["inject"]
-# Also around the adapter, each acting once, 5 s after the first good sample: the data-ready edges
-# swallowed for 200 ms (missed-edge) or 1 s with `status` saying "nothing pending" (silent); one
-# `verify` answering "mismatch"; one `acquire` answering a power-on reset (por); `acquire` that never returns (stuck).
-inject-baro-missed-edge = ["inject"]
-inject-baro-silent = ["inject"]
-inject-baro-verify = ["inject"]
-inject-baro-por = ["inject"]
-# Also: as persistent until a RESTART request (`device restart BARO`) has been raised, then everything works again.
-inject-baro-fail-until-restart = ["inject"]
-inject-baro-stuck = ["inject"]
-# A hung I2C1 transaction below the deadline (src/i2cbus.rs `hang`): the inner transaction never
-# completes, once from 15 s of uptime, once at boot (the first transaction), or for ever from 15 s on.
-inject-baro-hang-once = ["inject-baro-hang"]
-inject-baro-hang-boot = ["inject-baro-hang"]
-inject-baro-hang-forever = ["inject-baro-hang"]
-# Internal: on when an I2C1 hang feature is on.
-inject-baro-hang = []
-# The same around the magnetometer's adapter: 5 s after the first good sample every acquire, recover and
-# restart fails until a RESTART request (`device restart MAG`) has been raised, then everything works.
-inject-mag-fail-until-restart = ["inject-mag"]
-# The same around the GNSS receiver's adapter (src/gnss.rs): 10 s after the first good sample the
-# adapter stops seeing sentences (the wrapper swallows them) until a RESTART request (`device restart GNSS`).
-inject-gnss-silent = []
-# While a compass calibration runs, its input (not the published samples) is a synthetic rotation:
-# the six points of a sphere of radius 50 uT about (10, -20, 30) uT (src/calibration.rs).
-inject-mag-rotation = []
-# Internal: on when any injection feature is on.
-inject = []
-# Internal: on when a magnetometer injection feature is on.
-inject-mag = []
-# Fault injection around IMU1's adapter (src/imu1.rs, src/imu_inject.rs, flight core, no log there), 5 s after the
-# first good sample: every acquire, recover and restart fails until a RESTART request
-# (`device restart IMU1`) has been raised (persistent); the data-ready edges swallowed for 200 ms
-# while the chip keeps producing (missed-edge).
-inject-imu1-persistent = ["inject-imu1"]
-inject-imu1-missed-edge = ["inject-imu1"]
-# Internal: on when an IMU1 injection feature is on.
-inject-imu1 = ["inject-imu"]
-# The same around IMU2's adapter (src/imu2.rs): every acquire, recover and restart fails 5 s after the
-# first good sample until a RESTART request (`device restart IMU2`) has been raised (persistent).
-inject-imu2-persistent = ["inject-imu2"]
-# Once, 5 s after IMU2's first good sample: one verify step answers "mismatch" (then reconfigure).
-inject-imu2-verify = ["inject-imu2"]
-# Internal: on when an IMU2 injection feature is on.
-inject-imu2 = ["inject-imu"]
-# With any IMU injection feature, the injection starts 60 s (not 5 s) after the first good sample, so the vehicle can be armed first (src/imu_inject.rs).
-inject-late = []
-# Internal: on when an IMU injection feature is on (src/imu_inject.rs, the wrapper both IMUs use).
-inject-imu = []
-# Invariant F1 on the board: one core-0 task spins 1.2 s without yielding, once, 20 s after start.
-stall-core0 = []
-# NEGATIVE CONTROL of F4: a DMA channel built on core 0 before the start-up check (no transfer;
-# its line is disabled again before core 1 starts).
-f4-negative = []
-# The settings checks (src/settings.rs): 60 s after start, 100 saves one second apart with BARO_IIR_T
-# alternating 1 and 3, then a summary line (save-loop); the handshake's armed flag set at boot, so a
-# save must end FAILED "armed" (fake-armed); at boot, before the settings are read, one byte of the
-# newest valid record programmed to 0x00 (corrupt-newest).
-save-loop = []
+# The settings check of the handshake: its armed flag set at boot, so a save must end FAILED "armed" (src/settings.rs).
 fake-armed = []
-corrupt-newest = []
-# NEGATIVE CONTROL of the range guard: at boot an erase just below the settings region, a program just
-# above its end and an empty program, each to be refused before any flash call (guard-negative). The
-# first save after boot also stores ZZZ_UNKNOWN = 1 and BARO_ODR_HZ = 33, as a record from another
-# firmware version might (save-foreign).
-guard-negative = []
-save-foreign = []
-# The settings check of S1 (decided at execution): the flash saver task sets the handshake's armed flag after a save, reload,
-# learn save or learn clear was admitted and before it runs (clearing it after), so a save must end FAILED "armed" and a
-# learn save or clear DENIED 1 (arm-after-admit). NEGATIVE CONTROL of S4: a save admitted on the radio runs in place on its
+# NEGATIVE CONTROL of S4: a save admitted on the radio runs in place on its
 # SWI_IRQ_0 executor, so tools/stack-chain.py --gate must FAIL naming settings::save (save-irq-negative; a static check,
 # never flashed, never in the place.py union).
-arm-after-admit = []
 save-irq-negative = []
-# NEGATIVE CONTROL of P7 (src/psram.rs): 30 s after start a task holds a PSRAM lease across a 1 s await while a save is
-# requested, which must end FAILED "storage busy" with no flash operation; then a 100 ms hold, which the save must wait for
-# (lease-hold).
-lease-hold = []
-# NEGATIVE CONTROL of core 0's stack guard (memory.x `_stack_end`, MSPLIM): 10 s after a start the watchdog
-# did not cause, a core-0 task recurses until the stack pointer is 2 KiB below `_stack_end`: with the
-# guard it faults (the watchdog resets, boot report "TimedOut, record false"); without it `[FAIL]`.
-stack-negative = []
 # The watchdog checks (src/watchdog.rs), each acting once, 20 s after a start the watchdog did not
 # cause (so never again after the reset it provokes): the barometer's task spins forever without
 # yielding (hang-core0: core 0's executor stalls); IMU1's task on the flight core spins forever
-# (hang-flight: PONG stops); the barometer's task spins 1.0 s, then goes on (spin-1s: one text, no
-# reset); core 0 turns interrupts off and spins forever (hang-irqoff: the monitor cannot run, reset
+# (hang-flight: PONG stops); core 0 turns interrupts off and spins forever (hang-irqoff: the monitor cannot run, reset
 # with no record).
 hang-core0 = []
 hang-flight = []
-spin-1s = []
 hang-irqoff = []
 # Props-off bench of a flight-core panic (src/watchdog.rs, src/esc.rs): once per power cycle, 1 s after a bench motor-test spin starts, the ESC task panics on purpose; after the watchdog's reset the boot checks the reset reason and the record against the monitor's design. PROPS OFF; never for flight.
 panic-flight = []
 
 # The supervisor's periodic `[STAT]` lines (uptime, devices, watchdog) are not printed.
 quiet-stat = []
-# Test hooks of the SD card's device task (src/sd.rs; the card cannot be pulled on the desk):
-# inject-sd-no-card replaces the result of every card `init` with `NoCard`; inject-sd-wrong-format hands
-# the MBR check a block 0 whose partition 1 type is 0x07 (exFAT/NTFS).
-inject-sd-no-card = []
-inject-sd-wrong-format = []
-# Test hooks of the log writer (src/sd.rs): inject-sd-write-fail: 60 s after the log opened the next six write calls fail without card traffic (three pieces, each with its retry);
-# log-verify: after the mount the previous log is read through fw-core's dflog walker and summarised; inject-log-small-volume: the first open's clean-up is told a volume of 500 MiB plus the listed bytes minus one, so the oldest log is deleted once;
-# inject-log-delete-big: a volume of 500 MiB plus the bytes of the logs after the largest one in ring order, so every log up to and including the largest is deleted.
-inject-sd-write-fail = []
-log-verify = []
-inject-log-small-volume = []
-inject-log-delete-big = []
-# NEGATIVE CONTROL: INTE0 bit 4 (the SD card's channel) is set before the SD task's register check and cleared after it: the INTE0 check must FAIL.
-sd-irq-negative = []
 # NEGATIVE CONTROL of the RAM-code guard: `now_us` is linked into flash (section `.text.ram_negative`, never inlined),
 # so tools/check-ram-code.py must FAIL naming it; tools/run.sh then requires that failure (exit 1) before it flashes.
 ram-negative = []
@@ -213,11 +116,7 @@ xip-park = []
 # to measure spin-up from ESC telemetry. PROPS OFF; never for flight.
 restart-bench = ["fw-flight/restart-bench"]
 
-# The PSRAM checks (src/psram.rs). psram-skip-remap: the hook after a flash erase or program does not remap, so the canary must FAIL after the first save.
-# psram-absent: the driver's init is treated as failed (no chip access): the board boots, the PSRAM state reads FAULT, nothing panics.
 # NEGATIVE CONTROL psram-negative: core 1's `now_us` reads the PSRAM canary, so tools/check-ram-code.py must FAIL naming it (a static check, never flashed).
-psram-skip-remap = []
-psram-absent = []
 psram-negative = []
 
 [profile.release]

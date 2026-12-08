@@ -56,10 +56,11 @@ pub(super) fn flight<'a>(
 ) -> TestFlight<'a> {
     Flight::new(
         Fake(cell),
-        CascadedPid::new(tuning, 800.0),
+        CascadedPid::new(tuning, 800.0, crate::hover_ref::Settings::DEFAULT.ref_n),
         CardAllocator::new(),
         tuning,
         handshake,
+        crate::hover_ref::Settings::DEFAULT.ref_n,
     )
 }
 
@@ -95,7 +96,6 @@ pub(super) fn input(t_us: u64, rc: Option<RcSample>) -> FlightInputs {
         },
         rc,
         erpm: [None; LINES],
-        pack_v: None,
     }
 }
 
@@ -239,7 +239,6 @@ fn mode_is_written_at_the_first_step_and_at_every_change_of_either() {
     assert_eq!(encode_mode(&out, &mut [0u8; 12]), 0);
 }
 
-use marv_card::MASS as CARD_MASS;
 
 fn arm(f: &mut TestFlight, t: &mut u64, switch6: Switch3, throttle: f32) -> StepOut {
     let mut out = None;
@@ -297,7 +296,7 @@ fn the_stick_law_at_the_edges_and_across_the_travel() {
 fn entry_captures_the_height_and_zeroes_the_integrator_at_every_entry() {
     static H: Handshake = Handshake::new();
     let tuning = Tuning::DEFAULT;
-    let hover = CARD_MASS * fw_core::calib::GRAVITY_MPS2;
+    let hover = crate::RIG_MASS_KG * fw_core::calib::GRAVITY_MPS2;
     for entry_switch in [Switch3::Middle, Switch3::High] {
         let cell = Cell::new(nav_at(5.0, ALTITUDE));
         let mut f = flight(&cell, &H, &tuning);
@@ -326,7 +325,7 @@ fn entry_captures_the_height_and_zeroes_the_integrator_at_every_entry() {
                 other => panic!("not Altitude: {other:?}"),
             }
             assert_eq!(f.controller.vertical_integrator(), 0.0, "round {round}");
-            let want = CARD_MASS * (fw_core::calib::GRAVITY_MPS2 - tuning.psc_velz_p_per_s * -0.5);
+            let want = crate::RIG_MASS_KG * (fw_core::calib::GRAVITY_MPS2 - tuning.psc_velz_p_per_s * -0.5);
             near(out.demand.unwrap().thrust_n, want, 1e-3 * hover);
             for _ in 0..1_600 {
                 t += DT_US;
@@ -380,10 +379,10 @@ fn the_lead_cap_limits_how_far_the_target_runs_and_the_control_shows_it_runs_awa
 #[test]
 fn armed_in_altitude_with_the_stick_low_the_first_thrust_is_bounded_then_falls_to_0() {
     let tuning = Tuning::DEFAULT;
-    let hover = CARD_MASS * fw_core::calib::GRAVITY_MPS2;
+    let hover = crate::RIG_MASS_KG * fw_core::calib::GRAVITY_MPS2;
     let (dz, dn) = (tuning.pilot_thr_dz_frac, tuning.pilot_speed_dn_mps);
     let e_min = dn * ((0.5 - dz) - tuning.arm_thr_max_norm) / (0.5 - dz);
-    let bound = CARD_MASS * (fw_core::calib::GRAVITY_MPS2 - tuning.psc_velz_p_per_s * e_min);
+    let bound = crate::RIG_MASS_KG * (fw_core::calib::GRAVITY_MPS2 - tuning.psc_velz_p_per_s * e_min);
     assert!(bound <= tuning.ground_thrust_g * hover, "below the ground threshold");
     for (n, disarmed_steps) in [1_usize, 1_600].into_iter().enumerate() {
         let h: &'static Handshake = std::boxed::Box::leak(std::boxed::Box::new(Handshake::new()));
@@ -442,7 +441,7 @@ fn i6_failures(ignore: bool) -> std::vec::Vec<&'static str> {
     static H1: Handshake = Handshake::new();
     let h = if ignore { &H1 } else { &H0 };
     let tuning = Tuning::DEFAULT;
-    let hover = CARD_MASS * fw_core::calib::GRAVITY_MPS2;
+    let hover = crate::RIG_MASS_KG * fw_core::calib::GRAVITY_MPS2;
     let mut bad = std::vec::Vec::new();
     let mut check = |ok: bool, what: &'static str| {
         if !ok {
@@ -586,7 +585,7 @@ fn fly(
             other => panic!("not Altitude: {other:?}"),
         };
         let thrust = out.demand.unwrap().thrust_n * scale;
-        let a = fw_core::calib::GRAVITY_MPS2 - thrust / CARD_MASS;
+        let a = fw_core::calib::GRAVITY_MPS2 - thrust / crate::RIG_MASS_KG;
         v += a * dt;
         d += v * dt;
         log.push((time, d, target, v));

@@ -5,7 +5,7 @@ use super::*;
 use crate::gnc::MotorLevels;
 use crate::hover_ref::{MAX_HI_N, MIN_LO_N, Settings, Source};
 use crate::pid::CascadedPid;
-use crate::tuning::{CARD_WEIGHT_N, Tuning};
+use crate::tuning::Tuning;
 use core::cell::Cell;
 use std::string::String;
 use std::vec::Vec;
@@ -21,7 +21,7 @@ fn handshake() -> &'static Handshake {
 }
 
 fn n(pct: f32) -> f32 {
-    CARD_WEIGHT_N * pct / 100.0
+    Settings::DEFAULT.ref_n * pct / 100.0
 }
 
 fn learning(pct: f32) -> Settings {
@@ -57,13 +57,11 @@ fn trace(mut before: impl FnMut(&mut TestFlight<'static>, usize)) -> Vec<(String
             cell.set(wavy(t));
             let i = input(t, Some(report(t, arm, thr, sw)));
             let o = f.step(&i);
-            f.learn(&i, &o);
             let mut records = [0u8; 256];
             let len = encode_step(&o, &mut records);
             let extra = std::format!(
-                "{:?} {:?} {:?} {:?} {} {}",
+                "{:?} {:?} {:?} {} {}",
                 f.hands_off_state(),
-                f.card_check_pct(),
                 f.batt_descent(),
                 f.crash_would_fire(),
                 f.hover_n.to_bits(),
@@ -82,7 +80,7 @@ fn i3_the_card_reference_gives_the_old_step_bit_for_bit() {
     assert!(plain.last().is_some_and(|(o, _, _)| o.contains("armed: false")));
     let unset = trace(|f, n| {
         if n == 0 {
-            assert!(f.set_hover_settings(Settings { ref_n: CARD_WEIGHT_N, source: Source::Seed, ..Settings::DEFAULT }));
+            assert!(f.set_hover_settings(Settings { ref_n: Settings::DEFAULT.ref_n, source: Source::Seed, ..Settings::DEFAULT }));
         }
     });
     assert_eq!(plain.len(), unset.len());
@@ -92,10 +90,10 @@ fn i3_the_card_reference_gives_the_old_step_bit_for_bit() {
     let round_trip = trace(|f, n| match n {
         0 => assert!(f.set_hover_settings(learning(200.0))),
         1 => {
-            assert_eq!(f.weight_ref_n(), CARD_WEIGHT_N * 2.0);
+            assert_eq!(f.weight_ref_n(), Settings::DEFAULT.ref_n * 2.0);
             assert!(f.set_hover_settings(Settings { learn: false, ..Settings::DEFAULT }));
         }
-        2 => assert_eq!(f.weight_ref_n().to_bits(), CARD_WEIGHT_N.to_bits()),
+        2 => assert_eq!(f.weight_ref_n().to_bits(), Settings::DEFAULT.ref_n.to_bits()),
         _ => {}
     });
     for n in 2..plain.len() {
@@ -105,7 +103,11 @@ fn i3_the_card_reference_gives_the_old_step_bit_for_bit() {
 
 #[test]
 fn i3_card_seed_learning_flight_matches_until_the_first_adoption() {
-    let plain = trace(|_, _| {});
+    let plain = trace(|f, n| {
+        if n == 0 {
+            assert!(f.set_hover_settings(Settings { learn: false, ..Settings::DEFAULT }));
+        }
+    });
     let learn = trace(|f, n| {
         if n == 0 {
             assert!(f.set_hover_settings(Settings { learn: true, ..Settings::DEFAULT }));
@@ -132,7 +134,7 @@ const FULL: Valid = Valid { heading: true, velocity_ne: true, position_ne: true,
 fn homogeneous_run(ref_pct: f32) -> Vec<StepOut> {
     let cell: &'static Cell<NavState> = leak(Cell::new(nav_at(0.0, FULL)));
     let tuning = Tuning::DEFAULT;
-    let mut f = Flight::new(Fake(cell), CascadedPid::new(&tuning, 800.0), Free, &tuning, handshake());
+    let mut f = Flight::new(Fake(cell), CascadedPid::new(&tuning, 800.0, crate::hover_ref::Settings::DEFAULT.ref_n), Free, &tuning, handshake(), crate::hover_ref::Settings::DEFAULT.ref_n);
     assert!(f.set_hover_settings(Settings { ref_n: n(ref_pct), learn: false, min_n: MIN_LO_N, max_n: MAX_HI_N, ..Settings::DEFAULT }));
     let mut t = 1_000_000;
     let mut outs = Vec::new();
@@ -188,8 +190,7 @@ fn ground_or_air(climb_m: f32, seconds: f32, throttle: f32, settings: Settings) 
         cell.set(nav_at(down_m, ALTITUDE));
         let i = input(t, Some(report(t, arm, thr, Switch3::Low)));
         let o = f.step(&i);
-        let gate = f.learn_ctx.is_some_and(|(_, _, hover_ok)| hover_ok);
-        f.learn(&i, &o);
+        let gate = f.hover_gate;
         (o, gate)
     };
     for _ in 0..3 {
@@ -218,7 +219,7 @@ fn i6_thirty_seconds_at_60_pct_on_the_ground_leave_the_reference() {
     assert!(armed > 23_000, "{armed}");
     assert!(gated > 23_000, "the locked hover gate alone passes on the ground at 1.2 g: {gated} of {armed}");
     assert_eq!(f.take_hover_adoption(), None);
-    assert_eq!(f.weight_ref_n().to_bits(), CARD_WEIGHT_N.to_bits());
+    assert_eq!(f.weight_ref_n().to_bits(), Settings::DEFAULT.ref_n.to_bits());
     assert_eq!(f.hover_settings(), learning(100.0));
 }
 
@@ -233,7 +234,7 @@ fn i6_adoption_needs_hov_lrn_s_of_gated_samples_hov_lrn_alt_m_above_arming() {
     let (mut f, gated, _) = ground_or_air(3.0, 12.0, 0.6, learning(100.0));
     assert!(gated > 9_000, "{gated}");
     let a = f.take_hover_adoption().expect("adopted");
-    assert!((a.new_n / CARD_WEIGHT_N - 1.2).abs() < 0.005, "Angle at 0.6 is 1.2 g of the reference: {a:?}");
+    assert!((a.new_n / Settings::DEFAULT.ref_n - 1.2).abs() < 0.005, "Angle at 0.6 is 1.2 g of the reference: {a:?}");
     assert!((a.mean_height_m - 3.0).abs() < 1e-3 && a.accumulated_s >= 10.0, "{a:?}");
     let t = 9_000_000_000;
     f.step(&input(t, Some(report(t, false, 0.0, Switch3::Low))));
@@ -273,7 +274,7 @@ fn i1_the_reference_in_force_never_changes_while_armed() {
     assert!(!o.armed);
     assert_eq!(f.weight_ref_n(), seed, "the disarming step itself still runs on the old reference");
     step(&mut f, false);
-    assert_eq!(f.weight_ref_n().to_bits(), CARD_WEIGHT_N.to_bits(), "the last request, the card weight, applies disarmed");
+    assert_eq!(f.weight_ref_n().to_bits(), Settings::DEFAULT.ref_n.to_bits(), "the last request, the card weight, applies disarmed");
     assert_eq!(f.shaper.pilot_thrust_max_g, 3.0);
 }
 
@@ -310,7 +311,7 @@ fn i2_bad_requests_are_refused_the_old_reference_kept_and_it_stays_in_bounds() {
         t += DT_US;
         f.step(&input(t, Some(report(t, false, 0.0, Switch3::Low))));
         let w = f.weight_ref_n();
-        assert!(w.is_finite() && w >= 0.6 * CARD_WEIGHT_N * 0.999_999 && w <= 2.0 * CARD_WEIGHT_N * 1.000_001, "{pct}: {w}");
+        assert!(w.is_finite() && w >= 0.6 * Settings::DEFAULT.ref_n * 0.999_999 && w <= 2.0 * Settings::DEFAULT.ref_n * 1.000_001, "{pct}: {w}");
     }
 }
 
@@ -321,8 +322,7 @@ fn the_step_band_of_the_adoption_is_the_tested_gain_band() {
 }
 
 #[test]
-fn the_card_weight_is_the_old_expression_bit_for_bit() {
-    assert_eq!(CARD_WEIGHT_N.to_bits(), (MASS * GRAVITY_MPS2).to_bits());
-    assert_eq!(crate::tuning::full_thrust_ref_n(2.0, CARD_WEIGHT_N).to_bits(), crate::tuning::full_thrust_n(2.0).to_bits());
-    assert_eq!(MASS * mass_ratio(CARD_WEIGHT_N), MASS);
+fn the_default_reference_is_the_old_card_weight_bit_for_bit() {
+    assert_eq!(Settings::DEFAULT.ref_n.to_bits(), (crate::RIG_MASS_KG * GRAVITY_MPS2).to_bits());
+    assert_eq!(Settings::DEFAULT.ref_n / GRAVITY_MPS2, crate::RIG_MASS_KG);
 }

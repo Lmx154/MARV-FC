@@ -58,7 +58,7 @@ const CAL_TYPE_NONE: i32 = 0;
 pub const CAL_COUNT: usize = 11;
 
 pub const CAL_OFFSET: usize =
-    crate::COUNT - CAL_COUNT - crate::gnss::SET_COUNT - crate::flight::COUNT - crate::batt::FS_COUNT - crate::learn::COUNT - crate::hover::COUNT;
+    crate::COUNT - CAL_COUNT - crate::gnss::SET_COUNT - crate::flight::COUNT - crate::batt::FS_COUNT - crate::hover::COUNT;
 
 pub static CAL_TABLE: [ParamDef; CAL_COUNT] = [
     ParamDef::f32(DIAG_X, DEVICE, 1.0, 0.2, 5.0, Apply::Live).with_calibration(),

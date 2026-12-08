@@ -151,13 +151,6 @@ pub fn init(qmi_cs1: Peri<'static, QMI_CS1>, pin0: Peri<'static, PIN_0>) {
     let _ = (qmi_cs1, pin0);
     context_ok(false);
     let started = Instant::now();
-    if cfg!(feature = "psram-absent") {
-        fault(R_INIT);
-        defmt::error!(
-            "[FAIL] psram: init treated as failed (feature psram-absent): the chip is not touched, the board goes on without it"
-        );
-        return;
-    }
     // SAFETY: MARV-S-003
     let qmi = unsafe { Rp2350Qmi::new(Cs1Pin::Gpio0) };
     let mut psram = Psram::new(qmi);
@@ -269,23 +262,21 @@ pub fn after_flash_op() {
         return;
     }
     context_ok(false);
-    if !cfg!(feature = "psram-skip-remap") {
-        let remapped = match DRIVER.lock(Cell::take) {
-            Some(mut psram) => {
-                let r = psram.remap();
-                DRIVER.lock(|c| c.set(Some(psram)));
-                r.map_err(|e| {
-                    defmt::error!("[FAIL] psram: remap after a flash operation failed ({})", e)
-                })
-                .is_ok()
-            }
-            None => false,
-        };
-        REMAPS.fetch_add(1, Ordering::Relaxed);
-        if !remapped {
-            fault(R_REMAP);
-            return;
+    let remapped = match DRIVER.lock(Cell::take) {
+        Some(mut psram) => {
+            let r = psram.remap();
+            DRIVER.lock(|c| c.set(Some(psram)));
+            r.map_err(|e| {
+                defmt::error!("[FAIL] psram: remap after a flash operation failed ({})", e)
+            })
+            .is_ok()
         }
+        None => false,
+    };
+    REMAPS.fetch_add(1, Ordering::Relaxed);
+    if !remapped {
+        fault(R_REMAP);
+        return;
     }
     check(R_AFTER_FLASH);
 }

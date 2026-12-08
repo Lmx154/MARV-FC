@@ -135,7 +135,6 @@ mod tests {
 
     use super::*;
     use fw_core::params::Params;
-    use fw_flight::tuning::CARD_WEIGHT_N;
     use mavlink_device::{ParamError, ParamStore};
 
     type P = Params<{ crate::COUNT }>;
@@ -169,7 +168,7 @@ mod tests {
     fn the_table_is_last_its_indices_are_its_names_and_its_defaults_are_the_card_weight_with_learning_on() {
         assert_eq!(crate::TABLE[AT].name, REF_N);
         assert_eq!(crate::TABLE[crate::COUNT - 1].name, REF_CARD);
-        assert_eq!(crate::TABLE[crate::learn::AT].name, "LRN_VER");
+        assert_eq!(crate::COUNT, 125);
         assert_eq!(crate::TABLE[crate::batt::FS_AT].name, crate::batt::CELLS);
         assert_eq!(crate::TABLE[crate::mag::CAL_OFFSET].name, crate::mag::CAL_TABLE[0].name);
         let names = [(K_REF, REF_N), (K_LEARN, LEARN), (K_MIN, MIN_N), (K_MAX, MAX_N), (K_LRN_S, LRN_S), (K_LRN_ALT, LRN_ALT_M), (K_THR_MAX, THR_MAX_G), (K_SRC, REF_SRC), (K_CARD, REF_CARD)];
@@ -179,7 +178,7 @@ mod tests {
         let (s, why) = settings(&values(&store()));
         assert_eq!(why, None);
         assert_eq!(s, Settings { learn: true, ..Settings::DEFAULT });
-        assert_eq!(s.weight_ref_n().to_bits(), CARD_WEIGHT_N.to_bits());
+        assert_eq!(s.weight_ref_n().to_bits(), Settings::DEFAULT.ref_n.to_bits());
         for def in &TABLE {
             assert_eq!((def.apply, def.device), (Apply::Live, 0), "{}", def.name);
         }
@@ -244,9 +243,9 @@ mod tests {
         let (s, why) = settings(&values(&p));
         assert!(why.is_some());
         assert_eq!(s.source, Source::Default);
-        assert_eq!(s.weight_ref_n().to_bits(), CARD_WEIGHT_N.to_bits());
+        assert_eq!(s.weight_ref_n().to_bits(), Settings::DEFAULT.ref_n.to_bits());
         put(&mut p, &[(K_CARD, ParamValue::I32(0))]);
-        assert_eq!(settings(&values(&p)).0.weight_ref_n().to_bits(), CARD_WEIGHT_N.to_bits(), "no hash stored");
+        assert_eq!(settings(&values(&p)).0.weight_ref_n().to_bits(), Settings::DEFAULT.ref_n.to_bits(), "no hash stored");
     }
 
     #[test]
@@ -276,7 +275,7 @@ mod tests {
         put(&mut p, &[(K_CARD, ParamValue::I32(hover_ref::card_hash())), (K_REF, ParamValue::F32(25.0))]);
         let (s, why) = settings(&values(&p));
         assert!(why.is_some());
-        assert_eq!(s.weight_ref_n().to_bits(), CARD_WEIGHT_N.to_bits());
+        assert_eq!(s.weight_ref_n().to_bits(), Settings::DEFAULT.ref_n.to_bits());
         assert!(s.learn);
     }
 }

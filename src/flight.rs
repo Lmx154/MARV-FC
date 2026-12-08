@@ -19,10 +19,9 @@ use fw_flight::gate::MotorCommand;
 use fw_flight::gnc::{NavState, Sensors, Setpoint};
 use fw_flight::hover_ref::{Adoption, Settings as HoverSettings};
 use fw_flight::imu::{ImuSample, SampleSink};
-use fw_flight::motor_learn::{Learner, LiveMap};
 use fw_flight::pid::CascadedPid;
 use fw_flight::step::{
-    Flight, FlightInputs, ModeLog, PackReading, RefusalText, StepOut, encode_mode, encode_nkf, encode_spn, encode_step, log_due,
+    Flight, FlightInputs, ModeLog, RefusalText, StepOut, encode_mode, encode_nkf, encode_spn, encode_step, log_due,
 };
 use fw_flight::tuning::{GAIN_COUNT, GAIN_NAMES, Gains, Tuning};
 use static_cell::StaticCell;
@@ -58,27 +57,6 @@ static VERT: StaticCell<Result<Eskf, EskfError>> = StaticCell::new();
 #[inline(never)]
 pub fn vert() -> Option<&'static mut Eskf> {
     VERT.try_init_with(|| Eskf::with_gps_vd(&Tuning::DEFAULT))?.as_mut().ok()
-}
-
-static LEARNER: StaticCell<Learner> = StaticCell::new();
-
-#[inline(never)]
-pub fn learner() -> Option<&'static mut Learner> {
-    use fw_flight::learn_store::{self, Saved, Start};
-    let l = LEARNER.try_init_with(BoardFlight::card_learner)?;
-    let saved = crate::store::with(|p| fw_settings::learn::saved(p)).unwrap_or(Saved::NONE);
-    match learn_store::start(l, &saved) {
-        Start::Prior => defmt::info!("[INFO] learner: no saved map, the card prior"),
-        Start::Saved(n) => defmt::info!("[INFO] learner: from the saved map, {=usize} knots", n),
-        Start::Ignored(why) => {
-            defmt::warn!("[INFO] learner: saved map ignored ({=str}), the card prior", why);
-            crate::text_sticky(
-                mavlink_device::dialect::MavSeverity::MAV_SEVERITY_WARNING,
-                crate::device::TextLine::new(format_args!("LRN saved map ignored: {}", why)).as_str(),
-            );
-        }
-    }
-    Some(l)
 }
 
 static STEER: StaticCell<BoardMix> = StaticCell::new();
@@ -626,10 +604,6 @@ pub fn hover_save() {
     }
 }
 
-pub static FLIGHT_PACK_V: TripleBuffer<Option<PackReading>> = TripleBuffer::new(None);
-
-pub static LEARN_MAP: Seqlock<Option<LiveMap>> = Seqlock::new(None);
-
 pub static REFUSAL_TEXT: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
 
 pub fn refusal_texts(seen: &mut [u32; 2]) {
@@ -684,11 +658,9 @@ pub struct Stepper {
     notch: TripleReader<'static, i32>,
     gdn: TripleReader<'static, GdnSet>,
     gains: TripleReader<'static, Gains>,
-    pack: TripleReader<'static, Option<PackReading>>,
     hover: TripleReader<'static, HoverSettings>,
     hover_adopted: SeqlockWriter<'static, Option<(u32, Adoption)>>,
     hover_count: u32,
-    learn_map: SeqlockWriter<'static, Option<LiveMap>>,
     station: crate::station::Core1,
     log: LogProducer<'static, LOG_BYTES>,
     step: u32,
@@ -700,7 +672,6 @@ pub struct Stepper {
     ho_logged: Option<fw_flight::hands_off::State>,
     wp_logged: Option<u8>,
     k_logged: bool,
-    card_logged: bool,
     plan_logged: Option<(Option<u32>, u8)>,
     refusal_text: [RefusalText; 2],
     was_armed: bool,
@@ -710,19 +681,16 @@ impl Stepper {
     pub fn new(
         rc: Option<TripleReader<'static, RcSample>>,
         steer: Option<&'static mut BoardMix>,
-        learner: Option<&'static mut Learner>,
         period_us: u32,
     ) -> Option<Self> {
-        let mut flight = Flight::new(
+        let flight = Flight::new(
             steer?,
-            CascadedPid::new(&Tuning::DEFAULT, 1_000_000.0 / period_us.max(1) as f32),
+            CascadedPid::new(&Tuning::DEFAULT, 1_000_000.0 / period_us.max(1) as f32, HoverSettings::DEFAULT.ref_n),
             CardAllocator::new(),
             &Tuning::DEFAULT,
             &crate::settings::HANDSHAKE,
+            HoverSettings::DEFAULT.ref_n,
         );
-        if let Some(l) = learner {
-            flight.set_learner(l);
-        }
         Some(Self {
             flight,
             out: OUT.take_writer()?,
@@ -734,11 +702,9 @@ impl Stepper {
             notch: FLIGHT_NOTCH.take_reader()?,
             gdn: FLIGHT_GDN.take_reader()?,
             gains: FLIGHT_GAINS.take_reader()?,
-            pack: FLIGHT_PACK_V.take_reader()?,
             hover: FLIGHT_HOVER.take_reader()?,
             hover_adopted: HOVER_ADOPTED.take_writer()?,
             hover_count: 0,
-            learn_map: LEARN_MAP.take_writer()?,
             station: crate::station::Core1::new()?,
             log: LOG.take_producer()?,
             step: 0,
@@ -750,7 +716,6 @@ impl Stepper {
             ho_logged: None,
             wp_logged: None,
             k_logged: false,
-            card_logged: false,
             plan_logged: None,
             refusal_text: [RefusalText::new(); 2],
             was_armed: false,
@@ -863,7 +828,6 @@ impl SampleSink for Stepper {
         let erpm = esc.map_or([None; LINES], |s| s.lines.map(|l| l.erpm));
         let command = crate::station::before_step(&mut self.station, &mut self.flight);
         self.flight.set_battery_cell(crate::batt_fs::CELL.load(Ordering::Relaxed));
-        let (pack_v, _) = self.pack.read();
         let inputs = FlightInputs {
             sensors: Sensors {
                 imu1: *sample,
@@ -875,7 +839,6 @@ impl SampleSink for Stepper {
             },
             rc: fresh.then_some(report),
             erpm,
-            pack_v,
         };
         let out = self.flight.step(&inputs);
         let answered = crate::station::after_step(&mut self.flight, command);
@@ -884,10 +847,7 @@ impl SampleSink for Stepper {
             motors: out.motors,
         });
         crate::batt_fs::DESCENT.store(self.flight.batt_descent() as u8, Ordering::Relaxed);
-        self.flight.learn(&inputs, &out);
         let due = log_due(self.step, out.armed);
-        let lrn_due = out.armed && self.step.is_multiple_of(80);
-        let map_due = !out.armed && self.step.is_multiple_of(80);
         self.step = self.step.wrapping_add(1);
         if due.imu {
             let r = &sample.reading;
@@ -947,14 +907,6 @@ impl SampleSink for Stepper {
         {
             self.k_logged = crash.would_fire();
         }
-        if !out.armed {
-            self.card_logged = false;
-        } else if !self.card_logged
-            && let Some(pct) = self.flight.card_check_pct()
-            && self.push_msg(out.t_us, &fw_flight::step::card_msg(pct))
-        {
-            self.card_logged = true;
-        }
         if let Some(note) = self.flight.fall_note() {
             self.push_msg(out.t_us, &fw_flight::step::fall_msg(note));
         }
@@ -989,7 +941,7 @@ impl SampleSink for Stepper {
         }
         self.log_hover(&out);
         self.log_nav(&out);
-        self.log_learner(&out, lrn_due, map_due);
+        self.was_armed = out.armed;
         self.refusals(&out);
     }
 }
@@ -1022,55 +974,6 @@ impl Stepper {
             self.log.push_with(dflog::HADP.length.into(), |b| dflog::encode_hadp(b, out.t_us, &f));
             self.push_msg(out.t_us, &fw_flight::hover_ref::adopt_msg(a.new_n, a.new_level));
         }
-    }
-
-    fn log_learner(&mut self, out: &StepOut, due: bool, map_due: bool) {
-        use fw_flight::motor_learn::KNOTS;
-        let disarmed = self.was_armed && !out.armed;
-        self.was_armed = out.armed;
-        let Some(l) = self.flight.learner() else {
-            return;
-        };
-        if !out.armed && (map_due || disarmed) {
-            self.learn_map.write(Some(l.live_map()));
-        }
-        let top = core::array::from_fn::<_, LINES, _>(|m| l.highest_covered_level(m));
-        if due {
-            let last = core::array::from_fn::<_, LINES, _>(|m| l.last_sample(m));
-            let plateau = (0..LINES).fold(0u8, |b, m| b | u8::from(l.plateau(m)) << m);
-            let (kf, volts) = (l.kf_hat_n_per_rads2(), self.flight.learn_v().unwrap_or(0.0));
-            self.log.push_with(dflog::LRN.length.into(), |b| {
-                dflog::encode_lrn(
-                    b,
-                    out.t_us,
-                    last.map(|s| s.predicted_rads),
-                    last.map(|s| s.measured_rads),
-                    top.map(|t| t.map_or(-1, |v| v as i16)),
-                    plateau,
-                    kf,
-                    volts,
-                )
-            });
-        }
-        if !disarmed {
-            return;
-        }
-        let kf = l.kf_hat_n_per_rads2();
-        for m in 0..LINES {
-            for k0 in [0usize, 6, 12] {
-                let Some(l) = self.flight.learner() else {
-                    return;
-                };
-                let theta = core::array::from_fn(|j| l.theta_rads_per_v(m).get(k0 + j).copied().unwrap_or(0.0));
-                let weight = core::array::from_fn(|j| l.weights_count(m).get(k0 + j).map_or(0, |w| (w + 0.5) as u16));
-                self.log.push_with(dflog::LRNM.length.into(), |b| {
-                    dflog::encode_lrnm(b, out.t_us, m as u8, k0 as u8, theta, weight)
-                });
-            }
-        }
-        const _: () = assert!(KNOTS <= 18, "LRNM's three records per line hold 18 knots");
-        let text = fw_flight::step::learn_msg(top, self.flight.learn_plateaus(), kf);
-        self.push_msg(out.t_us, &text);
     }
 
     fn refusals(&mut self, out: &StepOut) {

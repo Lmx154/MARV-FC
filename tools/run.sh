@@ -8,7 +8,7 @@
 #   (the watchdog can reset the board, as without a probe); default off.
 #   ATTACH=1: `probe-rs attach` instead of `run`: no flash, no reset; reads the RTT log of the image
 #   already running (build with the same FEATURES, for its symbols); default off.
-#   FEATURES=no-fbeat tools/run.sh 30    # the negative control (see README)
+#   FEATURES=no-fbeat tools/run.sh 30    # the negative control
 # Before flashing, tools/check-ram-code.py (python3, arm-none-eabi-binutils) checks that nothing the
 # flight core runs or reads lies in flash (decision-ram-code-20261115, R1, R3'): it must pass, or with the feature
 # ram-negative or rodata-negative (its negative controls) it must fail; otherwise nothing is flashed (exit 3). Without them,

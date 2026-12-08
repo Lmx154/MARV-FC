@@ -25,8 +25,7 @@ marv-card = { git = "https://github.com/Lmx154/MARV-sim.git", rev = "fd5e4963e8d
 libm = "0.2"
 
 [features]
-# Simulator and test overrides (`Flight::set_heading_ok`, decision-mavlink-mode-20261123 E5), for MARV-sim only; the
-# board image never enables it. Host unit tests get them through cfg(test).
+# Simulator hooks (`Flight::sim_*`), for MARV-sim only; the board image never enables it.
 sim = []
 # Simulator fault hooks (MARV-sim marv-run, hands-off campaign; ported from the heading-mon branch, ba3d45f): a rotation of the
 # filter's yaw. Never in the flight image: the board binary does not enable it.

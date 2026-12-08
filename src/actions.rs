@@ -54,29 +54,6 @@ pub fn wake_saver() {
     SAVE_WAKE.signal(());
 }
 
-pub fn admit_learn<R>(
-    action: Action,
-    req: &CommandRequest,
-    link: u8,
-    now_ms: u64,
-    refusal: impl FnOnce(bool) -> Result<(), R>,
-) -> Result<CommandOutcome, R> {
-    let (decision, refused) = BOOK.lock(|b| {
-        let mut book = b.borrow_mut();
-        let refused = refusal(book.busy(now_ms)).err();
-        (book.admit_action(action, req, link, refused.is_some(), now_ms), refused)
-    });
-    if let Effect::Start(action) = decision.effect {
-        defmt::info!("[INFO] action {=str} starts", action_name(action));
-        start(action, now_ms);
-        return Ok(decision.outcome);
-    }
-    match refused {
-        Some(r) if decision.outcome.result != MavResult::MAV_RESULT_IN_PROGRESS => Err(r),
-        _ => Ok(decision.outcome),
-    }
-}
-
 static PREARM: AtomicU8 = AtomicU8::new(fw_core::arming::Reasons::BOOTING.bits());
 
 pub fn permit(now_ms: u64, imu1: fw_core::health::State, esc: fw_core::health::State) {
@@ -138,8 +115,6 @@ fn action_name(action: Action) -> &'static str {
         Action::DeviceRestart(MarvDevice::MARV_DEVICE_SD) => "restart SD",
         Action::DeviceRestart(_) => "restart",
         Action::DeviceSelfTest(_) => "self-test",
-        Action::LearnSave => "learn save",
-        Action::LearnClear => "learn clear",
     }
 }
 
@@ -153,9 +128,6 @@ pub fn command_deferrable(req: &CommandRequest, link: u8, now_ms: u64) -> Option
 pub fn command(req: &CommandRequest, link: u8, now_ms: u64) -> CommandOutcome {
     if req.command == MavCmd::MAV_CMD_DO_MOTOR_TEST {
         return motor_test(req, link, now_ms);
-    }
-    if req.command == MavCmd::MAV_CMD_USER_1 {
-        return crate::learn::command(req, link, now_ms);
     }
     crate::settings::HANDSHAKE.set_permit(false);
     let flying = crate::esc::flight_spin() || crate::settings::HANDSHAKE.armed();
@@ -336,7 +308,7 @@ fn run(action: Action, now_ms: u64) {
     match action {
         Action::StorageDefaultsAll => defaults(false, now_ms),
         Action::StorageDefaultsCalibration => defaults(true, now_ms),
-        Action::StorageSave | Action::StorageReload | Action::LearnSave | Action::LearnClear => {
+        Action::StorageSave | Action::StorageReload => {
             #[cfg(feature = "save-irq-negative")]
             if action == Action::StorageSave {
                 let generation = BOOK.lock(|b| b.borrow_mut().saver_job(now_ms)).map_or(0, |(_, g)| g);
@@ -413,7 +385,7 @@ fn save(generation: u32) {
             MavResult::MAV_RESULT_FAILED
         }
     };
-    end_outcome(now(), Action::StorageSave, Some(generation), CommandOutcome::new(result));
+    end_outcome(now(), Action::StorageSave, Some(generation), result);
 }
 
 fn reload(generation: u32) {
@@ -427,7 +399,7 @@ fn reload(generation: u32) {
             MavResult::MAV_RESULT_FAILED
         }
     };
-    end_outcome(now(), Action::StorageReload, Some(generation), CommandOutcome::new(result));
+    end_outcome(now(), Action::StorageReload, Some(generation), result);
 }
 
 fn now() -> u64 {
@@ -448,66 +420,42 @@ pub async fn flash_saver() -> ! {
                 }
                 continue;
             };
-            #[cfg(feature = "arm-after-admit")]
-            arm_after_admit(true);
             let window = match action {
-                Action::StorageSave | Action::LearnSave | Action::LearnClear => {
-                    Some(crate::psram::flash_window().await)
-                }
+                Action::StorageSave => Some(crate::psram::flash_window().await),
                 _ => None,
             };
             match action {
                 Action::StorageSave => save(generation),
                 Action::StorageReload => reload(generation),
-                Action::LearnSave | Action::LearnClear => {
-                    let outcome = crate::learn::execute(action == Action::LearnSave);
-                    end_outcome(now(), action, Some(generation), outcome);
-                }
                 _ => {}
             }
             drop(window);
-            #[cfg(feature = "arm-after-admit")]
-            arm_after_admit(false);
         }
     })
     .await
 }
 
-#[cfg(feature = "arm-after-admit")]
-fn arm_after_admit(arm: bool) {
-    let hs = &crate::settings::HANDSHAKE;
-    if arm {
-        hs.set_permit(true);
-        let armed = hs.try_arm();
-        defmt::info!("[INFO] arm-after-admit: armed flag set before the action: {=bool}", armed);
-    } else {
-        hs.disarm();
-        hs.set_permit(false);
-        defmt::info!("[INFO] arm-after-admit: armed flag cleared after the action");
-    }
-}
-
 fn end(now_ms: u64, action: Action, result: MavResult) {
-    end_outcome(now_ms, action, None, CommandOutcome::new(result));
+    end_outcome(now_ms, action, None, result);
 }
 
-fn end_outcome(now_ms: u64, action: Action, job: Option<u32>, outcome: CommandOutcome) {
+fn end_outcome(now_ms: u64, action: Action, job: Option<u32>, result: MavResult) {
     let finished = BOOK.lock(|b| match job {
-        Some(generation) => b.borrow_mut().finish_job(now_ms, generation, outcome),
-        None => b.borrow_mut().finish_outcome(now_ms, outcome),
+        Some(generation) => b.borrow_mut().finish_job(now_ms, generation, result),
+        None => b.borrow_mut().finish(now_ms, result),
     });
     if finished {
         defmt::info!(
             "[INFO] action {=str} ended: {=str}",
             action_name(action),
-            result_name(outcome.result)
+            result_name(result)
         );
-        led_event(action, outcome.result);
+        led_event(action, result);
     } else if let Some(generation) = job {
         defmt::info!(
             "[INFO] action {=str}: result {=str} of admission {=u32} dropped, the books no longer hold it",
             action_name(action),
-            result_name(outcome.result),
+            result_name(result),
             generation
         );
     }

@@ -43,7 +43,7 @@ impl Plant {
 
     fn step(&mut self, rc: Option<(bool, f32, Switch3)>) -> StepOut {
         let dt = DT_US as f32 * 1e-6;
-        let lift = self.gain * self.thrust / MASS + self.k * self.v;
+        let lift = self.gain * self.thrust / crate::RIG_MASS_KG + self.k * self.v;
         let mut a = GRAVITY_MPS2 - lift;
         if self.on_ground() && a >= 0.0 {
             (self.d, self.v, a) = (0.0, 0.0, 0.0);
@@ -214,7 +214,7 @@ fn blind_air(gain: f32, climb: bool, sticks_first: bool) -> BlindAir {
     while p.f.hands_off_state() != State::Blind {
         assert!(p.step(None).armed && p.t < 1_000_000_000);
     }
-    std::println!("N14 BLIND gain {gain} climb {climb} sticks first {sticks_first}: H {:.3} m g, v_D at T1 {v_loss:.2}, at entry {:.2} m/s", p.f.hover_n / (MASS * GRAVITY_MPS2), p.v);
+    std::println!("N14 BLIND gain {gain} climb {climb} sticks first {sticks_first}: H {:.3} m g, v_D at T1 {v_loss:.2}, at entry {:.2} m/s", p.f.hover_n / (crate::RIG_MASS_KG * GRAVITY_MPS2), p.v);
     let (d0, v_entry) = (p.d, p.v);
     let (mut probes, mut aborted, mut was, mut lost, mut d_start) = (0u32, 0u32, None::<u64>, Vec::new(), 0.0f32);
     let (mut rise_5s, mut rise, mut a_corr, mut a_min, mut stopped) = (f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NAN, f32::INFINITY, false);
@@ -237,10 +237,10 @@ fn blind_air(gain: f32, climb: bool, sticks_first: bool) -> BlindAir {
             v_15s = p.v;
         }
         if p.f.blind_trim_n.is_some() && p.f.probe_us.is_none() {
-            let a = GRAVITY_MPS2 - (gain * p.thrust / MASS + p.k * p.v);
+            let a = GRAVITY_MPS2 - (gain * p.thrust / crate::RIG_MASS_KG + p.k * p.v);
             if a_corr.is_nan() {
                 a_corr = a;
-                a_trim = p.f.blind_trim_n.map_or(f32::NAN, |c| GRAVITY_MPS2 - gain * c / MASS);
+                a_trim = p.f.blind_trim_n.map_or(f32::NAN, |c| GRAVITY_MPS2 - gain * c / crate::RIG_MASS_KG);
             }
             a_min = a_min.min(a);
         }
@@ -302,7 +302,7 @@ fn gentle_take_off(gain: f32) -> (Plant, bool) {
     let mut p = Plant::new(gain, 0.0, POSITION);
     p.step(Some((false, 0.0, Switch3::Low)));
     p.step(Some((true, 0.0, Switch3::Low)));
-    let (climb, hover) = (p.f.shaper.throttle_for(1.03 * MASS * GRAVITY_MPS2 / gain), p.f.shaper.throttle_for(MASS * GRAVITY_MPS2 / gain));
+    let (climb, hover) = (p.f.shaper.throttle_for(1.03 * crate::RIG_MASS_KG * GRAVITY_MPS2 / gain), p.f.shaper.throttle_for(crate::RIG_MASS_KG * GRAVITY_MPS2 / gain));
     let (mut thr, mut latch) = (0.0f32, false);
     while p.d > -3.0 {
         thr = (thr + 0.2 * DT_US as f32 * 1e-6).min(climb);
@@ -350,7 +350,7 @@ fn n14_saturation_gates_block_learning() {
     let cell: &'static Cell<NavState> = std::boxed::Box::leak(std::boxed::Box::new(Cell::new(nav_at(-10.0, POSITION))));
     let tuning = Tuning::DEFAULT;
     let alloc = SatAlloc { inner: CardAllocator::new(), force: (false, false) };
-    let mut f = Flight::new(super::althold_tests::Fake(cell), crate::pid::CascadedPid::new(&tuning, 800.0), alloc, &tuning, handshake());
+    let mut f = Flight::new(super::althold_tests::Fake(cell), crate::pid::CascadedPid::new(&tuning, 800.0, crate::hover_ref::Settings::DEFAULT.ref_n), alloc, &tuning, handshake(), crate::hover_ref::Settings::DEFAULT.ref_n);
     let mut t = 1_000_000u64;
     let mut step = |f: &mut Flight<_, _, SatAlloc>, arm: bool, thr: f32| {
         t += DT_US;
@@ -371,20 +371,4 @@ fn n14_saturation_gates_block_learning() {
         step(&mut f, true, 0.52);
         assert!(f.hover_us > us && f.hover_n != h, "{force:?}: learns again");
     }
-}
-
-#[test]
-fn n14_card_check_fires_at_13_percent_not_at_11() {
-    let mut p = Plant::new(1.0, 0.0, POSITION);
-    let mg = MASS * GRAVITY_MPS2;
-    for (r, want) in [(1.13f32, Some(113u16)), (0.87, Some(87)), (1.11, None), (0.89, None), (1.0, None)] {
-        p.f.hover_n = r * mg;
-        p.f.hover_us = HOVER_VALID_US - 1;
-        assert_eq!(p.f.card_check_pct(), None, "{r}: H not valid");
-        p.f.hover_us = HOVER_VALID_US;
-        assert_eq!(p.f.card_check_pct(), want, "{r}");
-    }
-    assert_eq!(&card_msg(113), b"HOVER 113 % of card");
-    assert_eq!(&card_msg(87), b"HOVER  87 % of card");
-    assert_eq!(&card_msg(1_200), b"HOVER 999 % of card");
 }

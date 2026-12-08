@@ -1,19 +1,9 @@
 use fw_core::calib::GRAVITY_MPS2;
 use fw_core::esc::ANSWER_US;
-use marv_card::{K_F, MASS, MAX_ROTOR_SPEED};
-
-pub const CARD_WEIGHT_N: f32 = MASS * GRAVITY_MPS2;
-
-pub fn full_thrust_n(pilot_thrust_max_g: f32) -> f32 {
-    full_thrust_ref_n(pilot_thrust_max_g, CARD_WEIGHT_N)
-}
+use marv_card::{K_F, MAX_ROTOR_SPEED};
 
 pub fn full_thrust_ref_n(pilot_thrust_max_g: f32, weight_ref_n: f32) -> f32 {
     (pilot_thrust_max_g * weight_ref_n).min(4.0 * K_F * MAX_ROTOR_SPEED * MAX_ROTOR_SPEED)
-}
-
-pub fn mass_ratio(weight_ref_n: f32) -> f32 {
-    weight_ref_n / CARD_WEIGHT_N
 }
 
 pub const PILOT_SPEED_XY_MIN_MPS: f32 = 3.0;
@@ -452,11 +442,11 @@ mod tests {
 
     #[test]
     fn full_thrust_is_the_pilots_multiple_of_the_weight_capped_by_four_rotors() {
-        let weight = MASS * GRAVITY_MPS2;
+        let weight = crate::RIG_MASS_KG * GRAVITY_MPS2;
         let rotors = 4.0 * K_F * MAX_ROTOR_SPEED * MAX_ROTOR_SPEED;
-        assert_eq!(full_thrust_n(1.0), weight);
-        assert_eq!(full_thrust_n(Tuning::DEFAULT.pilot_thrust_max_g), 2.0 * weight, "the default makes the stick one straight line");
-        assert!(full_thrust_n(Tuning::DEFAULT.pilot_thrust_max_g) < rotors);
-        assert_eq!(full_thrust_n(1e6), rotors);
+        assert_eq!(full_thrust_ref_n(1.0, weight), weight);
+        assert_eq!(full_thrust_ref_n(Tuning::DEFAULT.pilot_thrust_max_g, weight), 2.0 * weight, "the default makes the stick one straight line");
+        assert!(full_thrust_ref_n(Tuning::DEFAULT.pilot_thrust_max_g, weight) < rotors);
+        assert_eq!(full_thrust_ref_n(1e6, weight), rotors);
     }
 }

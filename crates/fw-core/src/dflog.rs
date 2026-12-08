@@ -1,5 +1,3 @@
-pub mod walk;
-
 pub const HEAD1: u8 = 0xA3;
 pub const HEAD2: u8 = 0x95;
 pub const HEADER_LEN: usize = 3;
@@ -89,8 +87,6 @@ pub const ID_PIDT: u8 = 154;
 pub const ID_NTCH: u8 = 155;
 pub const ID_BFS: u8 = 157;
 pub const ID_RCL: u8 = 158;
-pub const ID_LRN: u8 = 159;
-pub const ID_LRNM: u8 = 160;
 pub const ID_HREF: u8 = 161;
 pub const ID_HADP: u8 = 162;
 
@@ -176,18 +172,6 @@ pub const NTCH: RecordDef = def(
 
 pub const BFS: RecordDef = def(ID_BFS, "BFS", "QBBfB", "TimeUS,Level,Act,Volt,Cells");
 pub const RCL: RecordDef = def(ID_RCL, "RCL", "QBIIIIIIII", "TimeUS,Mode,Stk,Lnk,Rad,Rx,Crc,Gar,Uer,Hb");
-pub const LRN: RecordDef = def(
-    ID_LRN,
-    "LRN",
-    "QffffffffhhhhBff",
-    "TimeUS,P0,P1,P2,P3,M0,M1,M2,M3,T0,T1,T2,T3,Pl,KF,V",
-);
-pub const LRNM: RecordDef = def(
-    ID_LRNM,
-    "LRNM",
-    "QBBfHfHfHfHfHfH",
-    "TimeUS,M,K,T0,W0,T1,W1,T2,W2,T3,W3,T4,W4,T5,W5",
-);
 pub const HREF: RecordDef = def(ID_HREF, "HREF", "QfBBfffH", "TimeUS,RefN,Src,Lrn,MinN,MaxN,ThrMaxG,Lvl");
 pub const HADP: RecordDef = def(ID_HADP, "HADP", "QffHff", "TimeUS,OldN,NewN,NewLvl,Secs,HgtM");
 
@@ -213,9 +197,9 @@ pub const SPN: RecordDef = def(
     "TimeUS,PN,PE,PD,VN,VE,VD,Hdg",
 );
 
-pub const TYPES: [RecordDef; 34] = [
+pub const TYPES: [RecordDef; 32] = [
     FMT, PARM, MSG, IMU, BARO, MAG, GPS, BAT, RCIN, DEV, DSF, NAV, SETP, DMD, MOT, ESC, RCS, FDS,
-    GPA, GPV, NKF1, NKF2, NKI, MODE, SPN, PPS, PIDT, NTCH, BFS, RCL, LRN, LRNM, HREF, HADP,
+    GPA, GPV, NKF1, NKF2, NKI, MODE, SPN, PPS, PIDT, NTCH, BFS, RCL, HREF, HADP,
 ];
 
 pub const HEADER_SEQUENCE_LEN: usize = TYPES.len() * FMT.length as usize;
@@ -748,47 +732,6 @@ pub fn encode_rcl(out: &mut [u8], time_us: u64, d: &Rcl) -> usize {
     w.pos
 }
 
-#[allow(clippy::too_many_arguments, reason = "one argument per field of the record")]
-pub fn encode_lrn(
-    out: &mut [u8],
-    time_us: u64,
-    predicted_rads: [f32; 4],
-    measured_rads: [f32; 4],
-    top: [i16; 4],
-    plateau: u8,
-    kf_n_per_rads2: f32,
-    volts_v: f32,
-) -> usize {
-    let Some(mut w) = Writer::start(out, &LRN) else {
-        return 0;
-    };
-    w.u64(time_us);
-    for v in predicted_rads.into_iter().chain(measured_rads) {
-        w.f32(v);
-    }
-    for v in top {
-        w.i16(v);
-    }
-    w.u8(plateau);
-    w.f32(kf_n_per_rads2);
-    w.f32(volts_v);
-    w.pos
-}
-
-pub fn encode_lrnm(out: &mut [u8], time_us: u64, motor: u8, knot: u8, theta_rads_per_v: [f32; 6], weight: [u16; 6]) -> usize {
-    let Some(mut w) = Writer::start(out, &LRNM) else {
-        return 0;
-    };
-    w.u64(time_us);
-    w.u8(motor);
-    w.u8(knot);
-    for (t, n) in theta_rads_per_v.into_iter().zip(weight) {
-        w.f32(t);
-        w.u16(n);
-    }
-    w.pos
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Href {
     pub ref_n: f32,
@@ -1089,10 +1032,6 @@ mod tests {
         out.push((ID_BFS, b[..n].to_vec()));
         let n = encode_rcl(&mut b, 1, &Rcl { mode: 1, sticks: 2, ..Rcl::default() });
         out.push((ID_RCL, b[..n].to_vec()));
-        let n = encode_lrn(&mut b, 1, [1.0; 4], [2.0; 4], [3; 4], 4, 5.0, 6.0);
-        out.push((ID_LRN, b[..n].to_vec()));
-        let n = encode_lrnm(&mut b, 1, 2, 6, [1.0; 6], [2; 6]);
-        out.push((ID_LRNM, b[..n].to_vec()));
         let n = encode_href(&mut b, 1, &Href { ref_n: 9.8, source: 1, learn: 1, min_n: 4.5, max_n: 22.4, thr_max_g: 2.0, level: 642 });
         out.push((ID_HREF, b[..n].to_vec()));
         let n = encode_hadp(&mut b, 1, &Hadp { old_n: 8.96, new_n: 9.73, new_level: 642, secs_s: 12.0, height_m: 4.0 });
@@ -1157,12 +1096,12 @@ mod tests {
     }
 
     #[test]
-    fn header_sequence_is_34_fmt_records() {
-        assert_eq!(TYPES.len(), 34);
-        assert_eq!(HEADER_SEQUENCE_LEN, 3026);
-        let mut buf = [0u8; 3036];
-        assert_eq!(write_header(&mut buf), 3026);
-        assert_eq!(write_header(&mut [0u8; 3025]), 0);
+    fn header_sequence_is_32_fmt_records() {
+        assert_eq!(TYPES.len(), 32);
+        assert_eq!(HEADER_SEQUENCE_LEN, 2848);
+        let mut buf = [0u8; 2858];
+        assert_eq!(write_header(&mut buf), 2848);
+        assert_eq!(write_header(&mut [0u8; 2847]), 0);
         for (i, def) in TYPES.iter().enumerate() {
             let rec = &buf[i * 89..(i + 1) * 89];
             assert_eq!(rec[..3], [0xA3, 0x95, 0x80]);
@@ -1250,8 +1189,6 @@ mod tests {
                 ("NTCH", 40),
                 ("BFS", 18),
                 ("RCL", 44),
-                ("LRN", 60),
-                ("LRNM", 49),
                 ("HREF", 31),
                 ("HADP", 29)
             ]
@@ -1661,44 +1598,6 @@ mod tests {
         assert_eq!(b[44..], [0xEE; 2]);
         assert_eq!(encode_rcl(&mut [0u8; 43], 10, &d), 0);
         assert_eq!((ID_RCL, RCL.format, RCL.length), (158, "QBIIIIIIII", 44));
-    }
-
-    #[test]
-    fn golden_lrn_and_lrnm() {
-        let mut b = [0xEEu8; 62];
-        assert_eq!(encode_lrn(&mut b, 10, [1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0], [750, -1, 625, 0], 0b0101, 4.0e-6, 15.5), 60);
-        let mut want = std::vec::Vec::new();
-        want.extend_from_slice(&[0xA3, 0x95, 0x9F]);
-        want.extend_from_slice(&10u64.to_le_bytes());
-        for v in [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0] {
-            want.extend_from_slice(&v.to_le_bytes());
-        }
-        for v in [750i16, -1, 625, 0] {
-            want.extend_from_slice(&v.to_le_bytes());
-        }
-        want.push(0b0101);
-        want.extend_from_slice(&4.0e-6f32.to_le_bytes());
-        want.extend_from_slice(&15.5f32.to_le_bytes());
-        assert_eq!(b[..60], want[..]);
-        assert_eq!(b[60..], [0xEE; 2]);
-        assert_eq!(encode_lrn(&mut [0u8; 59], 10, [0.0; 4], [0.0; 4], [0; 4], 0, 0.0, 0.0), 0);
-        assert_eq!((ID_LRN, LRN.format, LRN.length), (159, "QffffffffhhhhBff", 60));
-
-        let mut b = [0xEEu8; 51];
-        assert_eq!(encode_lrnm(&mut b, 11, 3, 12, [1.0, 2.0, 3.0, 4.0, 5.0, 0.0], [1, 2, 3, 4, 65535, 0]), 49);
-        let mut want = std::vec::Vec::new();
-        want.extend_from_slice(&[0xA3, 0x95, 0xA0]);
-        want.extend_from_slice(&11u64.to_le_bytes());
-        want.extend_from_slice(&[3, 12]);
-        for (t, w) in [(1.0f32, 1u16), (2.0, 2), (3.0, 3), (4.0, 4), (5.0, 65535), (0.0, 0)] {
-            want.extend_from_slice(&t.to_le_bytes());
-            want.extend_from_slice(&w.to_le_bytes());
-        }
-        assert_eq!(b[..49], want[..]);
-        assert_eq!(b[49..], [0xEE; 2]);
-        assert_eq!(encode_lrnm(&mut [0u8; 48], 11, 0, 0, [0.0; 6], [0; 6]), 0);
-        assert_eq!((ID_LRNM, LRNM.format, LRNM.length), (160, "QBBfHfHfHfHfHfH", 49));
-        assert!(!FLIGHT_TYPES.iter().any(|d| d.type_id == ID_LRN || d.type_id == ID_LRNM), "not part of the per-step block");
     }
 
     #[test]

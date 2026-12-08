@@ -258,7 +258,7 @@ mod tests {
         Constellations::GpsGalGlo,
     ];
     const RATE_AT: usize = 80;
-    const SET_AT: usize = crate::COUNT - 1 - crate::flight::COUNT - crate::batt::FS_COUNT - crate::learn::COUNT - crate::hover::COUNT;
+    const SET_AT: usize = crate::COUNT - 1 - crate::flight::COUNT - crate::batt::FS_COUNT - crate::hover::COUNT;
 
     fn store() -> Params<{ crate::COUNT }> {
         let mut p = Params::<{ crate::COUNT }>::new(&crate::TABLE).unwrap();

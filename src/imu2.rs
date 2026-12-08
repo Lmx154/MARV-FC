@@ -208,28 +208,12 @@ impl ImuAdapter for Lsm6dsk320xAdapter {
     }
 }
 
-#[cfg(not(feature = "inject-imu2"))]
-pub type Adapter = Lsm6dsk320xAdapter;
-#[cfg(feature = "inject-imu2")]
-pub type Adapter = crate::imu_inject::Inject<Lsm6dsk320xAdapter>;
-
-pub fn adapter(parts: Parts) -> Adapter {
-    #[cfg(not(feature = "inject-imu2"))]
-    return Lsm6dsk320xAdapter::new(parts);
-    #[cfg(feature = "inject-imu2")]
-    return crate::imu_inject::Inject::new(Lsm6dsk320xAdapter::new(parts), &CELLS, INJECT);
+pub fn adapter(parts: Parts) -> Lsm6dsk320xAdapter {
+    Lsm6dsk320xAdapter::new(parts)
 }
 
-#[cfg(feature = "inject-imu2-persistent")]
-const INJECT: crate::imu_inject::Mode = crate::imu_inject::Mode::Persistent;
-#[cfg(all(
-    feature = "inject-imu2-verify",
-    not(feature = "inject-imu2-persistent")
-))]
-const INJECT: crate::imu_inject::Mode = crate::imu_inject::Mode::VerifyMismatch;
-
 #[embassy_executor::task]
-pub async fn task(adapter: Adapter, period_us: u32) -> ! {
+pub async fn task(adapter: Lsm6dsk320xAdapter, period_us: u32) -> ! {
     match ImuTask::new(
         &CELLS,
         adapter,

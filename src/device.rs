@@ -473,7 +473,6 @@ pub fn raise_apply(mask: u32) {
 }
 
 pub static STATE_CHANGES: AtomicU32 = AtomicU32::new(0);
-pub static SAVE_DISCARDS: AtomicU32 = AtomicU32::new(0);
 
 #[derive(Clone, Copy)]
 enum Notice {
@@ -761,7 +760,6 @@ async fn fresh_sample<A: DeviceAdapter>(
 }
 
 pub(crate) fn discard_for_save(dev: &Device, what: &str) {
-    SAVE_DISCARDS.fetch_add(1, Ordering::Relaxed);
     defmt::info!(
         "[INFO] {=str}: {=str} discarded, a flash save overlapped it",
         dev.name,
@@ -832,7 +830,6 @@ struct FlightSeen {
     attempt_failed_ms: u64,
     failure_ms: u64,
     missed_edges: u32,
-    inject: u32,
     delays_after_start: u32,
 }
 
@@ -1121,25 +1118,14 @@ fn mirror(dev: &'static Device, w: &mut Watcher, now: Instant) {
     w.flight.failure_ms = s.failure_ms;
     if s.missed_edges != w.flight.missed_edges {
         defmt::info!(
-            "[INFO] {=str}: missed edges {=u32} (+{=u32}), the latest found at {=u64} us with the last sample {=u64} us old; injection state {=u32} since {=u64} us",
+            "[INFO] {=str}: missed edges {=u32} (+{=u32}), the latest found at {=u64} us with the last sample {=u64} us old",
             dev.name,
             s.missed_edges,
             s.missed_edges.wrapping_sub(w.flight.missed_edges),
             s.missed_at_us,
-            s.missed_late_us,
-            s.inject,
-            s.inject_since_us
+            s.missed_late_us
         );
         w.flight.missed_edges = s.missed_edges;
-    }
-    if s.inject != w.flight.inject {
-        w.flight.inject = s.inject;
-        defmt::info!(
-            "[INFO] {=str}: injection state {=u32} since {=u64} us",
-            dev.name,
-            s.inject,
-            s.inject_since_us
-        );
     }
     if s.delays_after_start != w.flight.delays_after_start
         && !matches!(s.state, State::Recovering | State::Starting)

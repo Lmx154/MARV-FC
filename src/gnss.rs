@@ -1,5 +1,5 @@
 use core::cell::Cell;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use embassy_futures::yield_now;
 use embassy_rp::Peri;
@@ -146,7 +146,6 @@ pub struct Totals {
     pub brk: u32,
     pub parity: u32,
     pub last_pvt_us: Option<u64>,
-    pub silenced: bool,
 }
 
 impl Totals {
@@ -165,13 +164,11 @@ impl Totals {
         brk: 0,
         parity: 0,
         last_pvt_us: None,
-        silenced: false,
     };
 }
 
 static TOTALS: CriticalSectionMutex<Cell<Totals>> = CriticalSectionMutex::new(Cell::new(Totals::ZERO));
 static PVT_AT_STAT: CriticalSectionMutex<Cell<u32>> = CriticalSectionMutex::new(Cell::new(0));
-static SILENCED: AtomicBool = AtomicBool::new(false);
 
 pub fn totals() -> Totals {
     TOTALS.lock(Cell::get)
@@ -275,7 +272,6 @@ impl GnssAdapter {
         t.framing = FRAMING.load(Ordering::Relaxed);
         t.brk = BREAK.load(Ordering::Relaxed);
         t.parity = PARITY.load(Ordering::Relaxed);
-        t.silenced = SILENCED.load(Ordering::Relaxed);
         self.totals = t;
         TOTALS.lock(|cell| cell.set(t));
     }
@@ -420,7 +416,7 @@ pub fn stat(now: Instant, window_us: u64, latest: Option<crate::device::Sample>)
     };
     let pps = PPS.lock(Cell::get);
     defmt::info!(
-        "[STAT] GNSS: frames ok {=u32}, NAV-PVT {=u32} ({=f32}/s over the last 10 s), checksum errors {=u32}, oversize {=u32}, ignored {=u32}, UART errors overrun {=u32} framing {=u32} break {=u32} parity {=u32}, configures done {=u32}, configure failures {=u32} (NAK {=u32}), last configure error \"{=str}\", fix type {=u8}, satellites {}, hAcc {} mm, UTC {}, PPS pulses {=u32} paired {=u32} unpaired {=u32} latency last {=i32} min {=i32} max {=i32} us, last PVT {=u64} ms ago{=str}",
+        "[STAT] GNSS: frames ok {=u32}, NAV-PVT {=u32} ({=f32}/s over the last 10 s), checksum errors {=u32}, oversize {=u32}, ignored {=u32}, UART errors overrun {=u32} framing {=u32} break {=u32} parity {=u32}, configures done {=u32}, configure failures {=u32} (NAK {=u32}), last configure error \"{=str}\", fix type {=u8}, satellites {}, hAcc {} mm, UTC {}, PPS pulses {=u32} paired {=u32} unpaired {=u32} latency last {=i32} min {=i32} max {=i32} us, last PVT {=u64} ms ago",
         t.frames,
         t.pvt,
         rate,
@@ -445,12 +441,7 @@ pub fn stat(now: Instant, window_us: u64, latest: Option<crate::device::Sample>)
         pps.last_us,
         pps.min_us,
         pps.max_us,
-        age_ms,
-        if t.silenced {
-            ", NAV-PVT SWALLOWED (inject)"
-        } else {
-            ""
-        }
+        age_ms
     );
 }
 
@@ -543,121 +534,16 @@ impl DeviceAdapter for GnssAdapter {
     }
 }
 
-#[cfg(feature = "inject-gnss-silent")]
-pub struct Silent<A> {
-    inner: A,
-    first_good: Option<Instant>,
-}
-
-#[cfg(feature = "inject-gnss-silent")]
-impl<A> Silent<A> {
-    const AFTER: Duration = Duration::from_secs(10);
-
-    fn new(inner: A) -> Self {
-        defmt::info!(
-            "[INFO] inject: GNSS silent armed (NAV-PVT frames swallowed 10 s after the first good sample until a RESTART request)"
-        );
-        Self {
-            inner,
-            first_good: None,
-        }
-    }
-
-    fn silent(&mut self) -> bool {
-        let on =
-            GNSS.restarts() == 0 && self.first_good.is_some_and(|t| t.elapsed() >= Self::AFTER);
-        if on != SILENCED.load(Ordering::Relaxed) {
-            SILENCED.store(on, Ordering::Relaxed);
-            defmt::info!(
-                "[INFO] inject: GNSS NAV-PVT frames {=str} at {=u64} ms",
-                if on {
-                    "swallowed from"
-                } else {
-                    "pass again from"
-                },
-                Instant::now().as_millis()
-            );
-        }
-        on
-    }
-}
-
-#[cfg(feature = "inject-gnss-silent")]
-impl<A: DeviceAdapter> DeviceAdapter for Silent<A> {
-    async fn data_ready(&mut self) {
-        loop {
-            self.inner.data_ready().await;
-            if !self.silent() {
-                return;
-            }
-        }
-    }
-
-    async fn start(&mut self) -> Result<(), StartFailure> {
-        self.inner.start().await
-    }
-
-    async fn acquire(&mut self) -> Result<Reading, ErrorKind> {
-        let result = self.inner.acquire().await;
-        if result.is_ok() && self.first_good.is_none() {
-            self.first_good = Some(Instant::now());
-        }
-        result
-    }
-
-    async fn status(&mut self) -> Result<Pending, ErrorKind> {
-        self.inner.status().await
-    }
-
-    async fn verify(&mut self) -> Result<(), VerifyError> {
-        self.inner.verify().await
-    }
-
-    async fn apply(&mut self) -> Result<(), ErrorKind> {
-        self.inner.apply().await
-    }
-
-    async fn recover(&mut self) -> Result<(), ErrorKind> {
-        self.inner.recover().await
-    }
-
-    async fn restart(&mut self) -> Result<(), ErrorKind> {
-        self.inner.restart().await
-    }
-
-    fn counters(&self) -> AdapterCounters {
-        self.inner.counters()
-    }
-
-    fn to_flight(&mut self, sample: &Sample) {
-        self.inner.to_flight(sample);
-    }
-}
-
-#[cfg(not(feature = "inject-gnss-silent"))]
-type Adapter = GnssAdapter;
-#[cfg(feature = "inject-gnss-silent")]
-type Adapter = Silent<GnssAdapter>;
-
 pub fn adapter(
     uart1: Peri<'static, UART1>,
     tx: Peri<'static, PIN_24>,
     rx: Peri<'static, PIN_25>,
-) -> Adapter {
-    wrap(GnssAdapter::new(uart1, tx, rx))
-}
-
-#[cfg(not(feature = "inject-gnss-silent"))]
-fn wrap(adapter: GnssAdapter) -> Adapter {
-    adapter
-}
-#[cfg(feature = "inject-gnss-silent")]
-fn wrap(adapter: GnssAdapter) -> Adapter {
-    Silent::new(adapter)
+) -> GnssAdapter {
+    GnssAdapter::new(uart1, tx, rx)
 }
 
 #[embassy_executor::task]
-pub async fn task(mut adapter: Adapter) -> ! {
+pub async fn task(mut adapter: GnssAdapter) -> ! {
     fw_flight::tagged(
         &crate::watchdog::RUNNING0,
         fw_core::watchdog::task::GNSS,

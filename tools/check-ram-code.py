@@ -107,7 +107,7 @@ except (OSError, KeyError, TypeError, re.error, tomllib.TOMLDecodeError) as _e:
 
 # The data roots: the statics core 0 builds and hands to core 1 by pointer at run time (src/flight.rs), which
 # no static edge reaches; demangled `flight::<name>`, each must match exactly once. tools/mem-ledger.py uses this list.
-DATA_ROOTS = ["STEER_CORE", "VERT", "STEER", "LEARNER"]
+DATA_ROOTS = ["STEER_CORE", "VERT", "STEER"]
 DATA_ROOT_RE = r"(?<!\w)flight::(" + "|".join(DATA_ROOTS) + r")$"
 
 TERMINAL = re.compile(
