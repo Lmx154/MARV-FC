@@ -8,6 +8,7 @@ usage() {
 Usage: tools/check.sh [fast|res|arch] [--negative]
        tools/check.sh query <name> [--refs] [-n N]   tools/query.py on the release ELF already built (no build)
 Refuses to run (exit 1) when FW_FLIGHT_LOCK_OFF is set to a non-empty value: that variable turns the flight-critical lock off.
+Refuses to run (exit 1) when rustc is not the compiler rust-toolchain.toml pins (tools/toolchain.sh), e.g. under RUSTUP_TOOLCHAIN.
 Every gate that needs no hardware, stopping at the first failing step:
   0. docs         CLAUDE.md and README.md are the only tracked Markdown; CLAUDE.md is the one line @README.md; README.md
                   has at most 60 lines and links only to tracked files
@@ -93,6 +94,7 @@ interrupt-save gate).
                      byte of src/flight_critical/estimation/mahony.rs changed: exits 1 with a FAIL line naming that file; the
                      unchanged copy exits 0; the real tree still exits 0
   lock-off           FW_FLIGHT_LOCK_OFF=1 tools/check.sh fast exits 1 with a FAILED line naming FW_FLIGHT_LOCK_OFF and prints no step 0
+  toolchain          RUSTUP_TOOLCHAIN=stable tools/check.sh fast exits 1 with a FAILED line naming the pinned compiler and prints no step 0
   review             tools/review.py --files on two temporary files: a test whose assertion changed, a test removed, a test with one
                      constant renamed, a test with a new name, and, next to them, a test only reformatted, a test moved unchanged
                      into a mod, a test that lost a comment and a test added only in the new file: exits 0 with one `REVIEW test
@@ -140,6 +142,7 @@ if [ "$selector" = fast ] && [ "$negative" -eq 1 ]; then
 fi
 
 [ -z "${FW_FLIGHT_LOCK_OFF:-}" ] || fail "FW_FLIGHT_LOCK_OFF is set: the flight-critical lock is off for builds made with it, so no check may run with it"
+tools/toolchain.sh || fail "rustc is not the pinned compiler (tools/toolchain.sh)"
 
 build() {
     cargo clean --release -p "$bin" -q || return $?
@@ -429,6 +432,14 @@ if [ "$negative" -eq 1 ] && [ -z "$selector" ]; then
     reached="$(grep -c '^== step' "$work/check-lock-off.log")"
     echo "negative lock-off: FW_FLIGHT_LOCK_OFF=1 tools/check.sh fast exit $status (1 required), FAILED lines naming the variable $named (1 required), steps reached $reached (0 required)"
     { [ "$status" -eq 1 ] && [ "$named" -eq 1 ] && [ "$reached" -eq 0 ]; } || fail "negative control lock-off"
+    echo "== negative control: toolchain"
+    RUSTUP_TOOLCHAIN=stable tools/check.sh fast >"$work/check-toolchain.log" 2>&1
+    status=$?
+    cat "$work/check-toolchain.log"
+    named="$(grep -c '^check: FAILED at step: rustc is not the pinned compiler' "$work/check-toolchain.log")"
+    reached="$(grep -c '^== step' "$work/check-toolchain.log")"
+    echo "negative toolchain: RUSTUP_TOOLCHAIN=stable tools/check.sh fast exit $status (1 required), FAILED lines naming the pinned compiler $named (1 required), steps reached $reached (0 required)"
+    { [ "$status" -eq 1 ] && [ "$named" -eq 1 ] && [ "$reached" -eq 0 ]; } || fail "negative control toolchain"
     echo "== negative control: review"
     printf '#[test]\nfn edited() {\n    assert_eq!(1, 1);\n}\n#[test]\nfn removed() {\n    assert!(true);\n}\n#[test]\nfn reformatted() {\n    let a = 1; assert_eq!(a, 1);\n}\n#[test]\nfn moved() {\n    assert_eq!(2, 2);\n}\n#[test]\nfn other_name() {\n    assert_eq!(LIMIT, 3);\n}\n#[test]\nfn old_name() {\n    assert_eq!(4, 4);\n}\n#[test]\nfn commented() {\n    // a comment\n    assert_eq!(5, 5);\n}\n' >"$work/review-old.rs"
     printf '#[test]\nfn edited() {\n    assert_eq!(1, 2);\n}\n#[test]\nfn reformatted() {\n    let a   =\n        1;\n    assert_eq!(\n        a,\n        1\n    );\n}\nmod inner {\n    #[test]\n    fn moved() {\n        assert_eq!(2, 2);\n    }\n}\n#[test]\nfn added() {\n    assert_eq!(6, 6);\n}\n#[test]\nfn other_name() {\n    assert_eq!(LIMIT_M, 3);\n}\n#[test]\nfn new_name() {\n    assert_eq!(4, 4);\n}\n#[test]\nfn commented() {\n    assert_eq!(5, 5);\n}\n' >"$work/review-new.rs"
