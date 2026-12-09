@@ -4,7 +4,7 @@ use core::task::Poll;
 
 use crate::flight_latency::{Stretch, measured};
 use embassy_rp::Peri;
-use embassy_rp::gpio::{Input, Level, Output, Pull};
+use embassy_rp::gpio::{Level, Output};
 use embassy_rp::peripherals::{DMA_CH0, DMA_CH1, PIN_15, PIN_16, PIN_18, PIN_19, PIN_20, SPI0};
 use embassy_rp::spi::{self, Spi};
 use embassy_time::{Duration, Instant, block_for};
@@ -37,6 +37,7 @@ pub struct Parts {
     pub rx_dma: Peri<'static, DMA_CH1>,
     pub offsets: TripleReader<'static, ImuOffsets>,
     pub setup: Imu1Setup,
+    pub stamp: bool,
 }
 
 type Dev = ExclusiveDevice<Spi<'static, SPI0, spi::Async>, Output<'static>, NoDelay>;
@@ -79,7 +80,7 @@ impl DelayNs for SpinDelay {
 
 pub struct Icm45686Adapter {
     chip: Icm45686<Dev>,
-    int1: Input<'static>,
+    int1: crate::edge::Line,
     calls: u32,
     step: usize,
     steps: usize,
@@ -118,7 +119,7 @@ impl Icm45686Adapter {
         };
         Self {
             chip: Icm45686::new(device),
-            int1: Input::new(p.int1, Pull::None),
+            int1: crate::edge::Line::imu1(p.int1, p.stamp),
             calls: 0,
             step: 0,
             steps: 0,
@@ -146,8 +147,8 @@ impl Icm45686Adapter {
 }
 
 impl ImuAdapter for Icm45686Adapter {
-    async fn data_ready(&mut self) {
-        self.int1.wait_for_high().await;
+    async fn data_ready(&mut self) -> Option<u64> {
+        self.int1.wait().await
     }
 
     async fn start<D: DelayNs>(&mut self, delay: &mut D) -> Result<(), StartFailure> {

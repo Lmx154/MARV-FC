@@ -22,6 +22,7 @@ pub mod arming;
 pub mod battery;
 pub mod calib;
 pub mod dflog;
+pub mod edge;
 pub mod esc;
 pub mod extring;
 pub mod flight_cmd;

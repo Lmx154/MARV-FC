@@ -96,8 +96,8 @@ pub const MSG: RecordDef = def(ID_MSG, "MSG", "QZ", "TimeUS,Message");
 pub const IMU: RecordDef = def(
     ID_IMU,
     "IMU",
-    "QBfffffff",
-    "TimeUS,I,GyrX,GyrY,GyrZ,AccX,AccY,AccZ,T",
+    "QBfffffffBh",
+    "TimeUS,I,GyrX,GyrY,GyrZ,AccX,AccY,AccZ,T,Src,EdgDt",
 );
 pub const BARO: RecordDef = def(ID_BARO, "BARO", "QBfc", "TimeUS,I,Press,Temp");
 pub const MAG: RecordDef = def(ID_MAG, "MAG", "QBhhh", "TimeUS,I,MagX,MagY,MagZ");
@@ -331,6 +331,8 @@ pub fn encode_imu(
     gyro_rad_s: [f32; 3],
     accel_mps2: [f32; 3],
     temp_c: f32,
+    src: u8,
+    edge_minus_wake_us: i32,
 ) -> usize {
     let Some(mut w) = Writer::start(out, &IMU) else {
         return 0;
@@ -341,6 +343,8 @@ pub fn encode_imu(
         w.f32(v);
     }
     w.f32(temp_c);
+    w.u8(src);
+    w.i16(edge_minus_wake_us.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16);
     w.pos
 }
 
@@ -978,7 +982,7 @@ mod tests {
         out.push((ID_PARM, b[..n].to_vec()));
         let n = encode_msg(&mut b, 1, b"text");
         out.push((ID_MSG, b[..n].to_vec()));
-        let n = encode_imu(&mut b, 1, 1, [1.0; 3], [2.0; 3], 3.0);
+        let n = encode_imu(&mut b, 1, 1, [1.0; 3], [2.0; 3], 3.0, 0, 0);
         out.push((ID_IMU, b[..n].to_vec()));
         let n = encode_baro(&mut b, 1, 0, 1.0, 2.0);
         out.push((ID_BARO, b[..n].to_vec()));
@@ -1162,7 +1166,7 @@ mod tests {
                 ("FMT", 89),
                 ("PARM", 35),
                 ("MSG", 75),
-                ("IMU", 40),
+                ("IMU", 43),
                 ("BARO", 18),
                 ("MAG", 18),
                 ("GPS", 42),
@@ -1258,18 +1262,23 @@ mod tests {
 
     #[test]
     fn golden_imu() {
-        let mut b = [0u8; 40];
+        let mut b = [0u8; 43];
         assert_eq!(
-            encode_imu(&mut b, 3, 1, [1.0, 2.0, -1.0], [0.5, 3.0, 4.0], 2.0),
-            40
+            encode_imu(&mut b, 3, 1, [1.0, 2.0, -1.0], [0.5, 3.0, 4.0], 2.0, 1, -20),
+            43
         );
         let want = cat(&[
             &[0xA3, 0x95, 0x83, 3, 0, 0, 0, 0, 0, 0, 0, 1],
             &[0, 0, 0x80, 0x3F, 0, 0, 0, 0x40, 0, 0, 0x80, 0xBF],
             &[0, 0, 0, 0x3F, 0, 0, 0x40, 0x40, 0, 0, 0x80, 0x40],
             &[0, 0, 0, 0x40],
+            &[1, 0xEC, 0xFF],
         ]);
         assert_eq!(b.as_slice(), want);
+        encode_imu(&mut b, 3, 1, [0.0; 3], [0.0; 3], 0.0, 2, -40_000);
+        assert_eq!(b[40..], [2, 0x00, 0x80]);
+        encode_imu(&mut b, 3, 1, [0.0; 3], [0.0; 3], 0.0, 0, i32::MAX);
+        assert_eq!(b[40..], [0, 0xFF, 0x7F]);
     }
 
     #[test]

@@ -232,9 +232,18 @@ impl Collector {
             return;
         }
         self.imu_seq = Some(s.seq);
-        let r = s.reading;
+        let (r, st) = (s.reading, status.stamp);
         p.push_with(dflog::IMU.length.into(), |b| {
-            dflog::encode_imu(b, s.t_us, 1, r.gyro_rads, r.accel_mps2, r.temperature_c)
+            dflog::encode_imu(
+                b,
+                s.t_us,
+                1,
+                r.gyro_rads,
+                r.accel_mps2,
+                r.temperature_c,
+                st.source as u8,
+                st.edge_minus_wake_us,
+            )
         });
     }
 

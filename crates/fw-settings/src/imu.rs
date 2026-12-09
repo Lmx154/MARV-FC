@@ -89,6 +89,18 @@ pub static BOARD: [ParamDef; BOARD_COUNT] = [ParamDef::i32(
     Apply::Reboot,
 )];
 
+pub const EDGE_STAMP: &str = "IMU_EDGE_STAMP";
+
+pub const STAMP_COUNT: usize = 1;
+
+pub const STAMP_AT: usize = crate::COUNT - STAMP_COUNT;
+
+pub static STAMP: [ParamDef; STAMP_COUNT] = [ParamDef::i32(EDGE_STAMP, 0, 1, 0, 1, Apply::Reboot)];
+
+pub fn edge_stamp(value: Option<i32>) -> bool {
+    value != Some(0)
+}
+
 pub fn board_rotation(value: Option<i32>) -> Rotation {
     value.and_then(Rotation::from_i32).unwrap_or_default()
 }
@@ -352,6 +364,21 @@ mod tests {
         let i = p.find(&name("IMU1_GYR_FS")).unwrap();
         assert_eq!(p.set(i, ParamValue::I32(126)), Ok(ParamValue::I32(126)));
         assert_eq!(imu1_setup(16, 126, 800), Err(BAD_GYR_1));
+    }
+
+    #[test]
+    fn the_edge_stamp_is_the_last_parameter_reboot_class_on_by_default_and_only_0_turns_it_off() {
+        let def = &crate::TABLE[STAMP_AT];
+        assert_eq!(STAMP_AT, crate::COUNT - 1);
+        assert_eq!((def.name, def.apply, def.device, def.calibration), (EDGE_STAMP, Apply::Reboot, 0, false));
+        assert_eq!((def.default, def.min, def.max), (ParamValue::I32(1), ParamValue::I32(0), ParamValue::I32(1)));
+        assert!(edge_stamp(None));
+        assert!(edge_stamp(Some(1)));
+        assert!(!edge_stamp(Some(0)));
+        let mut p = the_firmware_store();
+        let i = p.find(&name(EDGE_STAMP)).unwrap();
+        assert_eq!(p.set(i, ParamValue::I32(2)), Err(ParamError::OutOfRange));
+        assert_eq!(p.set(i, ParamValue::I32(0)), Ok(ParamValue::I32(0)));
     }
 
     #[test]

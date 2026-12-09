@@ -25,7 +25,7 @@ use fw_flight::gnc::{NavState, Sensors, Setpoint};
 #[cfg(feature = "lab-ctl")]
 use fw_flight::gnc::{Controller, RateLog, Refused, Saturation, ThrustTorque};
 use fw_flight::hover_ref::{Adoption, Settings as HoverSettings};
-use fw_flight::imu::{ImuSample, SampleSink};
+use fw_flight::imu::{ImuSample, SampleSink, Stamp};
 #[cfg(feature = "est-mahony")]
 use fw_flight::mahony::Mahony;
 #[cfg(feature = "est-mahony-baro")]
@@ -1706,7 +1706,7 @@ impl Stepper {
 }
 
 impl SampleSink for Stepper {
-    fn sample(&mut self, sample: &ImuSample) {
+    fn sample(&mut self, sample: &ImuSample, stamp: Stamp) {
         let (report, fresh) = self.rc.read();
         let (baro, baro_fresh) = self.baro.read();
         let (mag, mag_fresh) = self.mag.read();
@@ -1760,8 +1760,16 @@ impl SampleSink for Stepper {
             let r = &sample.reading;
             let len = if due.block { BLOCK } else { dflog::IMU.length as usize };
             self.log.push_with(len, |b| {
-                let n =
-                    dflog::encode_imu(b, sample.t_us, 0, r.gyro_rads, r.accel_mps2, r.temperature_c);
+                let n = dflog::encode_imu(
+                    b,
+                    sample.t_us,
+                    0,
+                    r.gyro_rads,
+                    r.accel_mps2,
+                    r.temperature_c,
+                    stamp.source as u8,
+                    stamp.edge_minus_wake_us,
+                );
                 if due.block {
                     n + encode_step(&out, b.get_mut(n..).unwrap_or_default())
                 } else {

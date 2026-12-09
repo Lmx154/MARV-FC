@@ -105,6 +105,16 @@ pub fn imu2_setup() -> Result<fw_settings::imu::Imu2Setup, &'static str> {
     fw_settings::imu::imu2_setup(acc, gyr, odr)
 }
 
+pub fn edge_stamp() -> bool {
+    fw_settings::imu::edge_stamp(
+        with(|params| match params.get_named(fw_settings::imu::EDGE_STAMP) {
+            Some(ParamValue::I32(v)) => Some(v),
+            _ => None,
+        })
+        .flatten(),
+    )
+}
+
 pub fn board() -> fw_core::rotation::Rotation {
     fw_settings::imu::board_rotation(
         with(

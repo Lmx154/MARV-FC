@@ -3,7 +3,7 @@ use core::convert::Infallible;
 use crate::flight_latency::{Stretch, measured};
 use crate::imu1::SpinDelay;
 use embassy_rp::Peri;
-use embassy_rp::gpio::{Input, Level, Output, Pull};
+use embassy_rp::gpio::{Level, Output};
 use embassy_rp::peripherals::{DMA_CH2, DMA_CH3, PIN_7, PIN_8, PIN_9, PIN_10, PIN_11, SPI1};
 use embassy_rp::spi::{self, Spi};
 use embedded_hal_async::delay::DelayNs;
@@ -35,6 +35,7 @@ pub struct Parts {
     pub rx_dma: Peri<'static, DMA_CH3>,
     pub offsets: TripleReader<'static, ImuOffsets>,
     pub setup: Imu2Setup,
+    pub stamp: bool,
 }
 
 type Dev = ExclusiveDevice<Spi<'static, SPI1, spi::Async>, Output<'static>, NoDelay>;
@@ -42,7 +43,7 @@ type DevError = DeviceError<spi::Error, Infallible>;
 
 pub struct Lsm6dsk320xAdapter {
     chip: Lsm6dsk320x<Dev>,
-    int1: Input<'static>,
+    int1: crate::edge::Line,
     calls: u32,
     step: usize,
     offsets: TripleReader<'static, ImuOffsets>,
@@ -78,7 +79,7 @@ impl Lsm6dsk320xAdapter {
         };
         Self {
             chip: Lsm6dsk320x::new(device),
-            int1: Input::new(p.int1, Pull::None),
+            int1: crate::edge::Line::imu2(p.int1, p.stamp),
             calls: 0,
             step: 0,
             offsets: p.offsets,
@@ -99,8 +100,8 @@ impl Lsm6dsk320xAdapter {
 }
 
 impl ImuAdapter for Lsm6dsk320xAdapter {
-    async fn data_ready(&mut self) {
-        self.int1.wait_for_high().await;
+    async fn data_ready(&mut self) -> Option<u64> {
+        self.int1.wait().await
     }
 
     async fn start<D: DelayNs>(&mut self, delay: &mut D) -> Result<(), StartFailure> {

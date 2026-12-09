@@ -18,6 +18,7 @@ mod batt_fs;
 mod busclear;
 mod calibration;
 mod device;
+mod edge;
 mod esc;
 mod flight;
 mod flight_latency;
@@ -110,6 +111,7 @@ static CORE1_DMA_IRQ0: AtomicU8 = AtomicU8::new(0);
 pub static CORE1_DMA_IRQ1: AtomicU8 = AtomicU8::new(0);
 static CORE1_PIO2_IRQ0: AtomicU8 = AtomicU8::new(0);
 static CORE1_VTOR: AtomicU32 = AtomicU32::new(0);
+static CORE1_EDGE: AtomicU32 = AtomicU32::new(0);
 
 const CORE1_VECTORS: usize = 128;
 #[repr(C, align(512))]
@@ -225,6 +227,7 @@ fn core1_main(
         scb.vtor.read()
     };
     CORE1_VTOR.store(vtor, Ordering::Release);
+    CORE1_EDGE.store(edge::handler as *const () as usize as u32, Ordering::Release);
     CORE1_ACTLR.store(read_actlr(), Ordering::Relaxed);
     CORE1_ACTLR_READ.store(true, Ordering::Release);
     let (imu1_period_us, imu2_period_us) = (imu1_parts.setup.period_us, imu2_parts.setup.period_us);
@@ -1158,6 +1161,12 @@ async fn main(spawner: Spawner) {
     flight::init_gains();
     flight::init_hover();
     let [imu1_offsets, imu2_offsets] = calibration::readers();
+    let stamp = store::edge_stamp();
+    defmt::info!(
+        "[INFO] IMU_EDGE_STAMP {=bool}: IMU1 and IMU2 samples timed at {=str} (until the next reboot)",
+        stamp,
+        if stamp { "the INT1 edge" } else { "the task wake" }
+    );
     #[cfg(feature = "fake-armed")]
     settings::fake_arm();
     psram::init(p.QMI_CS1, p.PIN_0);
@@ -1172,6 +1181,7 @@ async fn main(spawner: Spawner) {
         rx_dma: p.DMA_CH1,
         offsets: imu1_offsets,
         setup: imu1_setup,
+        stamp,
     };
     let imu2_parts = imu2::Parts {
         spi: p.SPI1,
@@ -1184,6 +1194,7 @@ async fn main(spawner: Spawner) {
         rx_dma: p.DMA_CH3,
         offsets: imu2_offsets,
         setup: imu2_setup,
+        stamp,
     };
     let esc_parts = esc::Parts {
         pio: p.PIO2,
@@ -1209,6 +1220,11 @@ async fn main(spawner: Spawner) {
     unsafe {
         core::ptr::copy_nonoverlapping(vectors, CORE1_VECTOR_TABLE.0.get().cast::<u32>(), words);
     }
+    // SAFETY: MARV-S-012
+    let installed = unsafe { (*CORE1_VECTOR_TABLE.0.get()).get_mut(edge::VECTOR) }
+        .map(|slot| *slot = edge::handler as *const () as usize as u32)
+        .is_some();
+    defmt::assert!(installed);
     let stack1 = CORE1_STACK.take();
     watchdog::paint_core1(&mut stack1.mem);
     spawn_core1(p.CORE1, stack1, move || {
@@ -1313,6 +1329,14 @@ async fn startup_checks() {
         vtor1 == CORE1_VECTOR_TABLE.0.get() as u32 && (0x2000_0000..0x2008_0000).contains(&vtor1),
         "core 1 VTOR is its RAM vector table",
         vtor1,
+    );
+    let edge1 = CORE1_EDGE.load(Ordering::Acquire);
+    // SAFETY: MARV-S-012
+    let slot1 = unsafe { (*CORE1_VECTOR_TABLE.0.get()).get(edge::VECTOR).copied() };
+    check(
+        edge1 != 0 && slot1 == Some(edge1),
+        "core 1 IO_IRQ_BANK0 vector is the edge-stamp handler",
+        slot1.unwrap_or(0),
     );
     let started = Instant::now();
     while CORE1_DMA_IRQ0.load(Ordering::Acquire) == 0 && started.elapsed() < PONG_STALE {
