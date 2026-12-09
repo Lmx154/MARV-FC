@@ -52,10 +52,6 @@ impl LeaseGate {
         self.state.fetch_and(!CLOSED, Ordering::AcqRel);
     }
 
-    pub fn is_closed(&self) -> bool {
-        self.state.load(Ordering::Acquire) & CLOSED != 0
-    }
-
     pub fn active(&self) -> u32 {
         self.state.load(Ordering::Acquire) & !CLOSED
     }
@@ -160,7 +156,6 @@ mod tests {
         g.close();
         assert!(g.try_lease().is_none());
         g.reopen();
-        assert!(!g.is_closed());
         let l = g.try_lease();
         assert!(l.is_some());
         assert_eq!(g.active(), 1);
@@ -177,6 +172,5 @@ mod tests {
         for _ in 0..3 {
             assert!(g.try_lease().is_none());
         }
-        assert!(g.is_closed());
     }
 }

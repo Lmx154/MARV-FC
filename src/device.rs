@@ -28,8 +28,6 @@ const NOTICE_DEPTH: usize = 4;
 #[derive(Clone, Copy, PartialEq, Eq, defmt::Format)]
 pub enum Source {
     Hardware,
-    #[allow(dead_code, reason = "the hardware-in-the-loop source is not constructed by the firmware yet")]
-    Hil,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -415,7 +413,6 @@ impl Device {
             stuck: self.stuck.load(Ordering::Relaxed),
             samples: status.samples,
             last_sample_age_ms: status.last_sample_us.map(|t| ms(now_us.saturating_sub(t))),
-            hil: false,
             self_test,
             time_boot_ms: ms(now_us),
         })

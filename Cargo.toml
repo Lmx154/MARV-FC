@@ -61,7 +61,6 @@ defmt = "1.0.1"
 defmt-rtt = "1.0.0"
 cortex-m = { version = "0.7", features = ["inline-asm"] }
 cortex-m-rt = "0.7"
-critical-section = "1.1"
 embassy-sync = "0.8.0"
 embassy-usb = { version = "0.6.0", default-features = false, features = ["defmt"] }
 embedded-io-async = "0.7"
@@ -78,7 +77,6 @@ block-device-adapters = { git = "https://github.com/MabezDev/embedded-fatfs", re
 # The lock-free waker static behind the SD bus's `DMA_IRQ_1` handler (pio-sdmmc `DmaWaker`).
 atomic-waker = "1.1"
 panic-probe = { version = "1.0.0", features = ["print-defmt"] }
-semihosting = "0.1"
 
 [features]
 # NEGATIVE CONTROL: core 1 is started but its liveness task is not spawned, so PONG never follows PING.

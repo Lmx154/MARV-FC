@@ -355,7 +355,6 @@ mod tests {
                 assert_eq!(d.max, ParamValue::I32(max), "{}", d.name);
                 assert_eq!(d.apply, Apply::Live, "{}", d.name);
                 assert_eq!(d.calibration, calibration, "{}", d.name);
-                assert!(!d.read_only);
             }
         }
         for (name, default) in [
@@ -371,7 +370,7 @@ mod tests {
             assert_eq!(d.min, ParamValue::I32(1));
             assert_eq!(d.max, ParamValue::I32(8));
             assert_eq!(d.apply, Apply::Live);
-            assert!(!d.calibration && !d.read_only);
+            assert!(!d.calibration);
         }
         assert!(it.next().is_none());
         assert!("RCMAP_THROTTLE".len() <= 16);

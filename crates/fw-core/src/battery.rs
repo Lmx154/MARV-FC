@@ -230,18 +230,6 @@ impl Monitor {
         self.level
     }
 
-    pub fn warning_reached(&self) -> bool {
-        self.level >= Level::Low
-    }
-
-    pub fn critical_reached(&self) -> bool {
-        self.level == Level::Critical
-    }
-
-    pub fn voltage_valid(&self) -> bool {
-        self.fresh
-    }
-
     pub fn known_not_critical(&self) -> bool {
         self.setup == Setup::On && self.fresh && self.level != Level::Critical
     }
@@ -335,11 +323,11 @@ mod tests {
         let (t, first) = run(&mut m, &DEFAULT, t, 20, 16.0, true);
         assert_eq!(first, None);
         assert_eq!(m.level(), Level::Critical);
-        assert!(m.critical_reached() && m.warning_reached() && !m.known_not_critical());
+        assert!(!m.known_not_critical());
         let u = m.step(&DEFAULT, t, false, Some(Sample { pack_v: 16.0, t_ms: t }));
         assert_eq!(u.level, Level::None);
         assert_eq!(u.cell, 0);
-        assert!(!m.warning_reached() && m.known_not_critical());
+        assert!(m.known_not_critical());
         let (_, first) = run(&mut m, &DEFAULT, t + 100, 30, 12.0, false);
         assert_eq!(first, None);
         assert_eq!(m.level(), Level::None);
@@ -411,7 +399,7 @@ mod tests {
         let last = t - 100;
         let mut notices = 0;
         let mut u = m.step(&DEFAULT, t, true, Some(Sample { pack_v: 14.3, t_ms: last }));
-        assert!(u.notices.is_empty() && m.voltage_valid());
+        assert!(u.notices.is_empty() && m.fresh);
         let mut now = t;
         while now < t + 10_000 {
             now += 100;
@@ -419,14 +407,14 @@ mod tests {
             notices += u32::from(u.notices.contains(Notices::NO_DATA));
         }
         assert_eq!(notices, 1);
-        assert!(!m.voltage_valid() && !m.known_not_critical());
+        assert!(!m.fresh && !m.known_not_critical());
         assert_eq!(m.level(), Level::None);
         let (_, first) = run(&mut m, &DEFAULT, now + 100, 12, 14.3, true);
         assert_eq!(first.map(|f| f.1 - (now + 100)), Some(10_100));
         for s in [None, Some(Sample { pack_v: 0.0, t_ms: now }), Some(Sample { pack_v: f32::NAN, t_ms: now })] {
             let mut m = Monitor::new();
             let u = m.step(&DEFAULT, 1_000, true, s);
-            assert!(!m.voltage_valid());
+            assert!(!m.fresh);
             assert_eq!(u.pack_v, 0.0);
         }
         let mut m = Monitor::new();
@@ -490,12 +478,12 @@ mod tests {
         let mut m = Monitor::new();
         let sample = Some(Sample { pack_v: 14.0, t_ms: 1_000 });
         m.step(&DEFAULT, 1_000 + STALE_MS, false, sample);
-        assert!(m.voltage_valid());
+        assert!(m.fresh);
         let u = m.step(&DEFAULT, 1_000 + STALE_MS + 1, false, sample);
-        assert!(!m.voltage_valid() && u.pack_v == 0.0);
+        assert!(!m.fresh && u.pack_v == 0.0);
         for volts in [-1.0, 0.0, f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
             m.step(&DEFAULT, 1_000, false, Some(Sample { pack_v: volts, t_ms: 1_000 }));
-            assert!(!m.voltage_valid(), "{volts}");
+            assert!(!m.fresh, "{volts}");
         }
     }
 
@@ -508,7 +496,7 @@ mod tests {
         ] {
             let mut m = Monitor::new();
             m.step(&cfg, 0, true, Some(Sample { pack_v: 16.0, t_ms: 0 }));
-            assert!(m.voltage_valid() && !m.known_not_critical());
+            assert!(m.fresh && !m.known_not_critical());
         }
         let mut m = Monitor::new();
         m.step(&DEFAULT, 0, true, Some(Sample { pack_v: 16.0, t_ms: 0 }));
@@ -528,19 +516,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn the_facts_for_other_code() {
-        let mut m = Monitor::new();
-        assert!(!m.voltage_valid() && !m.known_not_critical() && !m.warning_reached() && !m.critical_reached());
-        m.step(&DEFAULT, 0, false, Some(Sample { pack_v: 16.0, t_ms: 0 }));
-        assert!(m.voltage_valid() && m.known_not_critical());
-        run(&mut m, &DEFAULT, 100, 20, 14.3, true);
-        assert!(m.warning_reached() && !m.critical_reached() && m.known_not_critical());
-        run(&mut m, &DEFAULT, 20_100, 20, 13.0, true);
-        assert!(m.warning_reached() && m.critical_reached() && !m.known_not_critical());
-        assert!(m.voltage_valid());
     }
 
     #[test]

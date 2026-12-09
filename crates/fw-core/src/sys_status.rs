@@ -10,8 +10,6 @@ pub const AGE_NEVER: u16 = u16::MAX;
 
 pub const AGE_MAX: u16 = u16::MAX - 1;
 
-pub const FLAG_HIL: u8 = 1;
-
 pub const FLAG_SELF_TEST: u8 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -108,7 +106,6 @@ pub struct StatusInput {
     pub stuck: bool,
     pub samples: u32,
     pub last_sample_age_ms: Option<u32>,
-    pub hil: bool,
     pub self_test: bool,
     pub time_boot_ms: u32,
 }
@@ -154,9 +151,6 @@ pub fn device_status(input: &StatusInput) -> MARV_DEVICE_STATUS_DATA {
         (input.state, input.counters.last_error)
     };
     let mut flags = 0;
-    if input.hil {
-        flags |= FLAG_HIL;
-    }
     if input.self_test {
         flags |= FLAG_SELF_TEST;
     }
@@ -498,7 +492,6 @@ mod tests {
             stuck,
             samples: 0,
             last_sample_age_ms: None,
-            hil: false,
             self_test: false,
             time_boot_ms: 0,
         }
@@ -637,15 +630,12 @@ mod tests {
 
     #[test]
     fn flags_bits() {
-        let flags = |hil: bool, self_test: bool| {
+        let flags = |self_test: bool| {
             let mut i = input(State::Ok, Counters::default(), false);
-            i.hil = hil;
             i.self_test = self_test;
             device_status(&i).flags
         };
-        assert_eq!(flags(false, false), 0);
-        assert_eq!(flags(true, false), 1);
-        assert_eq!(flags(false, true), 2);
-        assert_eq!(flags(true, true), 3);
+        assert_eq!(flags(false), 0);
+        assert_eq!(flags(true), 2);
     }
 }

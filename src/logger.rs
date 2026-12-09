@@ -389,7 +389,6 @@ fn row_message(
         stuck,
         samples: status.samples,
         last_sample_age_ms: None,
-        hil: false,
         self_test: false,
         time_boot_ms: 0,
     })

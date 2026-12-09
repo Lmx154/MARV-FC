@@ -168,7 +168,7 @@ mod tests {
             assert_eq!(def.name, name);
             assert_eq!((def.default, def.min, def.max), (default, min, max), "{name}");
             assert_eq!((def.device, def.apply), (DEVICE, Apply::Live), "{name}");
-            assert!(!def.calibration && !def.read_only && name.len() <= 16);
+            assert!(!def.calibration && name.len() <= 16);
             let i = u16::try_from(FS_AT + k).unwrap();
             assert_eq!(p.set(i, min), Ok(min));
             assert_eq!(p.set(i, max), Ok(max));

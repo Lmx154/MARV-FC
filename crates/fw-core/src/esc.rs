@@ -299,7 +299,6 @@ pub fn device_status(status: &EscStatus, now_us: u64) -> MARV_DEVICE_STATUS_DATA
         stuck: v.last_error == ErrorKind::Stuck,
         samples: sum(|l| l.good),
         last_sample_age_ms: newest.map(|t| ms(now_us.saturating_sub(t))),
-        hil: false,
         self_test: false,
         time_boot_ms: ms(now_us),
     })

@@ -320,10 +320,6 @@ pub struct MagFit {
     pub radius_ut: [f32; 3],
 }
 
-pub fn mag_raw_ut(published_ut: [f32; 3], offsets_ut: [f32; 3]) -> [f32; 3] {
-    add(published_ut, offsets_ut)
-}
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum MagOutcome {
     Running,
@@ -908,7 +904,7 @@ mod tests {
         let run = |off: [f32; 3]| {
             mag_run(|i| {
                 let raw = sphere(i, 3_000, 50.0, CENTRE);
-                mag_raw_ut(sub(raw, off), off)
+                add(sub(raw, off), off)
             })
         };
         let (MagOutcome::Done(none), MagOutcome::Done(some)) =

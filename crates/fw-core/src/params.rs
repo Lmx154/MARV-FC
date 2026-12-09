@@ -21,7 +21,6 @@ pub struct ParamDef {
     pub default: ParamValue,
     pub min: ParamValue,
     pub max: ParamValue,
-    pub read_only: bool,
     pub calibration: bool,
     pub apply: Apply,
 }
@@ -41,7 +40,6 @@ impl ParamDef {
             default: ParamValue::I32(default),
             min: ParamValue::I32(min),
             max: ParamValue::I32(max),
-            read_only: false,
             calibration: false,
             apply,
         }
@@ -61,15 +59,9 @@ impl ParamDef {
             default: ParamValue::F32(default_any),
             min: ParamValue::F32(min_any),
             max: ParamValue::F32(max_any),
-            read_only: false,
             calibration: false,
             apply,
         }
-    }
-
-    pub const fn with_read_only(mut self) -> Self {
-        self.read_only = true;
-        self
     }
 
     pub const fn with_calibration(mut self) -> Self {
@@ -99,7 +91,6 @@ pub struct TableError {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NoticeKind {
-    ReadOnly,
     WrongType,
     OutOfRange,
     Rejected(&'static str),
@@ -109,7 +100,6 @@ pub enum NoticeKind {
 impl NoticeKind {
     pub const fn text(self) -> &'static str {
         match self {
-            Self::ReadOnly => "read only",
             Self::WrongType => "wrong type",
             Self::OutOfRange => "out of range",
             Self::Rejected(reason) => reason,
@@ -330,7 +320,6 @@ impl<const N: usize> Params<N> {
         match in_range(def, value) {
             None => Err(LoadError::WrongType),
             Some(false) => Err(LoadError::OutOfRange),
-            Some(true) if def.read_only => Ok(false),
             Some(true) => {
                 *slot = value;
                 Ok(true)
@@ -413,9 +402,6 @@ impl<const N: usize> ParamStore for Params<N> {
         let (Some(def), Some(current)) = (defs.get(index), self.values.get(index).copied()) else {
             return Err(ParamError::NotFound);
         };
-        if def.read_only {
-            return Err(self.refuse(index, NoticeKind::ReadOnly, ParamError::Rejected));
-        }
         match in_range(def, v) {
             None => return Err(self.refuse(index, NoticeKind::WrongType, ParamError::WrongType)),
             Some(false) => {
@@ -474,7 +460,6 @@ mod tests {
     const TABLE: &[ParamDef] = &[
         ParamDef::i32("SYS_BAUD", 0, 115_200, 9_600, 921_600, Apply::Reboot),
         ParamDef::i32("SYS_ID", 0, 1, 1, 250, Apply::Live),
-        ParamDef::i32("SYS_VER", 0, 7, 0, 100, Apply::Live).with_read_only(),
         ParamDef::i32("IMU1_ODR", 1, 1000, 100, 8000, Apply::Configure),
         ParamDef::i32("IMU1_LPF", 1, 200, 0, 4000, Apply::Configure),
         ParamDef::f32("IMU1_GYR_OFFX", 1, 0.0, -1.0, 1.0, Apply::Live).with_calibration(),
@@ -487,15 +472,14 @@ mod tests {
 
     const BAUD: u16 = 0;
     const ID: u16 = 1;
-    const VER: u16 = 2;
-    const ODR1: u16 = 3;
-    const LPF1: u16 = 4;
-    const OFFX: u16 = 5;
-    const OFFY: u16 = 6;
-    const ODR2: u16 = 7;
-    const RANGE2: u16 = 8;
-    const ACC2: u16 = 9;
-    const MODE1: u16 = 10;
+    const ODR1: u16 = 2;
+    const LPF1: u16 = 3;
+    const OFFX: u16 = 4;
+    const OFFY: u16 = 5;
+    const ODR2: u16 = 6;
+    const RANGE2: u16 = 7;
+    const ACC2: u16 = 8;
+    const MODE1: u16 = 9;
 
     fn v_imu1(c: &Candidate<'_>) -> Result<(), &'static str> {
         match (c.i32("IMU1_ODR"), c.i32("IMU1_LPF")) {
@@ -527,13 +511,13 @@ mod tests {
     #[test]
     fn valid_table_constructs() {
         let p = store();
-        assert_eq!(p.count(), 11);
-        assert_eq!(p.name(3), Some(name("IMU1_ODR")));
+        assert_eq!(p.count(), 10);
+        assert_eq!(p.name(2), Some(name("IMU1_ODR")));
         assert_eq!(p.get(0), Some(ParamValue::I32(115_200)));
         assert_eq!(p.find(&name("IMU2_RANGE")), Some(RANGE2));
         assert_eq!(p.find(&name("NOPE")), None);
-        assert_eq!(p.name(11), None);
-        assert_eq!(p.get(11), None);
+        assert_eq!(p.name(10), None);
+        assert_eq!(p.get(10), None);
         assert!(!p.dirty());
     }
 
@@ -578,7 +562,6 @@ mod tests {
             default: ParamValue::I32(0),
             min: ParamValue::F32(0.0),
             max: ParamValue::I32(1),
-            read_only: false,
             calibration: false,
             apply: Apply::Live,
         }];
@@ -713,13 +696,6 @@ mod tests {
         use NoticeKind as K;
         refused(
             &mut p,
-            VER,
-            ParamValue::I32(8),
-            ParamError::Rejected,
-            K::ReadOnly,
-        );
-        refused(
-            &mut p,
             ODR1,
             ParamValue::F32(1000.0),
             ParamError::WrongType,
@@ -803,7 +779,7 @@ mod tests {
     #[test]
     fn set_unknown_index() {
         let mut p = store();
-        assert_eq!(p.set(11, ParamValue::I32(1)), Err(ParamError::NotFound));
+        assert_eq!(p.set(10, ParamValue::I32(1)), Err(ParamError::NotFound));
         assert_eq!(
             p.set(u16::MAX, ParamValue::I32(1)),
             Err(ParamError::NotFound)
@@ -951,7 +927,6 @@ mod tests {
 
     #[test]
     fn notice_texts() {
-        assert_eq!(NoticeKind::ReadOnly.text(), "read only");
         assert_eq!(NoticeKind::WrongType.text(), "wrong type");
         assert_eq!(NoticeKind::OutOfRange.text(), "out of range");
         assert_eq!(NoticeKind::Rejected("why").text(), "why");
@@ -1059,8 +1034,6 @@ mod tests {
             p.load(&name("IMU1_GYR_OFFX"), ParamValue::F32(f32::NAN)),
             Err(LoadError::OutOfRange)
         );
-        assert_eq!(p.load(&name("SYS_VER"), ParamValue::I32(9)), Ok(false));
-        assert_eq!(p.get(VER), Some(ParamValue::I32(7)));
         assert_eq!(p.non_default().count(), 0);
         assert_quiet(&mut p);
         assert_eq!(p.take_notice(), None);
@@ -1234,12 +1207,12 @@ mod tests {
             for _ in 0..10_000 {
                 match r.below(10) {
                     0..=5 => {
-                        let i = r.below(13) as u16;
+                        let i = r.below(12) as u16;
                         let v = random_value(&mut r, TABLE.get(usize::from(i)));
                         let _ = p.set(i, v);
                     }
                     6 | 7 => {
-                        let i = r.below(12) as usize;
+                        let i = r.below(11) as usize;
                         let v = random_value(&mut r, TABLE.get(i));
                         let n = name(TABLE.get(i).map_or("NOPE", |d| d.name));
                         let _ = p.load(&n, v);
@@ -1262,7 +1235,6 @@ mod tests {
                     }
                 }
                 check_invariants(&p);
-                assert_eq!(p.get(VER), Some(ParamValue::I32(7)));
             }
         }
     }
