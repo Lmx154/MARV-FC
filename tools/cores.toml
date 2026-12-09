@@ -34,6 +34,15 @@ handlers = ["^__rustc::rust_begin_unwind$"]
 "^defmt::export::acquire_(and_header|header_and_release)$" = 4
 "^embedded_hal_bus::spi::no_delay_panic$" = 1
 
+[hil]
+remove_interrupts = ["PIO2_IRQ_0"]
+remove_critical_section_callers = [
+    "^marv_v2_firmware::esc::driver$",
+    "^<dshot::pio_dshot::PioDshot<embassy_rp::peripherals::PIO2> as core::ops::drop::Drop>::drop$",
+]
+forbidden_symbols = ["dshot::pio_dshot", "dshot::program", "embassy_rp::pio::.*PIO2"]
+code_symbol = "marv_v2_firmware::hil::"
+
 [core0]
 interrupts = ["TIMER0_IRQ_0", "DMA_IRQ_1", "USBCTRL_IRQ", "PIO0_IRQ_0", "PIO1_IRQ_0", "UART0_IRQ", "UART1_IRQ", "ADC_IRQ_FIFO", "I2C0_IRQ", "I2C1_IRQ", "SWI_IRQ_0", "SWI_IRQ_1"]
 shared = ["IO_IRQ_BANK0", "SIO_IRQ_FIFO"]

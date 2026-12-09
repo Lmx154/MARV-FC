@@ -42,6 +42,10 @@ Every gate that needs no hardware, stopping at the first failing step:
                   this one, the simulator suite was not run` and goes on, and the last line says the suite was SKIPPED.
                   To refresh the table, from the MARV-sim root run the two commands above and write the suite's stdout to
                   tools/sim-table.txt; the table is the owner's to change, like a budget
+  9. hil          full run only, last: cargo clippy --release --bin marv-v2-firmware --features hil -- -D warnings; then
+                  cargo build --release --features hil and tools/gates.sh on that ELF with the feature hil, which makes
+                  tools/arch.sh give tools/check-ram-code.py --hil (tools/cores.toml [hil]: no DShot driver, no PIO2_IRQ_0 on
+                  core 1, a HIL symbol present); the release ELF is built again without features after it
 fast: only steps 0 to 3 and 5 (no test, no ELF, no gate), not with --negative, and its last line says so.
 res: only steps 6 and 7, step 7 tools/res.sh (stack fit, SRAM budget); arch: only steps 5 to 7, step 7 tools/arch.sh
 (check-ram-code with its timer-queue, interrupt-ownership, logging, critical-section and panic-path checks, place --check, the S4
@@ -62,6 +66,7 @@ interrupt-save gate).
                      exits 1 with an interrupts FAIL line naming it
   arch, each feature built alone:
   ram-negative, rodata-negative, psram-negative  tools/check-ram-code.py exits 1
+  hil-motor-negative                             tools/check-ram-code.py --hil exits 1 with an interrupts FAIL line naming PIO2_IRQ_0
   save-irq-negative                              tools/stack-chain.py --gate-arch exits nonzero naming S4 and settings::save
   full run only, no build:
   comments           tools/comments.py --file on a temporary file of a line, a block, an outer and an inner doc comment, the doc
@@ -308,7 +313,7 @@ if [ "$negative" -eq 1 ] && [ "$selector" != res ]; then
     cmp -s tools/cores.toml "$work/cores-undeclared.toml" && fail "negative interrupt-undeclared: $irq not removed from the copy"
     negative_arch interrupt-undeclared "^FAIL check-ram-code interrupts: $irq | .* | installed and declared nowhere" \
         "interrupts FAIL line naming $irq" --cores "$work/cores-undeclared.toml"
-    for feature in ram-negative rodata-negative psram-negative save-irq-negative; do
+    for feature in ram-negative rodata-negative psram-negative save-irq-negative hil-motor-negative; do
         echo "== negative control: $feature"
         dirty=1
         build "$feature" || fail "negative build $feature"
@@ -320,6 +325,14 @@ if [ "$negative" -eq 1 ] && [ "$selector" != res ]; then
             grep '^FAIL ' "$work/check-$feature.log"
             echo "negative $feature: stack-chain.py --gate-arch exit $status (nonzero required), names S4 and settings::save: $([ "$named" -eq 0 ] && echo yes || echo no)"
             { [ "$status" -ne 0 ] && [ "$named" -eq 0 ]; } || fail "negative control $feature passed its tool"
+        elif [ "$feature" = hil-motor-negative ]; then
+            python3 tools/check-ram-code.py "$elf" --hil >"$work/check-$feature.log" 2>&1
+            status=$?
+            grep -q '^FAIL check-ram-code interrupts: PIO2_IRQ_0 | ' "$work/check-$feature.log"
+            named=$?
+            grep '^FAIL ' "$work/check-$feature.log"
+            echo "negative $feature: check-ram-code.py --hil exit $status (1 required), interrupts FAIL line naming PIO2_IRQ_0: $([ "$named" -eq 0 ] && echo yes || echo no)"
+            { [ "$status" -eq 1 ] && [ "$named" -eq 0 ]; } || fail "negative control $feature did not fail its tool"
         else
             python3 tools/check-ram-code.py "$elf" >"$work/check-$feature.log" 2>&1
             status=$?
@@ -452,6 +465,13 @@ if [ "$negative" -eq 1 ] && [ -z "$selector" ]; then
     echo "negative lint-contracts: clippy on examples/lint_negative.rs exit $status (101 required), names allow_attributes_without_reason, disallowed_methods and disallowed_macros: $([ "$named" -eq 0 ] && echo yes || echo no); the #[expect] on a function that clippy does not honour for a defmt macro: $ignored unfulfilled (1 required)"
     { [ "$status" -eq 101 ] && [ "$named" -eq 0 ]; } || fail "negative control lint-contracts passed clippy"
     [ "$ignored" -eq 1 ] || fail "negative control lint-contracts: clippy now honours #[expect(clippy::disallowed_macros)] on a function for a defmt macro, so defmt::panic! and defmt::unwrap! can be banned in clippy.toml with an #[expect] at each use"
+fi
+if [ -z "$selector" ]; then
+    echo "== step 9: hil"
+    cargo clippy --release --bin "$bin" --features hil -- -D warnings || fail "hil: firmware-clippy"
+    dirty=1
+    build hil || fail "hil: build"
+    tools/gates.sh "$elf" "$work/check-hil.log" hil || fail "hil: gates"
 fi
 restore_default || fail "restore build"
 if [ -z "$selector" ] && [ "$sim_ran" -eq 0 ]; then

@@ -275,7 +275,10 @@ impl DeviceAdapter for Bmm350Adapter {
     fn to_flight(&mut self, sample: &Sample) {
         if let (Reading::Mag { reading: r, .. }, Some(w)) = (sample.reading, &mut self.flight) {
             w.write(MagSample {
+                #[cfg(not(feature = "hil"))]
                 expected: self.expected,
+                #[cfg(feature = "hil")]
+                expected: crate::hil::mag_expected(self.expected),
                 ..r.sample(sample.t_us, sample.seq)
             });
         }

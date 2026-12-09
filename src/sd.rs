@@ -1702,9 +1702,16 @@ fn register_checks() {
     let irq0 = interrupt::DMA_IRQ_0.is_enabled();
     let irq1 = interrupt::DMA_IRQ_1.is_enabled();
     let core1 = crate::CORE1_DMA_IRQ1.load(Ordering::Acquire);
+    #[cfg(not(feature = "hil"))]
     crate::check(
         inte[0] == FLIGHT_CHANNELS,
         "SD: INTE0 = exactly the flight core's channels (0-3 and 5), INTE0",
+        inte[0],
+    );
+    #[cfg(feature = "hil")]
+    crate::check(
+        inte[0] == FLIGHT_CHANNELS & !(1 << 5),
+        "SD: INTE0 = exactly the flight core's channels (0-3, no DShot channel 5 in HIL), INTE0",
         inte[0],
     );
     crate::check(inte[1] == BIT, "SD: INTE1 = 1 << 4, INTE1", inte[1]);

@@ -27,6 +27,8 @@ pub mod extring;
 pub mod flight_cmd;
 pub mod handshake;
 pub mod health;
+#[cfg(any(test, feature = "hil"))]
+pub mod hil;
 pub mod i2c;
 pub mod lease;
 pub mod led;

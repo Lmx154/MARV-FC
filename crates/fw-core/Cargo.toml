@@ -15,6 +15,11 @@ atomic-waker = "1.1.2"
 # `cargo update -p mavlink-device`.
 mavlink-device = { git = "https://github.com/Lmx154/mavlink-device.git", rev = "d1ac8e615c40e172be5dcb2087eb6edffea0a777" }
 
+[features]
+# The HIL frame codec and substitution policy (`hil`): off in the default board image, so that image is built from the
+# same source; on in the firmware's hil build and for the simulator. The host tests build it always.
+hil = []
+
 [lints]
 workspace = true
 

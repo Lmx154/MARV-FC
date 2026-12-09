@@ -103,6 +103,8 @@ fn guarded(flash: &mut Chip, op: Op<'_>) -> Result<(), &'static str> {
             offset.saturating_add(u32::try_from(bytes.len()).unwrap_or(u32::MAX)),
         ),
     };
+    #[cfg(feature = "hil")]
+    crate::hil::no_flash(what)?;
     if from < REGION_START || to > REGION_END || from >= to {
         defmt::error!(
             "[FAIL] settings: {=str} of {=u32:#x}..{=u32:#x} refused, outside the settings region {=u32:#x}..{=u32:#x}",

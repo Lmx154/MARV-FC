@@ -1,7 +1,10 @@
 use core::sync::atomic::{AtomicU32, Ordering};
 use embassy_rp::peripherals::{DMA_CH5, PIN_36, PIN_37, PIN_38, PIN_39, PIO2};
+#[cfg(any(not(feature = "hil"), feature = "hil-motor-negative"))]
 use embassy_rp::pio::{self, Pio};
-use embassy_rp::{Peri, bind_interrupts, dma};
+use embassy_rp::Peri;
+#[cfg(any(not(feature = "hil"), feature = "hil-motor-negative"))]
+use embassy_rp::{bind_interrupts, dma};
 use embassy_time::Instant;
 use embedded_hal_async::delay::DelayNs;
 use fw_core::health::ErrorKind;
@@ -14,6 +17,7 @@ use mavlink_device::marv::{MARV_DEVICE_STATUS_DATA, MarvDevice};
 
 use crate::imu1::SpinDelay;
 
+#[cfg(any(not(feature = "hil"), feature = "hil-motor-negative"))]
 bind_interrupts!(pub struct Irqs {
     PIO2_IRQ_0 => pio::InterruptHandler<PIO2>;
 });
@@ -46,6 +50,10 @@ const _: () = assert!(
         && fw_core::esc::TEST_CAP <= dshot::Throttle::MAX_LEVEL
 );
 
+#[cfg_attr(
+    all(feature = "hil", not(feature = "hil-motor-negative")),
+    expect(dead_code, reason = "in HIL the Wire owns the ESC parts so that nothing else can drive the motor lines, and never touches them")
+)]
 pub struct Parts {
     pub pio: Peri<'static, PIO2>,
     pub pin36: Peri<'static, PIN_36>,
@@ -56,8 +64,12 @@ pub struct Parts {
     pub clk_sys_hz: u32,
 }
 
+#[cfg(any(not(feature = "hil"), feature = "hil-motor-negative"))]
 pub type Driver = dshot::PioDshot<'static, PIO2>;
+#[cfg(all(feature = "hil", not(feature = "hil-motor-negative")))]
+pub type Driver = crate::hil::Wire;
 
+#[cfg(any(not(feature = "hil"), feature = "hil-motor-negative"))]
 pub fn driver(p: Parts) -> Option<Driver> {
     let Pio {
         mut common, sm0, ..

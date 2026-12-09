@@ -22,6 +22,8 @@ mod esc;
 mod flight;
 mod flight_latency;
 mod gnss;
+#[cfg(feature = "hil")]
+mod hil;
 mod i2cbus;
 mod imu1;
 mod imu2;
@@ -222,7 +224,10 @@ fn core1_main(
     let (imu1_period_us, imu2_period_us) = (imu1_parts.setup.period_us, imu2_parts.setup.period_us);
     let imu1 = imu1::adapter(imu1_parts);
     let imu2 = imu2::adapter(imu2_parts);
+    #[cfg(any(not(feature = "hil"), feature = "hil-motor-negative"))]
     let esc_driver = esc::driver(esc_parts);
+    #[cfg(all(feature = "hil", not(feature = "hil-motor-negative")))]
+    let esc_driver = hil::Wire::new(esc_parts);
     let pio2_irq0 = if esc_driver.is_some() {
         1 + u8::from(interrupt::PIO2_IRQ_0.is_enabled())
     } else {
@@ -951,6 +956,12 @@ async fn supervise() -> ! {
             text(MavSeverity::MAV_SEVERITY_INFO, "flight core answering");
         }
 
+        #[cfg(feature = "hil")]
+        if tick.is_multiple_of(100) {
+            hil::motor_path_idle();
+        }
+        #[cfg(feature = "hil")]
+        hil::watch();
         if tick.is_multiple_of(10) {
             battery.tick(now.as_micros());
             flight::refusal_texts(&mut refusal_seen);
@@ -991,6 +1002,8 @@ async fn supervise() -> ! {
             devices.stat(now);
             rc::stat(now);
             esc::stat(now);
+            #[cfg(feature = "hil")]
+            hil::stat();
             flight::stat();
             flight::hover_retry();
             calibration::stat();
@@ -1198,10 +1211,14 @@ async fn main(spawner: Spawner) {
         STATE.init(usb_cdc::State::new()),
         usb_cdc::Config::new(),
     );
+    #[cfg(feature = "hil")]
+    let hil_cdc = hil::cdc(&mut builder);
     let (tx, rx, link) = cdc.split();
     let device = builder.build();
     spawner.spawn(defmt::unwrap!(usb_device(device)));
     spawner.spawn(defmt::unwrap!(usb_link(tx, rx, link)));
+    #[cfg(feature = "hil")]
+    hil::spawn(spawner, hil_cdc);
     spawner.spawn(defmt::unwrap!(supervisor()));
     spawner.spawn(defmt::unwrap!(actions::flash_saver()));
     spawner.spawn(defmt::unwrap!(beat0()));
@@ -1274,9 +1291,16 @@ async fn startup_checks() {
         u32::from(dma0_on),
     );
     let pio2_1 = CORE1_PIO2_IRQ0.load(Ordering::Acquire);
+    #[cfg(not(feature = "hil"))]
     check(
         pio2_1 == 2,
         "PIO2_IRQ_0 enabled on core 1 after the ESC driver was built there (0 not read, 1 off, 2 on, 3 driver refused its parts)",
+        u32::from(pio2_1),
+    );
+    #[cfg(feature = "hil")]
+    check(
+        pio2_1 == 1,
+        "PIO2_IRQ_0 not enabled on core 1, HIL builds no ESC driver (0 not read, 1 off, 2 on, 3 driver refused its parts)",
         u32::from(pio2_1),
     );
     let pio2_0 = interrupt::PIO2_IRQ_0.is_enabled();
@@ -1285,6 +1309,8 @@ async fn startup_checks() {
         "PIO2_IRQ_0 not enabled on core 0, enabled",
         u32::from(pio2_0),
     );
+    #[cfg(feature = "hil")]
+    hil::boot_check();
     #[cfg(not(feature = "no-fbeat"))]
     {
         Timer::after(Duration::from_millis(500)).await;

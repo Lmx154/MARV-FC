@@ -8,7 +8,10 @@ cd "$(dirname "$0")/.." || exit 1
 ram_out="$(mktemp)"
 ratchet=()
 [ -z "$features" ] && ratchet=(--panic-ratchet)
-python3 tools/check-ram-code.py "$elf" "${ratchet[@]}" | tee -a "$log" "$ram_out"
+hil=()
+[[ " ${features//,/ } " == *" hil "* ]] && hil=(--hil)
+[[ " ${features//,/ } " == *" hil-motor-negative "* ]] && hil=(--hil)
+python3 tools/check-ram-code.py "$elf" "${ratchet[@]}" "${hil[@]}" | tee -a "$log" "$ram_out"
 check=${PIPESTATUS[0]}
 want=0
 [[ " ${features//,/ } " == *" ram-negative "* ]] && want=1

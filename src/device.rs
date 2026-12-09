@@ -773,6 +773,8 @@ async fn read<A: DeviceAdapter>(
     let t_us = Instant::now().as_micros();
     match adapter.acquire().await {
         Ok(reading) => {
+            #[cfg(feature = "hil")]
+            let reading = crate::hil::slow(reading, t_us);
             if let Some(last) = status.last_sample_us {
                 status.max_gap_us = status.max_gap_us.max(t_us.saturating_sub(last));
             }

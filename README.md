@@ -32,8 +32,8 @@ tools/check.sh --negative
 tools/check.sh --help
 ```
 
-`fast` takes about 15 s and runs no test, builds no ELF and applies no gate. `--negative` is the whole check and takes
-about 3 minutes, 77 s of it the host tests (both measured 2026-12-07 on 16 cores with a warm build folder).
+`fast` takes about 15 s and runs no test, builds no ELF and applies no gate. `--negative` is the whole check, the HIL
+build included, and takes about 3 minutes 10 s (both measured 2026-12-09 on 16 cores with a warm build folder).
 
 ## Licence
 

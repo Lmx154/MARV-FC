@@ -3,7 +3,7 @@
 `core1_main` starts, the flight core makes no XIP access. Checked from core 1's entry, embassy-rp's `core1_startup`
 (it runs `spawn_core1`'s closure, which calls `core1_main`), so the code before `core1_main` is held to it too.
 
-Usage: tools/check-ram-code.py <elf> [--by-archive [--map <map>]] [--entry-task REGEX] [--cores FILE] [--panic-ratchet]
+Usage: tools/check-ram-code.py <elf> [--by-archive [--map <map>]] [--entry-task REGEX] [--cores FILE] [--hil] [--panic-ratchet]
 
 A static may-reach closure over the linked Thumb ELF, from the flight core's roots:
   roots      tools/cores.toml [core1]: `entry` (core1_startup), each of `interrupts`, and each of `optional` (the park
@@ -19,6 +19,9 @@ The same check, with no terminals, over two more closures:
              so nothing it reaches may be in the window, a panic included ("FAIL: XIP-off closure").
   data roots from the statics core 0 hands to core 1 by pointer (DATA_ROOTS, shared with
              tools/mem-ledger.py): they and what their contents reach must not be in the window.
+--hil applies tools/cores.toml [hil] (the build of the feature hil has no DShot driver: PIO2_IRQ_0 is no core 1 interrupt and
+the DShot critical-section callers are gone, so a vector for PIO2_IRQ_0 fails the ownership check) and fails on any symbol
+matching [hil] forbidden_symbols, or on no symbol of [hil] code_symbol; without --hil a symbol of code_symbol fails.
 --by-archive also prints, per archive of the link map (default <elf>.map, written by build.rs),
 the functions, code bytes and data bytes of the core-1 closure and of the XIP-off closure.
 A constant in the window but beyond the end of the flash image (a register value such as
@@ -48,6 +51,7 @@ XIP_LO, XIP_HI = 0x1000_0000, 0x2000_0000
 CORES_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cores.toml")
 if __name__ == "__main__" and "--cores" in sys.argv[1:-1]:
     CORES_PATH = sys.argv[sys.argv.index("--cores") + 1]
+HIL = __name__ == "__main__" and "--hil" in sys.argv[1:]
 CORES_SHOWN = os.path.relpath(CORES_PATH, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if CORES_SHOWN.startswith(".."):
     CORES_SHOWN = os.path.abspath(CORES_PATH)
@@ -90,6 +94,24 @@ try:
     if not isinstance(_pt["callers"], dict) or not all(
             isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in _pt["callers"].values()):
         raise TypeError("[core1.panic.callers] must be a table of non-negative integers")
+    _hil = CORES["hil"]
+    if not isinstance(_hil, dict):
+        raise TypeError("[hil] must be a table")
+    for _k, _kind in (("remove_interrupts", "strs"), ("remove_critical_section_callers", "strs"),
+                      ("forbidden_symbols", "strs"), ("code_symbol", "str")):
+        _typed(_hil, "hil", _k, _kind)
+    HIL_FORBIDDEN = [re.compile(p) for p in _hil["forbidden_symbols"]]
+    HIL_CODE = re.compile(re.escape(_hil["code_symbol"]))
+    if HIL:
+        for _n in _hil["remove_interrupts"]:
+            if _n not in CORES["core1"]["interrupts"]:
+                raise TypeError(f"[hil] remove_interrupts {_n} is not in [core1] interrupts")
+        for _p in _hil["remove_critical_section_callers"]:
+            if _p not in CORES["core1"]["critical_section_callers"]:
+                raise TypeError(f"[hil] remove_critical_section_callers {_p} is not in [core1] critical_section_callers")
+        CORES["core1"]["interrupts"] = [n for n in CORES["core1"]["interrupts"] if n not in _hil["remove_interrupts"]]
+        CORES["core1"]["critical_section_callers"] = [
+            p for p in CORES["core1"]["critical_section_callers"] if p not in _hil["remove_critical_section_callers"]]
     PANIC_HANDLERS = [re.compile(p) for p in _pt["handlers"]]
     PANIC_ENTRIES = {re.compile(k): v for k, v in _pt["callers"].items()}
     ROOTS = ([(CORES["core1"]["entry"], True)] + [("^" + re.escape(n) + "$", True) for n in CORES["core1"]["interrupts"]]
@@ -605,6 +627,34 @@ def ownership_verdict(elf, path):
     return True
 
 
+def hil_verdict(elf):
+    where = f"{CORES_SHOWN} [hil]"
+    names = [v[2] for v in elf.funcs.values()] + list(elf.onames)
+    code = sorted({n for n in names if HIL_CODE.search(n)})
+    if not HIL:
+        if code:
+            print(f"  FAIL: HIL code in a build without --hil: {len(code)} symbols")
+            for n in code[:10]:
+                print(f"FAIL check-ram-code hil: {n[:120]} | {where} code_symbol | HIL code in an ELF checked without --hil: only a build with the feature hil may carry it")
+            return True
+        print(f"  PASS: no symbol of this ELF is HIL code (/{HIL_CODE.pattern}/, {where} code_symbol)")
+        return False
+    fails = []
+    for p in HIL_FORBIDDEN:
+        hits = sorted({n for n in names if p.search(n)})
+        fails += [f"{n[:120]} | {where} forbidden_symbols /{p.pattern}/ | DShot motor output code in a HIL ELF: the HIL build must not drive the motors"
+                  for n in hits[:10]]
+    if not code:
+        fails.append(f"{HIL_CODE.pattern} | {where} code_symbol | no symbol of the ELF: --hil on a build without the feature hil")
+    if not fails:
+        print(f"  PASS: no DShot symbol (/{'|'.join(p.pattern for p in HIL_FORBIDDEN)}/) and {len(code)} HIL symbols ({where})")
+        return False
+    print(f"  FAIL: HIL no-motor invariant: {len(fails)} violations")
+    for line in fails:
+        print(f"FAIL check-ram-code hil: {line}")
+    return True
+
+
 LOG_TRANSPORT_SHARE = 0.05
 
 
@@ -761,6 +811,7 @@ def main():
     args = sys.argv[1:]
     ratchet = "--panic-ratchet" in args
     args = [a for a in args if a != "--panic-ratchet"]
+    args = [a for a in args if a != "--hil"]
     archives = "--by-archive" in args
     args = [a for a in args if a != "--by-archive"]
     map_path = None
@@ -783,7 +834,7 @@ def main():
             fail("--cores needs a file")
         del args[i : i + 2]
     if len(args) != 1:
-        fail("usage: tools/check-ram-code.py <elf> [--by-archive [--map <map>]] [--entry-task REGEX] [--cores FILE] [--panic-ratchet]")
+        fail("usage: tools/check-ram-code.py <elf> [--by-archive [--map <map>]] [--entry-task REGEX] [--cores FILE] [--hil] [--panic-ratchet]")
     path = args[0]
     elf = Elf(path)
     if entry_task:
@@ -833,6 +884,7 @@ def main():
                    "  PASS: no data root, and nothing it reaches, lies in XIP (0x10000000-0x1FFFFFFF)")
     bad |= timer_verdict(elf, parent)
     bad |= ownership_verdict(elf, path)
+    bad |= hil_verdict(elf)
     bad |= log_verdict(elf, calls, parent, terminals)
     bad |= cs_verdict(elf, calls, parent, terminals)
     bad |= panic_verdict(elf, calls, parent, terminals, ratchet)

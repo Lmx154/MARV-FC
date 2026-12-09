@@ -138,7 +138,7 @@ pub fn command(req: &CommandRequest, link: u8, now_ms: u64) -> CommandOutcome {
                     .as_ref()
                     .is_some_and(|m| m.state.spin_active(crate::now_us()))
             });
-        b.borrow_mut().admit(req, link, armed, false, now_ms)
+        b.borrow_mut().admit(req, link, armed, cfg!(feature = "hil"), now_ms)
     });
     defmt::info!(
         "[INFO] command {=u32} on link {=u8} from {=u8}/{=u8}: {=str}{=str}{=str}",

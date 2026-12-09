@@ -688,6 +688,7 @@ async fn rc_link(
         gcs_seen: SendersSeen::new(),
     };
     loop {
+        #[cfg(not(feature = "hil"))]
         let end = port
             .run(
                 &mut uart,
@@ -698,6 +699,26 @@ async fn rc_link(
                 &mut hooks,
             )
             .await;
+        #[cfg(feature = "hil")]
+        let end = {
+            let cell = RefCell::new(&mut hooks);
+            match embassy_futures::select::select(
+                port.run(
+                    &mut uart,
+                    &mut Delay,
+                    crate::now_us,
+                    &mut params,
+                    &mut radio,
+                    &mut virtual_rc::Hooked(&cell),
+                ),
+                virtual_rc::feed(&cell),
+            )
+            .await
+            {
+                embassy_futures::select::Either::First(end) => end,
+                embassy_futures::select::Either::Second(never) => match never {},
+            }
+        };
         let n = RESTARTS.fetch_add(1, Ordering::Relaxed) + 1;
         defmt::warn!(
             "[INFO] rc_link: run returned ({=str}), restart {=u32}",
@@ -765,4 +786,56 @@ pub fn stat(now: Instant) {
         TX_CRSF.load(Ordering::Relaxed),
         TX_MAV.load(Ordering::Relaxed)
     );
+}
+
+#[cfg(feature = "hil")]
+mod virtual_rc {
+    use core::cell::RefCell;
+    use core::convert::Infallible;
+
+    use mavlink_device::Incoming;
+    use rc_port::crsf_codec::MAX_FRAME_LEN;
+    use rc_port::{Hooks, Report, Source, Stats, StickReport};
+
+    use super::RcHooks;
+
+    pub(super) struct Hooked<'a, 'b>(pub(super) &'a RefCell<&'b mut RcHooks>);
+
+    impl Hooks for Hooked<'_, '_> {
+        fn report(&mut self, report: Report) {
+            if crate::hil::rc_fed() && matches!(report, Report::Sticks(_)) {
+                return;
+            }
+            self.0.borrow_mut().report(report);
+        }
+
+        fn crsf_frame(&mut self, now_us: u64, out: &mut [u8; MAX_FRAME_LEN]) -> Option<usize> {
+            self.0.borrow_mut().crsf_frame(now_us, out)
+        }
+
+        fn mavlink(&mut self, msg: Incoming<'_>) {
+            self.0.borrow_mut().mavlink(msg);
+        }
+
+        fn stats(&mut self, stats: &Stats) {
+            self.0.borrow_mut().stats(stats);
+        }
+    }
+
+    pub(super) async fn feed(hooks: &RefCell<&mut RcHooks>) -> Infallible {
+        let mut seq: u32 = 0;
+        loop {
+            let rc = crate::hil::RC.wait().await;
+            seq = seq.wrapping_add(1);
+            hooks.borrow_mut().report(Report::Sticks(StickReport {
+                channels_us: rc.channels_us,
+                source: Source::Mavlink {
+                    system_id: fw_core::rc::RECEIVER_SYSTEM_ID,
+                    component_id: fw_core::rc::RECEIVER_COMPONENT_ID,
+                },
+                at_us: crate::now_us(),
+                seq,
+            }));
+        }
+    }
 }

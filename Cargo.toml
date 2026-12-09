@@ -117,6 +117,13 @@ restart-bench = ["fw-flight/restart-bench"]
 # NEGATIVE CONTROL psram-negative: core 1's `now_us` reads the PSRAM canary, so tools/check-ram-code.py must FAIL naming it (a static check, never flashed).
 psram-negative = []
 
+# The HIL build (src/hil.rs): real devices pace the flight core and their values are replaced by a simulator's over a second
+# USB CDC-ACM function; the DShot driver is not built (no motor output) and no flash write is allowed.
+hil = ["fw-core/hil"]
+# NEGATIVE CONTROL of the HIL no-motor gate: hil with the real DShot driver kept, so tools/check-ram-code.py must FAIL naming
+# PIO2_IRQ_0 (a static check, never flashed, never in the place.py union).
+hil-motor-negative = ["hil"]
+
 [profile.release]
 debug = true
 

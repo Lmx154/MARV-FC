@@ -85,6 +85,8 @@ pub struct Icm45686Adapter {
     steps: usize,
     offsets: TripleReader<'static, ImuOffsets>,
     setup: Imu1Setup,
+    #[cfg(feature = "hil")]
+    hil: crate::hil::ImuFeed,
 }
 
 fn kind<E>(error: &Error<E>) -> ErrorKind {
@@ -122,6 +124,8 @@ impl Icm45686Adapter {
             steps: 0,
             offsets: p.offsets,
             setup: p.setup,
+            #[cfg(feature = "hil")]
+            hil: crate::hil::ImuFeed::new(),
         }
     }
 
@@ -170,11 +174,14 @@ impl ImuAdapter for Icm45686Adapter {
             sample.gyro_rads(self.setup.gyro_fs),
             sample.accel_ms2(self.setup.accel_fs),
         );
-        Ok(ImuReading {
+        let reading = ImuReading {
             gyro_rads,
             accel_mps2: accel_ms2,
             temperature_c: sample.temperature_c(),
-        })
+        };
+        #[cfg(feature = "hil")]
+        let reading = self.hil.substitute(reading, crate::now_us())?;
+        Ok(reading)
     }
 
     async fn status(&mut self) -> Result<Pending, ErrorKind> {
