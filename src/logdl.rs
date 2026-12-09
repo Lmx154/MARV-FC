@@ -20,10 +20,10 @@ pub const ACCEPT: [(u32, u8); 3] = [
     (LOG_REQUEST_DATA_ID, 116),
     (LOG_REQUEST_END_ID, 203),
 ];
-pub const INTERVAL_US: i32 = 5_000;
+pub const INTERVAL_US: i32 = 500;
 pub const GCS_TIMEOUT_US: u64 = 3_000_000;
 
-pub const HANDOVER_BYTES: usize = 4096;
+pub const HANDOVER_BYTES: usize = 65536;
 pub static HANDOVER: ExtLogRing<HANDOVER_BYTES> = ExtLogRing::new();
 static REQUEST: Mutex<CriticalSectionRawMutex, Cell<(u32, Request)>> =
     Mutex::new(Cell::new((0, Request::Stop)));
@@ -169,6 +169,10 @@ impl Usb {
     }
 
     fn start(&mut self, request: Request) {
+        if let Some(consumer) = self.consumer.as_mut() {
+            let n = consumer.readable();
+            consumer.consume(n);
+        }
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
         REQUEST.lock(|c| c.set((generation, request)));
@@ -181,6 +185,10 @@ impl Usb {
             self.start(Request::Stop);
             self.active = false;
         }
+    }
+
+    pub fn consumer(&mut self) -> Option<&mut LogConsumer<'static, HANDOVER_BYTES>> {
+        self.consumer.as_mut()
     }
 
     pub fn sample(&mut self, out: &mut Outgoing<'_>) -> bool {

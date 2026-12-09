@@ -26,6 +26,7 @@ pub static RING: ExtLogRing<RING_BYTES> = ExtLogRing::new();
 pub static DATA: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 pub static OPEN: AtomicU32 = AtomicU32::new(0);
 pub static PAD: AtomicU32 = AtomicU32::new(0);
+pub static UNLOGGED: AtomicU32 = AtomicU32::new(0);
 pub static DSF_FIGURES: Mutex<CriticalSectionRawMutex, Cell<Option<Dsf>>> =
     Mutex::new(Cell::new(None));
 
@@ -108,6 +109,10 @@ impl Collector {
             if open != 0 {
                 self.start(p);
             }
+        }
+        if self.open == 0 {
+            let n = u32::try_from(self.flight.readable()).unwrap_or(u32::MAX);
+            UNLOGGED.fetch_add(n, Ordering::Relaxed);
         }
         relay_with(
             &mut self.flight,

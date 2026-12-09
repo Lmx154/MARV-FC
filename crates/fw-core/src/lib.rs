@@ -34,6 +34,7 @@ pub mod logfile;
 pub mod mbr;
 pub mod mission;
 pub mod params;
+pub mod rawdl;
 pub mod rc;
 pub mod record;
 pub mod relay;

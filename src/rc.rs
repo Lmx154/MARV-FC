@@ -383,6 +383,7 @@ impl Hooks for RcHooks {
         }
     }
 
+    #[inline(never)]
     fn crsf_frame(&mut self, now_us: u64, out: &mut [u8; MAX_FRAME_LEN]) -> Option<usize> {
         if let Some(Sample {
             reading:

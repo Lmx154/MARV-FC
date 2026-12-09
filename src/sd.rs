@@ -23,6 +23,10 @@ use fw_core::logfile::{
     last_number, next_number, parse_file_name, parse_lastlog, plan_cleanup,
 };
 use fw_core::mbr::{Partition, partition1};
+use fw_core::rawdl::{
+    CRC_LEN, Crc32, HEADER_LEN, LIST_ENTRY_LEN, OP_LIST, OP_READ, Op, Refused,
+    Request as RawRequest, STATUS_IO, STATUS_NO_LOG, STATUS_OK, header, list_entry, read_len,
+};
 use fw_core::watchdog::task;
 use fw_flight::tagged;
 use mavlink_device::ParamValue;
@@ -35,6 +39,7 @@ use crate::device::{self, Device, DeviceStatus, REQ_RESTART, SD, error_name, sta
 use crate::logdl::{self, CHUNK, DATA_HEADER, ENTRY_LEN, HANDOVER, HANDOVER_BYTES, Request};
 use crate::logger::{DATA, DSF_FIGURES, OPEN, PAD, PIECE, RING, RING_BYTES};
 use crate::psram;
+use crate::rawdl;
 
 pub const PERIOD_US: u32 = 1_000_000;
 const SECOND: Duration = Duration::from_secs(1);
@@ -61,10 +66,12 @@ static SIZES: ConstStaticCell<[u32; LOG_SLOTS]> = ConstStaticCell::new([ABSENT; 
 static HEADER: ConstStaticCell<[u8; HEADER_SEQUENCE_LEN]> =
     ConstStaticCell::new([0; HEADER_SEQUENCE_LEN]);
 
-const READ_CHUNK: usize = 10 * CHUNK;
+const READ_CHUNK: usize = 3 * 512;
 const READER_IDLE: Duration = Duration::from_secs(2);
-const READ_ROOM: usize = READ_CHUNK + 10 * DATA_HEADER;
-static READ_BUF: ConstStaticCell<[u8; READ_CHUNK]> = ConstStaticCell::new([0; READ_CHUNK]);
+const READ_ROOM: usize = READ_CHUNK + READ_CHUNK.div_ceil(CHUNK) * DATA_HEADER;
+#[repr(C, align(4))]
+struct ReadBuf([u8; READ_CHUNK]);
+static READ_BUF: ConstStaticCell<ReadBuf> = ConstStaticCell::new(ReadBuf([0; READ_CHUNK]));
 
 static SD_WAKER: AtomicWaker = AtomicWaker::new();
 
@@ -319,7 +326,7 @@ async fn run(mut parts: Parts) -> ! {
         header,
         written: 0,
         handover,
-        read_buf: READ_BUF.take(),
+        read_buf: &mut READ_BUF.take().0,
     };
     let mut row = Row {
         dev,
@@ -523,6 +530,7 @@ struct Open {
 enum End {
     Machine,
     Restart,
+    Download,
 }
 
 fn log_path(n: u32) -> [u8; 17] {
@@ -610,11 +618,21 @@ async fn mounted(
             return row.failed(op, Fault::Error(kind), began);
         }
     };
-    let logged = logging(&fs, part, row, op, began, mount_us, &listing, lastlog, w).await;
-    if let Err(kind) = logged {
-        let _ = own_frame(pin!(None), || fs.unmount()).await;
-        row.dev.mark();
-        return row.failed(op, Fault::Error(kind), began);
+    let mut after = None;
+    loop {
+        let logged = logging(&fs, part, row, op, began, mount_us, &listing, lastlog, after, w).await;
+        match logged {
+            Err(kind) => {
+                let _ = own_frame(pin!(None), || fs.unmount()).await;
+                row.dev.mark();
+                return row.failed(op, Fault::Error(kind), began);
+            }
+            Ok(None) => break,
+            Ok(Some(number)) => {
+                raw_mode(&fs, w, row).await;
+                after = Some(number);
+            }
+        }
     }
     let t = Instant::now();
     let unmounted = own_frame(pin!(None), || fs.unmount()).await;
@@ -636,13 +654,14 @@ async fn logging(
     mount_us: u64,
     listing: &Listing,
     lastlog: Option<u32>,
+    after: Option<u32>,
     w: &mut LogState,
-) -> Result<(), ErrorKind> {
-    let number = next_number(Some(last_number(lastlog, listing.max)));
+) -> Result<Option<u32>, ErrorKind> {
+    let number = next_number(Some(after.unwrap_or_else(|| last_number(lastlog, listing.max))));
     match clean_up(fs, number, part, row, w).await {
         Ok(true) => {
             row.card_full();
-            return Ok(());
+            return Ok(None);
         }
         Ok(false) => {}
         Err(kind) => return Err(kind),
@@ -667,36 +686,45 @@ async fn logging(
     w.pad_left = pad;
     PAD.store(pad as u32, Ordering::Relaxed);
     OPEN.store(number, Ordering::Release);
-    let tenths = (u64::from(part.blocks) * 10 + GIB_BLOCKS / 2) / GIB_BLOCKS;
-    let used_mib = (listing.log_bytes + (1 << 19)) >> 20;
-    defmt::info!(
-        "[INFO] SD: {=str} done in {=u64} ms: partition 1 type {=u8:#04x} from block {=u32}, {=u32} blocks; mounted in {=u64} us, cluster {=u32} B, label {=[u8]:a}; LOGS/ holds {=u32} logs ({=u64} B) and {=u32} other files, LASTLOG.TXT {=?}; log {=u32} opened in {=u64} us, filler {=usize} B",
-        op_name(op),
-        began.elapsed().as_millis(),
-        part.kind,
-        part.first_block,
-        part.blocks,
-        mount_us,
-        fs.cluster_size(),
-        fs.volume_label_as_bytes(),
-        listing.logs,
-        listing.log_bytes,
-        listing.others,
-        lastlog,
-        number,
-        t_open.elapsed().as_micros(),
-        pad
-    );
-    let line = device::TextLine::new(format_args!(
-        "SD: {}.{} GiB FAT32, {} MiB in {} logs, log {}",
-        tenths / 10,
-        tenths % 10,
-        used_mib,
-        listing.logs,
-        number
-    ));
-    text(MavSeverity::MAV_SEVERITY_NOTICE, line.as_str());
-    row.succeeded(op);
+    if after.is_some() {
+        defmt::info!(
+            "[INFO] SD: log {=u32} opened after the download mode in {=u64} us, filler {=usize} B",
+            number,
+            t_open.elapsed().as_micros(),
+            pad
+        );
+    } else {
+        let tenths = (u64::from(part.blocks) * 10 + GIB_BLOCKS / 2) / GIB_BLOCKS;
+        let used_mib = (listing.log_bytes + (1 << 19)) >> 20;
+        defmt::info!(
+            "[INFO] SD: {=str} done in {=u64} ms: partition 1 type {=u8:#04x} from block {=u32}, {=u32} blocks; mounted in {=u64} us, cluster {=u32} B, label {=[u8]:a}; LOGS/ holds {=u32} logs ({=u64} B) and {=u32} other files, LASTLOG.TXT {=?}; log {=u32} opened in {=u64} us, filler {=usize} B",
+            op_name(op),
+            began.elapsed().as_millis(),
+            part.kind,
+            part.first_block,
+            part.blocks,
+            mount_us,
+            fs.cluster_size(),
+            fs.volume_label_as_bytes(),
+            listing.logs,
+            listing.log_bytes,
+            listing.others,
+            lastlog,
+            number,
+            t_open.elapsed().as_micros(),
+            pad
+        );
+        let line = device::TextLine::new(format_args!(
+            "SD: {}.{} GiB FAT32, {} MiB in {} logs, log {}",
+            tenths / 10,
+            tenths % 10,
+            used_mib,
+            listing.logs,
+            number
+        ));
+        text(MavSeverity::MAV_SEVERITY_NOTICE, line.as_str());
+        row.succeeded(op);
+    }
     let mut log = Open {
         number,
         offset: HEADER_SEQUENCE_LEN as u64,
@@ -704,7 +732,7 @@ async fn logging(
     };
     let end = serve(fs, &mut file, &mut log, row, w).await;
     OPEN.store(0, Ordering::Release);
-    if end == End::Restart && psram::ready() {
+    if matches!(end, End::Restart | End::Download) && psram::ready() {
         for _ in 0..RING_BYTES / PIECE + 1 {
             if w.pad_left > 0 {
                 let n = w.pad_left.min(w.consumer.readable());
@@ -747,7 +775,13 @@ async fn logging(
         log.offset,
         RING.dropped()
     );
-    Ok(())
+    if end == End::Download {
+        if let Some(slot) = w.sizes.get_mut(log.number as usize) {
+            *slot = u32::try_from(log.offset).unwrap_or(ABSENT - 1).min(ABSENT - 1);
+        }
+        return Ok(Some(log.number));
+    }
+    Ok(None)
 }
 
 struct Listing {
@@ -960,6 +994,10 @@ async fn serve<'f, 'v, 'a>(
         if row.action != Action::None {
             download.close().await;
             return End::Machine;
+        }
+        if rawdl::asked() {
+            download.close().await;
+            return End::Download;
         }
         if w.pad_left > 0 {
             let n = w.pad_left.min(w.consumer.readable());
@@ -1323,6 +1361,284 @@ fn job_of(request: Request, w: &LogState, open: u32) -> Job {
             }
         }
     }
+}
+
+#[derive(Clone, Copy)]
+enum RawJob {
+    List,
+    Read {
+        id: u16,
+        pos: u64,
+        end: u64,
+        eof: Option<u64>,
+    },
+    Eof {
+        id: u16,
+        at: u64,
+    },
+    Refuse(Refused),
+}
+
+struct RawReader<'f, 'v, 'a> {
+    id: u16,
+    at: u64,
+    file: LogFile<'f, 'v, 'a>,
+}
+
+fn raw_job(r: RawRequest, sizes: &[u32; LOG_SLOTS]) -> Option<RawJob> {
+    match r.op {
+        Op::List => Some(RawJob::List),
+        Op::Exit => None,
+        Op::Read => {
+            let size = match sizes.get(usize::from(r.id)) {
+                Some(&size) if r.id != 0 && size != ABSENT => u64::from(size),
+                _ => {
+                    return Some(RawJob::Refuse(Refused {
+                        op: OP_READ,
+                        status: STATUS_NO_LOG,
+                        id: r.id,
+                        offset: r.offset,
+                        length: r.length,
+                    }));
+                }
+            };
+            let pos = u64::from(r.offset);
+            let want = pos + u64::from(r.length);
+            let end = want.min(size);
+            if pos >= end {
+                return Some(RawJob::Eof { id: r.id, at: size });
+            }
+            Some(RawJob::Read {
+                id: r.id,
+                pos,
+                end,
+                eof: (want > size).then_some(size),
+            })
+        }
+    }
+}
+
+fn slot_crc(slot: &[u8], len: usize) -> u32 {
+    let mut crc = Crc32::new();
+    let mut at = 0;
+    while at < len {
+        let n = (len - at).min(512);
+        let mut piece = [0u8; 512];
+        if let (Some(dst), Some(src)) = (piece.get_mut(..n), slot.get(at..at + n)) {
+            dst.copy_from_slice(src);
+        }
+        crc.update(piece.get(..n).unwrap_or(&[]));
+        at += n;
+    }
+    crc.finish()
+}
+
+async fn raw_close(reader: &mut Option<RawReader<'_, '_, '_>>) {
+    if let Some(r) = reader.take() {
+        let _ = r.file.close().await;
+    }
+}
+
+async fn raw_fill<'f, 'v, 'a>(
+    fs: &'f Fs<'v, 'a>,
+    reader: &mut Option<RawReader<'f, 'v, 'a>>,
+    sizes: &[u32; LOG_SLOTS],
+    slot: &mut [u8],
+    job: RawJob,
+) -> ([u8; HEADER_LEN], usize, Option<RawJob>) {
+    let (id, pos, end, eof) = match job {
+        RawJob::List => {
+            let room = slot.len().saturating_sub(HEADER_LEN + CRC_LEN);
+            let mut n = 0;
+            for (id, &size) in (0u32..).zip(sizes.iter()) {
+                let Ok(id) = u16::try_from(id) else {
+                    break;
+                };
+                if id == 0 || size == ABSENT {
+                    continue;
+                }
+                if n + LIST_ENTRY_LEN > room {
+                    break;
+                }
+                if let Some(dst) = slot.get_mut(HEADER_LEN + n..HEADER_LEN + n + LIST_ENTRY_LEN) {
+                    dst.copy_from_slice(&list_entry(id, size));
+                }
+                n += LIST_ENTRY_LEN;
+            }
+            return (header(OP_LIST, STATUS_OK, 0, 0, n as u32), n, None);
+        }
+        RawJob::Eof { id, at } => {
+            return (header(OP_READ, STATUS_OK, id, at as u32, 0), 0, None);
+        }
+        RawJob::Refuse(r) => return (header(r.op, r.status, r.id, r.offset, 0), 0, None),
+        RawJob::Read { id, pos, end, eof } => (id, pos, end, eof),
+    };
+    let failed = (header(OP_READ, STATUS_IO, id, pos as u32, 0), 0, None);
+    if reader.as_ref().is_some_and(|r| r.id != id) {
+        raw_close(reader).await;
+    }
+    if reader.is_none() {
+        let path = log_path(u32::from(id));
+        match fs.root_dir().open_file(as_str(&path)).await {
+            Ok(file) => *reader = Some(RawReader { id, at: 0, file }),
+            Err(e) => {
+                defmt::info!(
+                    "[INFO] SD: download mode: {=str} not opened: {}",
+                    as_str(&path),
+                    defmt::Debug2Format(&e)
+                );
+                return failed;
+            }
+        }
+    }
+    let Some(r) = reader.as_mut() else {
+        return failed;
+    };
+    if r.at != pos {
+        match r.file.seek(SeekFrom::Start(pos)).await {
+            Ok(at) if at == pos => r.at = at,
+            other => {
+                defmt::info!(
+                    "[INFO] SD: download mode: log {=u16}: seek to {=u64} B ended at {}",
+                    id,
+                    pos,
+                    defmt::Debug2Format(&other)
+                );
+                raw_close(reader).await;
+                return failed;
+            }
+        }
+    }
+    let n = read_len(pos, end, rawdl::PAYLOAD_MAX);
+    let Some(lease) = psram::lease().await else {
+        return failed;
+    };
+    let got = r
+        .file
+        .read(slot.get_mut(HEADER_LEN..HEADER_LEN + n).unwrap_or(&mut []))
+        .await;
+    drop(lease);
+    match got {
+        Ok(k) if k > 0 && k <= n => {
+            r.at = pos + k as u64;
+            let next = if r.at >= end {
+                eof.map(|at| RawJob::Eof { id, at })
+            } else {
+                Some(RawJob::Read {
+                    id,
+                    pos: r.at,
+                    end,
+                    eof,
+                })
+            };
+            (header(OP_READ, STATUS_OK, id, pos as u32, k as u32), k, next)
+        }
+        other => {
+            defmt::info!(
+                "[INFO] SD: download mode: log {=u16}: read at {=u64} B (end {=u64} B) gave {}",
+                id,
+                pos,
+                end,
+                defmt::Debug2Format(&other)
+            );
+            raw_close(reader).await;
+            failed
+        }
+    }
+}
+
+async fn raw_settle(w: &LogState, dev: &'static Device, began: Instant) -> bool {
+    loop {
+        dev.mark();
+        if !rawdl::asked() || rawdl::armed() || began.elapsed() >= rawdl::SETTLE {
+            return false;
+        }
+        if w.handover.free() == HANDOVER_BYTES {
+            return true;
+        }
+        rawdl::WAKE_USB.signal(());
+        let _ = select(logdl::WAKE.wait(), Timer::after(rawdl::TICK)).await;
+    }
+}
+
+async fn raw_mode<'f, 'v, 'a>(fs: &'f Fs<'v, 'a>, w: &mut LogState, row: &mut Row) {
+    let dev = row.dev;
+    let began = Instant::now();
+    let mut entered = raw_settle(w, dev, began).await;
+    if entered && let Some(mut grant) = w.handover.reserve(HANDOVER_BYTES) {
+        let start = HANDOVER_BYTES - grant.slices().0.len();
+        grant.commit_up_to((rawdl::SLOT - start % rawdl::SLOT) % rawdl::SLOT);
+    }
+    entered = entered && raw_settle(w, dev, began).await && rawdl::begin();
+    if !entered {
+        rawdl::finish();
+        defmt::info!(
+            "[INFO] SD: download mode not entered after {=u64} ms",
+            began.elapsed().as_millis()
+        );
+        return;
+    }
+    defmt::info!(
+        "[INFO] SD: download mode on after {=u64} ms, the log closed",
+        began.elapsed().as_millis()
+    );
+    let mut job: Option<RawJob> = None;
+    let mut reader: Option<RawReader<'f, 'v, 'a>> = None;
+    let mut replies: u32 = 0;
+    let mut bytes: u64 = 0;
+    loop {
+        dev.mark();
+        if !rawdl::on() {
+            break;
+        }
+        if rawdl::armed() || dev.requested(REQ_RESTART) || !psram::ready() {
+            rawdl::leave();
+            break;
+        }
+        if job.is_none() {
+            job = rawdl::take_request().and_then(|r| raw_job(r, w.sizes));
+        }
+        let ready = job.is_some() && w.handover.free() >= rawdl::SLOT;
+        let grant = if ready {
+            w.handover.reserve(rawdl::SLOT)
+        } else {
+            None
+        };
+        let (Some(j), Some(mut grant)) = (job, grant) else {
+            let _ = select(logdl::WAKE.wait(), Timer::after(rawdl::TICK)).await;
+            continue;
+        };
+        let (slot, _) = grant.slices();
+        if slot.len() < rawdl::SLOT {
+            rawdl::leave();
+            break;
+        }
+        let (h, n, next) = raw_fill(fs, &mut reader, w.sizes, slot, j).await;
+        if let Some(dst) = slot.get_mut(..HEADER_LEN) {
+            dst.copy_from_slice(&h);
+        }
+        let crc = slot_crc(slot, HEADER_LEN + n);
+        if let Some(dst) = slot.get_mut(HEADER_LEN + n..HEADER_LEN + n + CRC_LEN) {
+            dst.copy_from_slice(&crc.to_le_bytes());
+        }
+        if !rawdl::on() {
+            break;
+        }
+        grant.commit();
+        rawdl::WAKE_USB.signal(());
+        replies = replies.wrapping_add(1);
+        bytes += n as u64;
+        job = next;
+    }
+    raw_close(&mut reader).await;
+    rawdl::finish();
+    dev.mark();
+    defmt::info!(
+        "[INFO] SD: download mode off after {=u64} ms: {=u32} replies, {=u64} B read",
+        began.elapsed().as_millis(),
+        replies,
+        bytes
+    );
 }
 
 async fn clean_up(

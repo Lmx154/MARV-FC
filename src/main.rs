@@ -32,6 +32,7 @@ mod mag;
 mod mission;
 mod psram;
 mod ram;
+mod rawdl;
 mod rc;
 mod sd;
 mod settings;
@@ -125,6 +126,7 @@ static LINK_STATE: AtomicU8 = AtomicU8::new(LINK_DOWN);
 const LINK_DOWN: u8 = 0;
 const LINK_GATE: u8 = 1;
 const LINK_RUN: u8 = 2;
+const LINK_RAW: u8 = 3;
 pub const LINK_USB: usize = 0;
 pub const LINK_RADIO: usize = 1;
 pub const LINK_LOG: usize = 2;
@@ -287,6 +289,7 @@ impl<T: Write> Write for Counted<T> {
 struct Board {
     cursor: usize,
     logs: logdl::Usb,
+    raw: bool,
 }
 
 fn rows() -> [DeviceRow; ROWS] {
@@ -584,6 +587,11 @@ impl Telemetry for Board {
     }
 
     fn command_deferrable(&mut self, req: &CommandRequest, now_us: u64) -> Option<CommandOutcome> {
+        if req.command == rawdl::COMMAND {
+            let outcome = rawdl::command(req);
+            self.raw = outcome.result == mavlink_device::marv::MavResult::MAV_RESULT_ACCEPTED;
+            return Some(outcome);
+        }
         actions::command_deferrable(req, LINK_USB as u8, now_us / 1000)
     }
 
@@ -756,6 +764,7 @@ async fn link_loop(
     let mut board = Board {
         cursor: 0,
         logs: logdl::Usb::new(fw_core::mission::VEHICLE_SYSTEM, fw_core::mission::VEHICLE_COMPONENT),
+        raw: false,
     };
     loop {
         LINK_STATE.store(LINK_DOWN, Ordering::Relaxed);
@@ -768,7 +777,22 @@ async fn link_loop(
             continue;
         }
         LINK_STATE.store(LINK_RUN, Ordering::Relaxed);
-        let end = drive(&mut node, &mut rx, &mut tx, &mut params, &mut board).await;
+        let end = match drive(&mut node, &mut rx, &mut tx, &mut params, &mut board).await {
+            Ok(()) => {
+                board.raw = false;
+                board.logs.stop();
+                node.on_link_down();
+                actions::link_lost(LINK_USB as u8);
+                mission::link_down(fw_core::mission::Link::Usb);
+                LINK_STATE.store(LINK_RAW, Ordering::Relaxed);
+                rawdl::serve(&mut rx, &mut tx, board.logs.consumer()).await;
+                continue;
+            }
+            Err(end) => end,
+        };
+        if core::mem::take(&mut board.raw) {
+            rawdl::abort();
+        }
         let why = match end {
             RunError::Read(_) => "read error",
             RunError::Write(_) => "write error",
@@ -817,7 +841,7 @@ async fn drive<R: Read, W: Write>(
     tx: &mut W,
     params: &mut store::Store,
     board: &mut Board,
-) -> RunError<R::Error, W::Error> {
+) -> Result<(), RunError<R::Error, W::Error>> {
     let mut frame = [0u8; FRAME_BUF];
     let mut buf = [0u8; READ_BUF];
     loop {
@@ -826,8 +850,14 @@ async fn drive<R: Read, W: Write>(
                 continue;
             };
             if let Err(e) = tx.write_all(bytes).await {
-                return RunError::Write(e);
+                return Err(RunError::Write(e));
             }
+            if board.raw && rawdl::is_ack(bytes) {
+                return Ok(());
+            }
+        }
+        if board.raw {
+            return Ok(());
         }
         if !node.gcs_present(now_us()) {
             board.logs.stop();
@@ -836,8 +866,8 @@ async fn drive<R: Read, W: Write>(
         let wait_us = u32::try_from(wait_us).unwrap_or(u32::MAX);
         match select(rx.read(&mut buf), Timer::after_micros(u64::from(wait_us))).await {
             Either::Second(()) => {}
-            Either::First(Err(e)) => return RunError::Read(e),
-            Either::First(Ok(0)) => return RunError::EndOfStream,
+            Either::First(Err(e)) => return Err(RunError::Read(e)),
+            Either::First(Ok(0)) => return Err(RunError::EndOfStream),
             Either::First(Ok(n)) => {
                 if let Some(bytes) = buf.get(..n) {
                     node.receive_with(bytes, now_us(), params, &mut |m| {
@@ -944,6 +974,7 @@ async fn supervise() -> ! {
                     match LINK_STATE.load(Ordering::Relaxed) {
                         LINK_RUN => "up, node running",
                         LINK_GATE => "up, start gate closed",
+                        LINK_RAW => "up, download mode",
                         _ => "down",
                     },
                     logdl::TRANSFERS.load(Ordering::Relaxed),
