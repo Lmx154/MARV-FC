@@ -25,6 +25,7 @@ pub mod dflog;
 pub mod esc;
 pub mod extring;
 pub mod flight_cmd;
+pub mod gps_clock;
 pub mod handshake;
 pub mod health;
 #[cfg(any(test, feature = "hil"))]
