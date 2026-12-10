@@ -8,19 +8,48 @@ import concurrent.futures
 import importlib.util
 import os
 import subprocess
+import tomllib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _spec = importlib.util.spec_from_file_location("units", os.path.join(HERE, "units.py"))
 units = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(units)
 
-WATCHED = ("crates/fw-flight/flight-critical.lock", "tools/mem-budget.toml", "tools/cores.toml", "tools/safety.toml", "tools/sim-table.txt")
-ROOT_PACKAGE = "marv-v2-firmware"
+CONFIG = os.path.join(HERE, "review.toml")
+CONFIG_KEYS = {"watched", "root_package", "package_parent"}
 
 
-def package_of(path):
-    parts = path.split("/")
-    return parts[1] if parts[0] == "crates" and len(parts) > 2 else ROOT_PACKAGE
+def fatal(what):
+    print(f"review: ERROR: {what}", file=sys.stderr)
+    sys.exit(2)
+
+
+def load_config(path):
+    try:
+        with open(path, "rb") as f:
+            table = tomllib.load(f)
+    except (OSError, tomllib.TOMLDecodeError) as e:
+        fatal(f"{path}: {e}")
+    if set(table) != CONFIG_KEYS:
+        fatal(f"{path}: must have exactly the keys {', '.join(sorted(CONFIG_KEYS))}")
+    if not isinstance(table["watched"], list) or not all(isinstance(w, str) and w for w in table["watched"]):
+        fatal(f"{path}: watched must be a list of non-empty paths")
+    if not isinstance(table["root_package"], str) or not table["root_package"]:
+        fatal(f"{path}: root_package must be a non-empty string")
+    if not isinstance(table["package_parent"], str) or table["package_parent"].startswith("/") or table["package_parent"].endswith("/"):
+        fatal(f"{path}: package_parent must be a relative directory without a trailing slash, or empty for the top level")
+    return table
+
+
+def package_of(path, config):
+    parent = config["package_parent"]
+    if not parent:
+        rest = path.split("/")
+    elif path.startswith(parent + "/"):
+        rest = path[len(parent) + 1:].split("/")
+    else:
+        rest = []
+    return rest[0] if len(rest) > 1 else config["root_package"]
 
 
 def subtree(nodes, i, end):
@@ -69,15 +98,15 @@ def collect(files):
     return out
 
 
-def base_files(base):
+def base_files(base, config):
     paths = [p for p in units.run(["git", "ls-tree", "-r", "--name-only", base]).decode().split("\n") if p.endswith(".rs")]
     with concurrent.futures.ThreadPoolExecutor() as pool:
-        return [(package_of(p), p, s) for p, s in zip(paths, pool.map(lambda p: units.run(["git", "show", f"{base}:{p}"]), paths))]
+        return [(package_of(p, config), p, s) for p, s in zip(paths, pool.map(lambda p: units.run(["git", "show", f"{base}:{p}"]), paths))]
 
 
-def now_files():
+def now_files(config):
     paths = [p for p in units.run(["git", "ls-files", "-z", "--", "*.rs"]).decode().split("\0") if p]
-    return [(package_of(p), p, open(os.path.join(units.ROOT, p), "rb").read()) for p in paths]
+    return [(package_of(p, config), p, open(os.path.join(units.ROOT, p), "rb").read()) for p in paths]
 
 
 def main():
@@ -96,14 +125,15 @@ def main():
         if probe.returncode:
             print(f"review: no revision {base} here: no list")
             return 0
-        old, new = base_files(base), now_files()
+        config = load_config(CONFIG)
+        old, new = base_files(base, config), now_files(config)
     before, now = collect(old), collect(new)
     files = changed = named = gone = renamed = 0
     bodies = {}
     for (package, _), tests in now.items():
         bodies.setdefault(package, set()).update(b for b, _ in tests)
     if not args.files:
-        for path in WATCHED:
+        for path in config["watched"]:
             stat = units.run(["git", "diff", "--numstat", base, "--", path]).decode().split()
             if stat:
                 files += 1

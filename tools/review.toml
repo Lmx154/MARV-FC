@@ -1,0 +1,3 @@
+watched = ["crates/fw-flight/flight-critical.lock", "tools/mem-budget.toml", "tools/cores.toml", "tools/safety.toml", "tools/sim-table.txt"]
+root_package = "marv-v2-firmware"
+package_parent = "crates"
