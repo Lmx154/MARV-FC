@@ -19,8 +19,16 @@ Inputs: the constants of crates/fw-flight/src/lab/lqr.rs and lqi.rs (parsed), an
 (ENVELOPE_NM_BITS below: marv-card's build output is not reachable from here; tests/lab_empc.rs asserts it
 equals lab::ctl::TORQUE_ENVELOPE_NM bit for bit).
 
-Usage: tools/empc-gen.py          write the table
-       tools/empc-gen.py --check  regenerate and byte-compare with the tracked table (exit 1 on a difference)
+The same QP feeds the Linear MPC table (crates/fw-flight/src/lab/lmpc_table.rs), solved online by FISTA with
+constant momentum (Beck's V-FISTA for a strongly convex objective) in the Jacobi-scaled moves w = D^-1 v,
+D = diag(H)^-1/2: f(w) = w' Hs w + 2 w' D F p, Hs = D H D, L = 2 max eig(Hs), mu = 2 min eig(Hs), step 1/L,
+momentum (sqrt(L/mu) - 1) / (sqrt(L/mu) + 1). Stored per axis: the step's iteration matrix I - 2 Hs / L, the
+drive -2 D F / L (p to the step's constant), the box E/D in w, D, the momentum, L, mu and the certificate
+D_0 L/mu: one projected-gradient step T from w gives |u0(w) - u0*| <= D_0 (L/mu) |w - T(w)|_2. The iteration
+count is ITERATIONS (at most ITERATIONS_MAX); tests/lab_lmpc.rs holds u0 within 1 % of E of the exact QP.
+
+Usage: tools/empc-gen.py          write the tables
+       tools/empc-gen.py --check  regenerate and byte-compare with the tracked tables (exit 1 on a difference)
 Exit 2 on a generator failure (a bound exceeded, an input not found).
 """
 
@@ -38,6 +46,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LQR_RS = os.path.join(ROOT, "crates", "fw-flight", "src", "lab", "lqr.rs")
 LQI_RS = os.path.join(ROOT, "crates", "fw-flight", "src", "lab", "lqi.rs")
 TABLE_RS = os.path.join(ROOT, "crates", "fw-flight", "src", "lab", "empc_table.rs")
+LMPC_RS = os.path.join(ROOT, "crates", "fw-flight", "src", "lab", "lmpc_table.rs")
 
 ENVELOPE_NM_BITS = (1086953964, 1085796836, 1062252445)
 BLOCKS = (1, 7, 34)
@@ -48,6 +57,8 @@ BST_DEPTH_CAP = 12
 CHEB_TOL = 1e-7
 LP_EPS = 1e-11
 LEAF = 0x80
+ITERATIONS = 20
+ITERATIONS_MAX = 40
 
 
 def fail(msg):
@@ -459,6 +470,49 @@ def axis_table(h_s, lag_s, ax, blocks):
     return a, b, p, k_lqr, hess, lin, term
 
 
+def eig_sym(m):
+    n = len(m)
+    a = [row[:] for row in m]
+    for _ in range(100):
+        off = max(abs(a[i][j]) for i in range(n) for j in range(n) if i != j)
+        if off <= 1e-15 * max(abs(a[i][i]) for i in range(n)):
+            return sorted(a[i][i] for i in range(n))
+        for p in range(n):
+            for q in range(p + 1, n):
+                if a[p][q] == 0.0:
+                    continue
+                th = 0.5 * math.atan2(2.0 * a[p][q], a[q][q] - a[p][p])
+                c, s = math.cos(th), math.sin(th)
+                for k in range(n):
+                    a[k][p], a[k][q] = c * a[k][p] - s * a[k][q], s * a[k][p] + c * a[k][q]
+                for k in range(n):
+                    a[p][k], a[q][k] = c * a[p][k] - s * a[q][k], s * a[p][k] + c * a[q][k]
+    fail("the Jacobi eigenvalue iteration did not converge")
+
+
+def fista_axis(hess, lin, half, env):
+    n = len(hess)
+    d = [1.0 / math.sqrt(hess[i][i]) for i in range(n)]
+    hs = [[d[i] * hess[i][j] * d[j] for j in range(n)] for i in range(n)]
+    ev = eig_sym(hs)
+    if ev[0] <= 0.0:
+        fail(f"the scaled Hessian is not positive definite: {ev}")
+    lip, mu = 2.0 * ev[-1], 2.0 * ev[0]
+    root = math.sqrt(lip / mu)
+    return {
+        "box": half,
+        "drive": [[-2.0 * d[i] * lin[i][j] / lip for j in range(4)] for i in range(n)],
+        "iterate": [[float(i == j) - 2.0 * hs[i][j] / lip for j in range(n)] for i in range(n)],
+        "bound": [env / d[i] for i in range(n)],
+        "scale": d,
+        "momentum": (root - 1.0) / (root + 1.0),
+        "lip": lip,
+        "mu": mu,
+        "certify": d[0] * lip / mu,
+        "env": env,
+    }
+
+
 def generate():
     h_s, lag_s, axes = inputs()
     out_axes = []
@@ -501,7 +555,7 @@ def generate():
         out_axes.append({
             "root": root, "half": half, "planes": planes, "next": nexts, "gains": gains,
             "active": [reg["active"] for reg in kept], "hess": hess, "lin": lin, "term": term,
-            "env": env, "depth": depth,
+            "env": env, "depth": depth, "lmpc": fista_axis(hess, lin, half, env),
         })
     return out_axes
 
@@ -565,31 +619,73 @@ def emit(out_axes):
     return "\n".join(lines) + "\n"
 
 
+def emit_lmpc(out_axes):
+    if not 1 <= ITERATIONS <= ITERATIONS_MAX:
+        fail(f"ITERATIONS {ITERATIONS} is not in 1..={ITERATIONS_MAX}")
+    lines = ["use super::lmpc::LmpcAxis;", ""]
+    lines.append(f"pub const ITERATIONS: usize = {ITERATIONS};")
+    lines.append("")
+    lines.append(f"pub const ITERATIONS_MAX: usize = {ITERATIONS_MAX};")
+    lines.append("")
+    lines.append("pub const TABLES: [LmpcAxis; 3] = [")
+    for ax in out_axes:
+        m = ax["lmpc"]
+        lines.append("    LmpcAxis {")
+        lines.append(f"        box_any: {arr(m['box'])},")
+        lines.append("        drive_any: [")
+        for row in m["drive"]:
+            lines.append(f"            {arr(row)},")
+        lines.append("        ],")
+        lines.append("        iterate_any: [")
+        for row in m["iterate"]:
+            lines.append(f"            {arr(row)},")
+        lines.append("        ],")
+        lines.append(f"        bound_any: {arr(m['bound'])},")
+        lines.append(f"        scale_any: {arr(m['scale'])},")
+        lines.append(f"        momentum_ratio: {rust_f32(m['momentum'])},")
+        lines.append(f"        lipschitz_any: {rust_f32(m['lip'])},")
+        lines.append(f"        convexity_any: {rust_f32(m['mu'])},")
+        lines.append(f"        certify_any: {rust_f32(m['certify'])},")
+        lines.append(f"        envelope_nm: {rust_f32(m['env'])},")
+        lines.append("    },")
+    lines.append("];")
+    return "\n".join(lines) + "\n"
+
+
 def main():
-    ap = argparse.ArgumentParser(description="Generate the Explicit MPC table of the controls lab.")
-    ap.add_argument("--check", action="store_true", help="regenerate and byte-compare with the tracked table")
+    ap = argparse.ArgumentParser(description="Generate the Explicit and Linear MPC tables of the controls lab.")
+    ap.add_argument("--check", action="store_true", help="regenerate and byte-compare with the tracked tables")
     args = ap.parse_args()
     out_axes = generate()
     text = emit(out_axes)
+    lmpc_text = emit_lmpc(out_axes)
+    lmpc_summary = "; ".join(
+        f"axis {n}: L/mu {ax['lmpc']['lip'] / ax['lmpc']['mu']:.3f}, momentum {ax['lmpc']['momentum']:.4f}"
+        for n, ax in enumerate(out_axes))
     summary = "; ".join(
         f"axis {n}: {len(ax['gains'])} regions, {len(ax['planes'])} nodes, depth {ax['depth']}, rate box {ax['half'][2]:g} rad/s"
         for n, ax in enumerate(out_axes))
     total = sum(table_bytes(ax) for ax in out_axes)
     if args.check:
-        try:
-            with open(TABLE_RS, encoding="utf-8") as f:
-                have = f.read()
-        except OSError as e:
-            print(f"empc-gen: FAIL: {TABLE_RS}: {e}")
-            return 1
-        if have != text:
-            print(f"empc-gen: FAIL: {os.path.relpath(TABLE_RS, ROOT)} differs from the generator's output: run tools/empc-gen.py")
-            return 1
+        for path, want in ((TABLE_RS, text), (LMPC_RS, lmpc_text)):
+            try:
+                with open(path, encoding="utf-8") as f:
+                    have = f.read()
+            except OSError as e:
+                print(f"empc-gen: FAIL: {path}: {e}")
+                return 1
+            if have != want:
+                print(f"empc-gen: FAIL: {os.path.relpath(path, ROOT)} differs from the generator's output: run tools/empc-gen.py")
+                return 1
         print(f"empc-gen: table matches ({total} B; {summary})")
+        print(f"empc-gen: lmpc table matches ({ITERATIONS} iterations; {lmpc_summary})")
         return 0
     with open(TABLE_RS, "w", encoding="utf-8") as f:
         f.write(text)
     print(f"empc-gen: wrote {os.path.relpath(TABLE_RS, ROOT)} ({total} B; {summary})")
+    with open(LMPC_RS, "w", encoding="utf-8") as f:
+        f.write(lmpc_text)
+    print(f"empc-gen: wrote {os.path.relpath(LMPC_RS, ROOT)} ({ITERATIONS} iterations; {lmpc_summary})")
     return 0
 
 

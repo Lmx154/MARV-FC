@@ -8,6 +8,8 @@ pub mod empc_table;
 pub mod geo_l1;
 pub mod indi;
 pub mod ladrc;
+pub mod lmpc;
+pub mod lmpc_table;
 pub mod lqi;
 pub mod lqr;
 pub mod so3;
