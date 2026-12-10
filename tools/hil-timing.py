@@ -5,7 +5,7 @@ keeps under logs/ (the defmt lines of a HIL run with the simulator connected); i
 does not run it. One run is noise-dominated (the plain SPI verify step stalls to 121-257 us in every image, and the IMU
 cadence is the real INT pin), so the rule judges several runs of one image together.
 
-Usage: tools/hil-timing.py <log> <log> <log> [...] [--baseline FILE] [--controller]   check the runs against the baseline (default tools/hil-timing.toml)
+Usage: tools/hil-timing.py <log> <log> <log> [...] [--baseline FILE] [--controller [--strict-esc]]   check the runs against the baseline (default tools/hil-timing.toml)
        tools/hil-timing.py --record <log> <log> <log> [...] [--baseline FILE]   write the baseline from the default HIL image's runs
        tools/hil-timing.py --self-test                                  the unit tests, on synthetic logs
 
@@ -17,7 +17,9 @@ At least gate.min_runs logs are wanted, each a different flight (a repeated log 
                         task's poll; src/flight_latency.rs times each poll): the 2nd-worst at most the baseline
                         imu1.second_worst_us + imu1.margin_us (gate A), and every one at most imu1.cap_us (gate B, the hard
                         real-time cap). --controller, for a lab controller's image (it runs CascadedPid and its own law
-                        each step), adds imu1.controller_allowance_us to gate A's limit only; gate B is unchanged
+                        each step), adds imu1.controller_allowance_us to gate A's limit and to the ESC 2nd-worst limit (the
+                        longer step delays the ESC task's paces by the same time); the hard caps are unchanged.
+                        --strict-esc keeps the allowance off the ESC gate (the rule before 2026-12-10)
   IMU1 gaps over 1.5 P  per run, the counter at the window's last IMU1 line minus the reference's: 0 in every run
   IMU1 already waiting  `sample already waiting after a step`, the same difference per run: FAIL when it is above 0 in at
                         least gate.waiting_runs_max_plus_one runs
@@ -111,7 +113,7 @@ def second_worst(items):
     return sorted(items, key=lambda x: -x[0])[1]
 
 
-def verdict(runs, base, controller=False):
+def verdict(runs, base, controller=False, strict_esc=False):
     n = len(runs)
     if n < base["gate.min_runs"]:
         raise ToolError(f"{n} run(s) given, at least {base['gate.min_runs']} wanted (gate.min_runs): one run is noise")
@@ -145,9 +147,12 @@ def verdict(runs, base, controller=False):
     bad |= gate(len(waiting) < need, f"IMU1 sample already waiting after a step above 0 in {len(waiting)} of {n} runs < {need}"
                 f"{' (' + ', '.join(waiting) + ')' if waiting else ''}")
     v, name, k = second_worst(esc)
-    lim = base["esc.second_worst_us"] + base["esc.margin_us"]
+    esc_allowance = 0 if strict_esc else allowance
+    lim = base["esc.second_worst_us"] + base["esc.margin_us"] + esc_allowance
+    mode = " (--strict-esc: the allowance is not applied here)" if controller and strict_esc else ""
     bad |= gate(v <= lim, f"ESC longest spacing, 2nd-worst of {len(esc)} pooled 10 s windows: {v} us <= {lim} us (baseline "
-                f"{base['esc.second_worst_us']} + margin {base['esc.margin_us']}), run {name} window {k}")
+                f"{base['esc.second_worst_us']} + margin {base['esc.margin_us']} + controller allowance {esc_allowance}{mode}), "
+                f"run {name} window {k}")
     v, name, k = max(esc, key=lambda x: x[0])
     cap = base["esc.cap_us"]
     bad |= gate(v <= cap, f"ESC longest spacing, worst pooled window (hard cap): {v} us <= {cap} us, run {name} window {k}")
@@ -194,7 +199,8 @@ def main(argv):
         del args[i : i + 2]
     record = "--record" in args
     controller = "--controller" in args
-    args = [a for a in args if a not in ("--record", "--controller")]
+    strict_esc = "--strict-esc" in args
+    args = [a for a in args if a not in ("--record", "--controller", "--strict-esc")]
     if not args or any(a.startswith("--") for a in args):
         raise ToolError("usage: tools/hil-timing.py [--record] <log> <log> <log> [...] [--baseline FILE] [--controller] | "
                         "--self-test")
@@ -237,7 +243,7 @@ def main(argv):
                   "baseline run must have none")
             return 1
         return 0
-    lines, bad = verdict(runs, load_baseline(baseline), controller)
+    lines, bad = verdict(runs, load_baseline(baseline), controller, strict_esc)
     print("\n".join(lines))
     return 1 if bad else 0
 
@@ -381,6 +387,17 @@ def self_test():
             bad, f = failing(log([500, 500], esc_windows=[1100, 2501]), log([500, 500]), log([500, 500]), controller=True)
             self.assertEqual(len(f), 1, f)
             self.assertIn("ESC", f[0])
+
+        def test_the_allowance_widens_the_esc_gate_unless_strict(self):
+            logs = (log([500, 500], esc_windows=[1600, 1600]), log([500, 500]), log([500, 500]))
+            out, bad = verdict(runs_of(*logs), base)
+            self.assertTrue(bad)
+            out, bad = verdict(runs_of(*logs), base, True)
+            self.assertFalse(bad, out)
+            self.assertIn("+ controller allowance 100), run", [l for l in out if "ESC longest spacing, 2nd" in l][0])
+            out, bad = verdict(runs_of(*logs), base, True, True)
+            self.assertTrue(bad)
+            self.assertIn("--strict-esc", [l for l in out if "ESC longest spacing, 2nd" in l][0])
 
         def test_counters_before_the_simulator_do_not_count(self):
             lines = block(40, 4, 2, 900, 900, 1381, 0) + block(50, 4, 2, 900, 900, 1381, 10) + block(60, 4, 2, 900, 500, 1381, 99)

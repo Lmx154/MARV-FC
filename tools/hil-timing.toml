@@ -1,6 +1,6 @@
 # The default HIL image's flight-core timing for tools/hil-timing.py, written by tools/hil-timing.py --record from
-# 3 runs: marv-v2-firmware-20261210-040801.log (sha256 af7de6e0b0e4556a), marv-v2-firmware-20261210-041203.log (sha256 370eb60a34bcfb7e), marv-v2-firmware-20261210-041605.log (sha256 89a06eca0bea2edd).
-# 15 pooled IMU1 and 15 pooled ESC 10 s windows; margins are the population sd of the pooled windows, rounded up to the us.
+# 6 runs: marv-v2-firmware-20261210-095255.log (sha256 365a279abafa275b), marv-v2-firmware-20261210-095657.log (sha256 70ac47ffd34913f0), marv-v2-firmware-20261210-100100.log (sha256 4d45137de702828a), marv-v2-firmware-20261210-100504.log (sha256 b6610923945e3456), marv-v2-firmware-20261210-100907.log (sha256 89bc030ea316ecb5), marv-v2-firmware-20261210-101310.log (sha256 98820a941f2888e5).
+# 30 pooled IMU1 and 30 pooled ESC 10 s windows; margins are the population sd of the pooled windows, rounded up to the us.
 # imu1.cap_us, esc.cap_us (2 missed 1 ms paces) and imu1.controller_allowance_us (a lab controller runs CascadedPid and its own law each step;
 # --controller adds it to gate A only) are fixed policy, not measured. Raising a figure is a decision: say why in the commit.
 [gate]
@@ -8,12 +8,12 @@ min_runs = 3
 waiting_runs_max_plus_one = 2
 
 [imu1]
-second_worst_us = 679
-margin_us = 110
+second_worst_us = 602
+margin_us = 71
 cap_us = 1000
 controller_allowance_us = 100
 
 [esc]
-second_worst_us = 1409
-margin_us = 204
+second_worst_us = 1673
+margin_us = 98
 cap_us = 2500
