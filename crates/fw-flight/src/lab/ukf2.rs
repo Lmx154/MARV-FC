@@ -22,16 +22,89 @@ pub const BB: usize = 8;
 pub const BAZ: usize = 9;
 pub const SIGMA_POINTS: usize = 2 * STATES + 1;
 pub const MEAS_MAX: usize = 6;
-pub const SLICE_UPDATE_DRAW: usize = 3;
-pub const SLICE_UPDATE_GAIN: usize = 4;
-pub const SLICES: usize = 5;
+pub const SLICES: usize = 8;
+pub const SLICE_UPDATE_GAIN: usize = SLICES - 1;
 pub const UT_ALPHA_RATIO: f32 = 1.0;
 pub const UT_BETA_RATIO: f32 = 2.0;
 pub const UT_KAPPA_COUNT: f32 = 0.0;
 pub const JITTER_FRAC: f32 = 1e-5;
 pub const P_TH_MAX_COV: f32 = 0.25;
 
-const PAIRS: [(usize, usize); SLICE_UPDATE_DRAW] = [(0, 2), (2, 6), (6, STATES)];
+const POINTS: usize = 2 * STATES;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Part {
+    PredictStart,
+    PredictChol(usize, usize),
+    PredictPoints(usize, usize),
+    PredictFinish,
+    UpdateStart,
+    UpdateChol(usize, usize),
+    DrawPoints(usize, usize),
+    DrawMean,
+    Pzz(usize, usize),
+    Pxz(usize, usize),
+    Gain,
+    Covariance(usize, usize),
+    Correct,
+}
+
+const PLAN: [&[Part]; SLICES] = [
+    &[Part::PredictStart, Part::PredictChol(0, STATES), Part::PredictPoints(0, 3)],
+    &[Part::PredictPoints(3, 8)],
+    &[Part::PredictPoints(8, 16)],
+    &[Part::PredictPoints(16, POINTS), Part::PredictFinish, Part::UpdateStart, Part::UpdateChol(0, 5)],
+    &[Part::UpdateChol(5, STATES), Part::DrawPoints(0, POINTS)],
+    &[Part::DrawMean, Part::Pzz(0, MEAS_MAX), Part::Pxz(0, 7)],
+    &[Part::Pxz(7, STATES), Part::Gain, Part::Covariance(0, 3)],
+    &[Part::Covariance(3, STATES), Part::Correct],
+];
+
+const fn stage_of(part: Part) -> (usize, usize, usize, usize) {
+    match part {
+        Part::PredictStart => (0, 0, 1, 1),
+        Part::PredictChol(a, b) => (1, a, b, STATES),
+        Part::PredictPoints(a, b) => (2, a, b, POINTS),
+        Part::PredictFinish => (3, 0, 1, 1),
+        Part::UpdateStart => (4, 0, 1, 1),
+        Part::UpdateChol(a, b) => (5, a, b, STATES),
+        Part::DrawPoints(a, b) => (6, a, b, POINTS),
+        Part::DrawMean => (7, 0, 1, 1),
+        Part::Pzz(a, b) => (8, a, b, MEAS_MAX),
+        Part::Pxz(a, b) => (9, a, b, STATES),
+        Part::Gain => (10, 0, 1, 1),
+        Part::Covariance(a, b) => (11, a, b, STATES),
+        Part::Correct => (12, 0, 1, 1),
+    }
+}
+
+const fn plan_covers_each_stage_once_in_order() -> bool {
+    let (mut stage, mut next) = (0, 0);
+    let mut s = 0;
+    while s < SLICES {
+        let parts = PLAN[s];
+        if parts.is_empty() {
+            return false;
+        }
+        let mut p = 0;
+        while p < parts.len() {
+            let (st, from, to, end) = stage_of(parts[p]);
+            if st != stage || from != next || to <= from || to > end {
+                return false;
+            }
+            next = to;
+            if next == end {
+                stage += 1;
+                next = 0;
+            }
+            p += 1;
+        }
+        s += 1;
+    }
+    let last = PLAN[SLICE_UPDATE_GAIN];
+    stage == 13 && matches!(last[last.len() - 1], Part::Correct)
+}
+
 const STATES_COUNT: f32 = STATES as f32;
 const LAMBDA_COUNT: f32 = UT_ALPHA_RATIO * UT_ALPHA_RATIO * (STATES_COUNT + UT_KAPPA_COUNT) - STATES_COUNT;
 const SPREAD_COUNT: f32 = STATES_COUNT + LAMBDA_COUNT;
@@ -78,8 +151,7 @@ const HEALTH_FLOPS: u32 = 3 * 11 + (STATES * STATES) as u32;
 const _: () = assert!(TH == 0 && BG == TH + 3 && PD == BG + 3 && VD == PD + 1 && BB == VD + 1 && BAZ == BB + 1 && STATES == BAZ + 1);
 const _: () = assert!(SPREAD_COUNT > 0.0 && WI_FRAC > 0.0 && WC0_RATIO >= 0.0 && MEAN_OUTER_RATIO >= 0.0);
 const _: () = assert!(WM0_FRAC + 2.0 * STATES_COUNT * WI_FRAC > 0.999_999 && WM0_FRAC + 2.0 * STATES_COUNT * WI_FRAC < 1.000_001);
-const _: () = assert!(SLICE_UPDATE_GAIN == SLICE_UPDATE_DRAW + 1 && SLICES == SLICE_UPDATE_GAIN + 1);
-const _: () = assert!(PAIRS[0].0 == 0 && PAIRS[0].1 == PAIRS[1].0 && PAIRS[1].1 == PAIRS[2].0 && PAIRS[2].1 == STATES);
+const _: () = assert!(plan_covers_each_stage_once_in_order());
 const _: () = assert!(3.0 * SPREAD_COUNT * P_TH_MAX_COV < core::f32::consts::PI * core::f32::consts::PI);
 const _: () = assert!(P_MIN_COV < P0_TILT_RAD * P0_TILT_RAD && P0_TILT_RAD * P0_TILT_RAD < P_TH_MAX_COV);
 const _: () = assert!(JITTER_FRAC > 0.0 && JITTER_FRAC < 1e-3);
@@ -191,10 +263,13 @@ const fn cholesky_flops(m: usize) -> u32 {
     m * (m + 1) * (2 * m + 1) / 6 + 2 * m * (m + 1)
 }
 
-fn cholesky<const D: usize>(a: &[[f32; D]; D], m: usize, scale: f32, work: &mut Ukf2Work) -> Option<[[f32; D]; D]> {
-    work.add(cholesky_flops(m), (m * (m + 1) / 2) as u32, 0);
-    let mut l = [[0.0; D]; D];
-    for i in 0..m {
+#[inline(always)]
+fn cholesky_rows<const D: usize>(a: &[[f32; D]; D], l: &mut [[f32; D]; D], (from, to): (usize, usize), scale: f32, work: &mut Ukf2Work) -> bool {
+    let to = to.min(D);
+    let from = from.min(to);
+    work.add(cholesky_flops(to) - cholesky_flops(from), ((to * (to + 1) - from * (from + 1)) / 2) as u32, 0);
+    for i in from..to {
+        l[i] = [0.0; D];
         for j in 0..=i {
             let mut s = scale * a[i][j];
             if i == j {
@@ -205,7 +280,7 @@ fn cholesky<const D: usize>(a: &[[f32; D]; D], m: usize, scale: f32, work: &mut 
             }
             if i == j {
                 if !(s.is_finite() && s > 0.0) {
-                    return None;
+                    return false;
                 }
                 l[i][i] = libm::sqrtf(s);
             } else {
@@ -213,7 +288,7 @@ fn cholesky<const D: usize>(a: &[[f32; D]; D], m: usize, scale: f32, work: &mut 
             }
         }
     }
-    Some(l)
+    true
 }
 
 impl Nominal {
@@ -271,6 +346,15 @@ pub struct Ukf2 {
     baro_used: Option<(Baro, f32)>,
     pzz: [[f32; MEAS_MAX]; MEAS_MAX],
     pxz: [[f32; MEAS_MAX]; STATES],
+    dh: [[f32; MEAS_MAX]; SIGMA_POINTS],
+    d0: [f32; 3],
+    gain_sa: [[f32; MEAS_MAX]; MEAS_MAX],
+    gain_k: [[f32; MEAS_MAX]; STATES],
+    gain_dx: ErrorState,
+    gain_idx: [usize; MEAS_MAX],
+    gain_n: usize,
+    gain_armed: bool,
+    baro_ok: bool,
     rates_lpf: [f32; 3],
     accel_lpf: [f32; 3],
     accel_last: [f32; 3],
@@ -338,6 +422,15 @@ impl Ukf2 {
             baro_used: None,
             pzz: [[0.0; MEAS_MAX]; MEAS_MAX],
             pxz: [[0.0; MEAS_MAX]; STATES],
+            dh: [[0.0; MEAS_MAX]; SIGMA_POINTS],
+            d0: [0.0; 3],
+            gain_sa: [[0.0; MEAS_MAX]; MEAS_MAX],
+            gain_k: [[0.0; MEAS_MAX]; STATES],
+            gain_dx: [0.0; STATES],
+            gain_idx: [0; MEAS_MAX],
+            gain_n: 0,
+            gain_armed: false,
+            baro_ok: false,
             rates_lpf: [0.0; 3],
             accel_lpf: [0.0; 3],
             accel_last: [0.0; 3],
@@ -473,22 +566,40 @@ impl Ukf2 {
         self.phase = 0;
     }
 
+    #[inline(always)]
     fn run_slice(&mut self) -> bool {
-        match self.phase {
-            0 => self.predict_start() && self.predict_pairs(PAIRS[0]),
-            1 => self.predict_pairs(PAIRS[1]),
-            2 => self.predict_pairs(PAIRS[2]) && self.predict_finish(),
-            SLICE_UPDATE_DRAW => self.update_draw(),
-            _ => self.update_gain(),
+        let Some(parts) = PLAN.get(self.phase) else {
+            return true;
+        };
+        for &part in parts.iter() {
+            if !self.run_part(part) {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[inline(always)]
+    fn run_part(&mut self, part: Part) -> bool {
+        match part {
+            Part::PredictStart => self.predict_start(),
+            Part::PredictChol(from, to) => cholesky_rows(&self.p, &mut self.l, (from, to), SPREAD_COUNT, &mut self.work),
+            Part::PredictPoints(from, to) => self.predict_points((from, to)),
+            Part::PredictFinish => self.predict_finish(),
+            Part::UpdateStart => self.update_start(),
+            Part::UpdateChol(from, to) => cholesky_rows(&self.p, &mut self.l, (from, to), SPREAD_COUNT, &mut self.work),
+            Part::DrawPoints(from, to) => self.draw_points((from, to)),
+            Part::DrawMean => self.draw_mean(),
+            Part::Pzz(from, to) => self.draw_pzz((from, to)),
+            Part::Pxz(from, to) => self.draw_pxz((from, to)),
+            Part::Gain => self.update_gain(),
+            Part::Covariance(from, to) => self.update_covariance((from, to)),
+            Part::Correct => self.update_correct(),
         }
     }
 
     fn predict_start(&mut self) -> bool {
         self.cycle_learns_bias = !self.armed;
-        let Some(l) = cholesky(&self.p, STATES, SPREAD_COUNT, &mut self.work) else {
-            return false;
-        };
-        self.l = l;
         let (q, at) = self.propagate(&[0.0; STATES], false);
         self.centre_q = q;
         self.centre_at_mps = at;
@@ -534,22 +645,26 @@ impl Ukf2 {
         d
     }
 
-    fn predict_pairs(&mut self, (from, to): (usize, usize)) -> bool {
-        for j in from..to {
-            let attitude = j < BG;
-            let mut plus = [0.0; STATES];
-            for i in 0..STATES {
-                plus[i] = self.l[i][j];
-            }
-            let minus = plus.map(|v| -v);
-            let dp = self.deviation(&plus, attitude);
-            let dm = self.deviation(&minus, attitude);
-            self.work.add((4 * STATES * (STATES + 1) / 2 + 4 * STATES) as u32, 0, 0);
+    fn sigma_column(&self, point: usize) -> (usize, ErrorState) {
+        let j = point / 2;
+        let mut chi = [0.0; STATES];
+        for i in 0..STATES {
+            let v = self.l[i][j];
+            chi[i] = if point.is_multiple_of(2) { v } else { -v };
+        }
+        (j, chi)
+    }
+
+    fn predict_points(&mut self, (from, to): (usize, usize)) -> bool {
+        for point in from..to.min(POINTS) {
+            let (j, chi) = self.sigma_column(point);
+            let d = self.deviation(&chi, j < BG);
+            self.work.add((2 * STATES * (STATES + 1) / 2 + 2 * STATES) as u32, 0, 0);
             for a in 0..STATES {
                 for b in a..STATES {
-                    self.s2[a][b] += WI_FRAC * (dp[a] * dp[b] + dm[a] * dm[b]);
+                    self.s2[a][b] += WI_FRAC * d[a] * d[b];
                 }
-                self.mean[a] += WI_FRAC * dp[a] + WI_FRAC * dm[a];
+                self.mean[a] += WI_FRAC * d[a];
             }
         }
         true
@@ -609,7 +724,7 @@ impl Ukf2 {
         self.last_aid_us = b.arrived_us;
     }
 
-    fn update_draw(&mut self) -> bool {
+    fn update_start(&mut self) -> bool {
         let rest = self.z_accepted && self.vertical && !self.armed;
         let mut init = false;
         if let Some(b) = self.z_baro.filter(|_| !self.vertical) {
@@ -636,52 +751,51 @@ impl Ukf2 {
             n += 1;
         }
         self.rows_n = n;
-        let tau = self.baro_used.map_or(0.0, |(_, t)| t);
-
-        let Some(l) = cholesky(&self.p, STATES, SPREAD_COUNT, &mut self.work) else {
-            return false;
-        };
         self.work.add(DOWN_FLOPS, 0, 0);
-        let head = self.head;
-        let d0 = down_in_body_norm(head.q);
-        let mut dh = [[0.0; MEAS_MAX]; SIGMA_POINTS];
-        for j in 0..STATES {
-            for (k, sign) in [(1 + 2 * j, 1.0), (2 + 2 * j, -1.0)] {
-                let mut chi = [0.0; STATES];
-                for i in 0..STATES {
-                    chi[i] = sign * l[i][j];
-                }
-                let down = if j < BG {
-                    let e = exp_rotvec([chi[TH], chi[TH + 1], chi[TH + 2]], &mut self.work);
-                    self.work.add(DOWN_FLOPS + 3, 0, 0);
-                    down_in_body_norm(rotate(e, head.q, &mut self.work))
-                } else {
-                    d0
+        self.d0 = down_in_body_norm(self.head.q);
+        self.dh[0] = [0.0; MEAS_MAX];
+        true
+    }
+
+    fn draw_points(&mut self, (from, to): (usize, usize)) -> bool {
+        let n = self.rows_n;
+        let tau = self.baro_used.map_or(0.0, |(_, t)| t);
+        let head_q = self.head.q;
+        let d0 = self.d0;
+        for point in from..to.min(POINTS) {
+            let (j, chi) = self.sigma_column(point);
+            let down = if j < BG {
+                let e = exp_rotvec([chi[TH], chi[TH + 1], chi[TH + 2]], &mut self.work);
+                self.work.add(DOWN_FLOPS + 3, 0, 0);
+                down_in_body_norm(rotate(e, head_q, &mut self.work))
+            } else {
+                d0
+            };
+            self.work.add(4 * n as u32, 0, 0);
+            for r in 0..n {
+                self.dh[1 + point][r] = match self.rows[r] {
+                    Row::Tilt(a) => down[a] - d0[a],
+                    Row::RestD => chi[PD],
+                    Row::RestV => chi[VD],
+                    Row::Baro => -chi[PD] + chi[VD] * tau + chi[BB],
                 };
-                self.work.add(4 * n as u32, 0, 0);
-                for r in 0..n {
-                    dh[k][r] = match self.rows[r] {
-                        Row::Tilt(a) => down[a] - d0[a],
-                        Row::RestD => chi[PD],
-                        Row::RestV => chi[VD],
-                        Row::Baro => -chi[PD] + chi[VD] * tau + chi[BB],
-                    };
-                }
             }
         }
+        true
+    }
 
+    fn draw_mean(&mut self) -> bool {
+        let n = self.rows_n;
+        let tau = self.baro_used.map_or(0.0, |(_, t)| t);
+        let head = self.head;
         let pts = SIGMA_POINTS as u32;
         let rows = n as u32;
-        self.work.add(
-            rows * (2 * (pts - 1) + 4) + pts * rows + rows * (rows + 1) / 2 * (3 * pts) + (STATES * (STATES + 1) / 2) as u32 * rows * 4,
-            0,
-            0,
-        );
+        self.work.add(rows * (2 * (pts - 1) + 4) + pts * rows, 0, 0);
         let mut dmean = [0.0; MEAS_MAX];
         for r in 0..n {
-            dmean[r] = (0..STATES).map(|j| WI_FRAC * dh[1 + 2 * j][r] + WI_FRAC * dh[2 + 2 * j][r]).sum();
+            dmean[r] = (0..STATES).map(|j| WI_FRAC * self.dh[1 + 2 * j][r] + WI_FRAC * self.dh[2 + 2 * j][r]).sum();
             let (z, h0) = match self.rows[r] {
-                Row::Tilt(a) => (self.z_down[a], d0[a]),
+                Row::Tilt(a) => (self.z_down[a], self.d0[a]),
                 Row::RestD => (0.0, head.pd),
                 Row::RestV => (0.0, head.vd),
                 Row::Baro => (self.baro_used.map_or(0.0, |(b, _)| b.h_m), -head.pd + head.vd * tau + head.bb),
@@ -690,22 +804,34 @@ impl Ukf2 {
         }
         for k in 0..SIGMA_POINTS {
             for r in 0..n {
-                dh[k][r] -= dmean[r];
+                self.dh[k][r] -= dmean[r];
             }
         }
-        for r in 0..n {
+        true
+    }
+
+    fn draw_pzz(&mut self, (from, to): (usize, usize)) -> bool {
+        let n = self.rows_n;
+        for r in from..to.min(n) {
+            self.work.add((r as u32 + 1) * 3 * SIGMA_POINTS as u32, 0, 0);
             for c in 0..=r {
-                let mut s = WC0_RATIO * dh[0][r] * dh[0][c];
+                let mut s = WC0_RATIO * self.dh[0][r] * self.dh[0][c];
                 for k in 1..SIGMA_POINTS {
-                    s += WI_FRAC * dh[k][r] * dh[k][c];
+                    s += WI_FRAC * self.dh[k][r] * self.dh[k][c];
                 }
                 self.pzz[r][c] = s;
                 self.pzz[c][r] = s;
             }
         }
-        for i in 0..STATES {
+        true
+    }
+
+    fn draw_pxz(&mut self, (from, to): (usize, usize)) -> bool {
+        let n = self.rows_n;
+        for i in from..to.min(STATES) {
+            self.work.add((i as u32 + 1) * n as u32 * 4, 0, 0);
             for r in 0..n {
-                self.pxz[i][r] = (0..=i).map(|j| WI_FRAC * l[i][j] * (dh[1 + 2 * j][r] - dh[2 + 2 * j][r])).sum();
+                self.pxz[i][r] = (0..=i).map(|j| WI_FRAC * self.l[i][j] * (self.dh[1 + 2 * j][r] - self.dh[2 + 2 * j][r])).sum();
             }
         }
         true
@@ -751,16 +877,13 @@ impl Ukf2 {
             }
             sa[a][a] += r_of[a];
         }
-        let Some(ls) = cholesky(&sa, ma, 1.0, &mut self.work) else {
+        let mut ls = [[0.0; MEAS_MAX]; MEAS_MAX];
+        if !cholesky_rows(&sa, &mut ls, (0, ma), 1.0, &mut self.work) {
             return false;
-        };
+        }
         let m32 = ma as u32;
         let s32 = STATES as u32;
-        self.work.add(
-            m32 * m32 + s32 * (2 * m32 * m32 + 2 * m32) + s32 * m32 * 2 + s32 * m32 * (2 * m32 + 1) + (STATES * (STATES + 1) / 2) as u32 * m32 * 4 + s32,
-            m32,
-            0,
-        );
+        self.work.add(m32 * m32 + s32 * (2 * m32 * m32 + 2 * m32) + s32 * m32 * 2 + s32, m32, 0);
         let mut inv_diag = [0.0; MEAS_MAX];
         for a in 0..ma {
             inv_diag[a] = 1.0 / ls[a][a];
@@ -795,20 +918,48 @@ impl Ukf2 {
                 dx[i] += k[i][a] * self.innov[idx[a]];
             }
         }
-        let mut g = [[0.0; MEAS_MAX]; STATES];
-        for i in 0..STATES {
+        self.gain_sa = sa;
+        self.gain_k = k;
+        self.gain_dx = dx;
+        self.gain_idx = idx;
+        self.gain_n = ma;
+        self.gain_armed = armed;
+        self.baro_ok = baro_ok;
+        true
+    }
+
+    fn update_covariance(&mut self, (from, to): (usize, usize)) -> bool {
+        let ma = self.gain_n;
+        let idx = self.gain_idx;
+        let m32 = ma as u32;
+        for i in from..to.min(STATES) {
+            self.work.add(m32 * (2 * m32 + 1) + (i as u32 + 1) * m32 * 4, 0, 0);
+            let mut g = [0.0; MEAS_MAX];
             for a in 0..ma {
-                g[i][a] = (0..ma).map(|b| k[i][b] * sa[b][a]).sum::<f32>() - self.pxz[i][idx[a]];
+                g[a] = (0..ma).map(|b| self.gain_k[i][b] * self.gain_sa[b][a]).sum::<f32>() - self.pxz[i][idx[a]];
             }
-        }
-        for i in 0..STATES {
             for j in 0..=i {
-                let d: f32 = (0..ma).map(|a| g[i][a] * k[j][a] - k[i][a] * self.pxz[j][idx[a]]).sum();
-                let v = self.p[i][j] + d;
-                self.p[i][j] = v;
-                self.p[j][i] = v;
+                let d: f32 = (0..ma).map(|a| g[a] * self.gain_k[j][a] - self.gain_k[i][a] * self.pxz[j][idx[a]]).sum();
+                self.s2[i][j] = self.p[i][j] + d;
             }
         }
+        true
+    }
+
+    fn update_correct(&mut self) -> bool {
+        let fuse = !(self.armed && !self.gain_armed);
+        let dx = if fuse {
+            for i in 0..STATES {
+                for j in 0..=i {
+                    let v = self.s2[i][j];
+                    self.p[i][j] = v;
+                    self.p[j][i] = v;
+                }
+            }
+            self.gain_dx
+        } else {
+            [0.0; STATES]
+        };
         if self.z_accepted {
             self.stats.fused = self.stats.fused.wrapping_add(1);
         } else {
@@ -816,7 +967,7 @@ impl Ukf2 {
         }
         self.apply(&dx);
         if let Some((b, tau)) = self.baro_used {
-            if baro_ok {
+            if fuse && self.baro_ok {
                 self.last_aid_us = b.arrived_us;
                 self.stats.baro_fused = self.stats.baro_fused.wrapping_add(1);
             } else {

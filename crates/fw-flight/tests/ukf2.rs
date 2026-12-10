@@ -487,9 +487,14 @@ const CYCLES_PER_FLOP: u32 = 3;
 const CYCLES_PER_ROOT: u32 = 14;
 const CYCLES_PER_CALL: u32 = 150;
 const STEP_BUDGET_CYCLES: u32 = 22_000;
+const STEP_TARGET_CYCLES: u32 = 10_600;
 
 fn cycles(w: &Ukf2Work) -> u32 {
     CYCLES_PER_FLOP * w.flops + CYCLES_PER_ROOT * w.roots + CYCLES_PER_CALL * w.calls
+}
+
+fn spread_ok(worst_step: u32, whole_cycle: u32) -> bool {
+    worst_step <= STEP_TARGET_CYCLES && 2 * worst_step * SLICES as u32 <= 3 * whole_cycle
 }
 
 #[test]
@@ -547,4 +552,11 @@ fn ukf2_no_step_does_more_than_one_slice_of_the_unscented_cycle() {
     assert!(worst_step <= STEP_BUDGET_CYCLES, "worst step {worst_step} cycles");
     assert!(worst_step <= 2 * worst_cycle / SLICES as u32, "a slice above twice the even share: {worst_step} of {worst_cycle}");
     assert!(worst_cycle > STEP_BUDGET_CYCLES, "the whole cycle fits one step: the decimation buys nothing");
+    assert!(spread_ok(worst_step, worst_cycle), "worst step {worst_step} cycles above {STEP_TARGET_CYCLES} or above 1.5 times the even share of {worst_cycle}");
+    let c: Vec<u32> = per_slice.iter().map(cycles).collect();
+    let heaviest = (0..SLICES).max_by_key(|&i| c[i]).unwrap_or(0);
+    let (a, b) = if heaviest + 1 < SLICES { (heaviest, heaviest + 1) } else { (heaviest - 1, heaviest) };
+    let burst = c[a] + c[b] - cycles(&nominal);
+    println!("burst variant: slices {a} and {b} in one step, {burst} cycles against target {STEP_TARGET_CYCLES} and 1.5 times the even share {}", 3 * worst_cycle / (2 * SLICES as u32));
+    assert!(!spread_ok(burst, worst_cycle), "the spread check passes a burst of {burst} cycles: it proves nothing");
 }
