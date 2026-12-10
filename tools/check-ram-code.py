@@ -3,7 +3,7 @@
 `core1_main` starts, the flight core makes no XIP access. Checked from core 1's entry, embassy-rp's `core1_startup`
 (it runs `spawn_core1`'s closure, which calls `core1_main`), so the code before `core1_main` is held to it too.
 
-Usage: tools/check-ram-code.py <elf> [--by-archive [--map <map>]] [--entry-task REGEX] [--cores FILE] [--hil] [--est NAME] [--panic-ratchet]
+Usage: tools/check-ram-code.py <elf> [--by-archive [--map <map>]] [--entry-task REGEX] [--cores FILE] [--hil] [--est NAME] [--ctl NAME] [--panic-ratchet]
 
 A static may-reach closure over the linked Thumb ELF, from the flight core's roots:
   roots      tools/cores.toml [core1]: `entry` (core1_startup), each of `interrupts`, and each of `optional` (the park
@@ -26,9 +26,11 @@ The same check, with no terminals, over two more closures:
 the DShot critical-section callers are gone, so a vector for PIO2_IRQ_0 fails the ownership check) and fails on any symbol
 matching [hil] forbidden_symbols, or on no symbol of [hil] code_symbol; without --hil a symbol of code_symbol fails.
 Controls-lab code (I1): tools/cores.toml [lab] code_symbol, fw-flight's lab module (its feature lab), by the estimator variant's
-[est.<NAME>] lab: with lab = false any such symbol fails (the default image and every non-lab variant; the negative control
-lab-negative links it into the default image); with lab = true (a lab estimator, flown in HIL only) the image must hold at least
-one, and no build of another variant may.
+[est.<NAME>] lab and the controller variant's [ctl.<NAME>] lab (NAME from --ctl, the build's feature ctl-<NAME>, or [ctl]
+default): when both are false any such symbol fails (the default image and every non-lab variant; the negative control
+lab-negative links it into the default image); when either is true (a lab estimator or a lab controller, flown in HIL only) the
+image must hold at least one, and no build of another variant may. A controller lives inside the flight step, so its [ctl.<NAME>]
+data_roots must be empty.
 Software double precision (I5): a function of the core-1 closure that calls a routine of [core1.double] routines
 (compiler_builtins' __aeabi_d*, __adddf3 and kin) must match one of [core1.double.callers], at most as many callers per entry
 as declared (a ratchet, every build); with --panic-ratchet (the default build) also exactly as many.
@@ -63,6 +65,7 @@ if __name__ == "__main__" and "--cores" in sys.argv[1:-1]:
     CORES_PATH = sys.argv[sys.argv.index("--cores") + 1]
 HIL = __name__ == "__main__" and "--hil" in sys.argv[1:]
 EST_ARG = sys.argv[sys.argv.index("--est") + 1] if "--est" in sys.argv[1:-1] else None
+CTL_ARG = sys.argv[sys.argv.index("--ctl") + 1] if "--ctl" in sys.argv[1:-1] else None
 CORES_SHOWN = os.path.relpath(CORES_PATH, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if CORES_SHOWN.startswith(".."):
     CORES_SHOWN = os.path.abspath(CORES_PATH)
@@ -139,6 +142,22 @@ try:
     EST = EST_ARG or _est["default"]
     if EST not in EST_VARIANTS:
         raise TypeError(f"--est {EST!r}: no [est.{EST}] table (variants: {', '.join(sorted(EST_VARIANTS))})")
+    _ctl = CORES["ctl"]
+    if not isinstance(_ctl, dict):
+        raise TypeError("[ctl] must be a table")
+    _typed(_ctl, "ctl", "default", "str")
+    CTL_VARIANTS = {_n: _v for _n, _v in _ctl.items() if isinstance(_v, dict)}
+    for _n, _v in CTL_VARIANTS.items():
+        _typed(_v, f"ctl.{_n}", "data_roots", "strs")
+        if not isinstance(_v.get("lab"), bool):
+            raise TypeError(f"[ctl.{_n}] lab must be true or false, got {_v.get('lab')!r}")
+        if _v["data_roots"]:
+            raise TypeError(f"[ctl.{_n}] data_roots is not empty: a controller lives inside the flight step")
+    if _ctl["default"] not in CTL_VARIANTS:
+        raise TypeError(f"[ctl] default {_ctl['default']!r} has no [ctl.{_ctl['default']}] table")
+    CTL = CTL_ARG or _ctl["default"]
+    if CTL not in CTL_VARIANTS:
+        raise TypeError(f"--ctl {CTL!r}: no [ctl.{CTL}] table (variants: {', '.join(sorted(CTL_VARIANTS))})")
     PANIC_HANDLERS = [re.compile(p) for p in _pt["handlers"]]
     PANIC_ENTRIES = {re.compile(k): v for k, v in _pt["callers"].items()}
     ROOTS = ([(CORES["core1"]["entry"], True)] + [("^" + re.escape(n) + "$", True) for n in CORES["core1"]["interrupts"]]
@@ -720,19 +739,21 @@ def lab_verdict(elf):
     where = f"{CORES_SHOWN} [lab] code_symbol"
     names = [v[2] for v in elf.funcs.values()] + list(elf.onames)
     code = sorted({n for n in names if LAB_CODE.search(n)})
-    if EST_VARIANTS[EST]["lab"]:
+    est_lab, ctl_lab = EST_VARIANTS[EST]["lab"], CTL_VARIANTS[CTL]["lab"]
+    rule = f"[est.{EST}] lab = {str(est_lab).lower()}, [ctl.{CTL}] lab = {str(ctl_lab).lower()}"
+    if est_lab or ctl_lab:
         if not code:
             print("  FAIL: no controls-lab code in a lab variant's image")
-            print(f"FAIL check-ram-code lab: {LAB_CODE.pattern} | {where}, [est.{EST}] lab = true | no symbol of the ELF: --est {EST} on a build without its lab estimator")
+            print(f"FAIL check-ram-code lab: {LAB_CODE.pattern} | {where}, {rule} | no symbol of the ELF: --est {EST} --ctl {CTL} on a build without its lab code")
             return True
-        print(f"  PASS: {len(code)} controls-lab symbols, allowed by [est.{EST}] lab = true (/{LAB_CODE.pattern}/, {where}): a lab image, HIL only")
+        print(f"  PASS: {len(code)} controls-lab symbols, allowed by {rule} (/{LAB_CODE.pattern}/, {where}): a lab image, HIL only")
         return False
     if code:
         print(f"  FAIL: controls-lab code in the image: {len(code)} symbols")
         for n in code[:10]:
-            print(f"FAIL check-ram-code lab: {n[:120]} | {where}, [est.{EST}] lab = false | lab code in an image of a variant that is no lab estimator")
+            print(f"FAIL check-ram-code lab: {n[:120]} | {where}, {rule} | lab code in an image of a variant that is no lab estimator or controller")
         return True
-    print(f"  PASS: no symbol of this ELF is controls-lab code (/{LAB_CODE.pattern}/, {where}, [est.{EST}] lab = false)")
+    print(f"  PASS: no symbol of this ELF is controls-lab code (/{LAB_CODE.pattern}/, {where}, {rule})")
     return False
 
 
@@ -941,6 +962,11 @@ def main():
         if i + 1 >= len(args):
             fail("--est needs a variant name")
         del args[i : i + 2]
+    if "--ctl" in args:
+        i = args.index("--ctl")
+        if i + 1 >= len(args):
+            fail("--ctl needs a variant name")
+        del args[i : i + 2]
     archives = "--by-archive" in args
     args = [a for a in args if a != "--by-archive"]
     map_path = None
@@ -963,7 +989,7 @@ def main():
             fail("--cores needs a file")
         del args[i : i + 2]
     if len(args) != 1:
-        fail("usage: tools/check-ram-code.py <elf> [--by-archive [--map <map>]] [--entry-task REGEX] [--cores FILE] [--hil] [--est NAME] [--panic-ratchet]")
+        fail("usage: tools/check-ram-code.py <elf> [--by-archive [--map <map>]] [--entry-task REGEX] [--cores FILE] [--hil] [--est NAME] [--ctl NAME] [--panic-ratchet]")
     path = args[0]
     elf = Elf(path)
     if entry_task:

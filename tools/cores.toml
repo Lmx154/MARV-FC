@@ -99,3 +99,18 @@ lab = false
 [est.ekf1]
 data_roots = ["EKF1"]
 lab = true
+
+[est.ekf2]
+data_roots = ["EKF2"]
+lab = true
+
+[ctl]
+default = "pid"
+
+[ctl.pid]
+data_roots = []
+lab = false
+
+[ctl.lqr]
+data_roots = []
+lab = true

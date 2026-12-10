@@ -9,13 +9,15 @@ ram_out="$(mktemp)"
 ratchet=()
 [ -z "$features" ] && ratchet=(--panic-ratchet)
 est=()
+ctl=()
 for f in ${features//,/ }; do
     [[ "$f" == est-* ]] && est+=(--est "${f#est-}")
+    [[ "$f" == ctl-* ]] && ctl+=(--ctl "${f#ctl-}")
 done
 hil=()
 [[ " ${features//,/ } " == *" hil "* ]] && hil=(--hil)
 [[ " ${features//,/ } " == *" hil-motor-negative "* ]] && hil=(--hil)
-python3 tools/check-ram-code.py "$elf" "${ratchet[@]}" "${hil[@]}" "${est[@]}" | tee -a "$log" "$ram_out"
+python3 tools/check-ram-code.py "$elf" "${ratchet[@]}" "${hil[@]}" "${est[@]}" "${ctl[@]}" | tee -a "$log" "$ram_out"
 check=${PIPESTATUS[0]}
 want=0
 [[ " ${features//,/ } " == *" ram-negative "* ]] && want=1
