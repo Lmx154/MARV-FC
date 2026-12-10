@@ -1106,7 +1106,7 @@ fn contract_a_non_finite_torque_gives_the_pid_torque_latched_until_reset_and_the
 }
 
 #[test]
-fn reset_returns_the_law_and_its_estimate_to_a_fresh_start_bit_for_bit_keeping_only_its_counters() {
+fn reset_keeps_the_learned_estimate_bit_for_bit_and_restarts_the_filters_and_the_rest_as_fresh() {
     let run = |c: &mut CtlContract<AdaptiveIndi>, k0: u64, window: core::ops::Range<u64>| {
         let mut quad = Quad::card(0.75);
         let mut out = Vec::new();
@@ -1123,26 +1123,127 @@ fn reset_returns_the_law_and_its_estimate_to_a_fresh_start_bit_for_bit_keeping_o
     let first = run(&mut used, 0, 200..300);
     assert_ne!(used.law().feedback_nm(), [0.0; 3]);
     assert_ne!(used.law().gain_ratio(), [GAIN_START_RATIO; 3]);
+    let learned = (bits3(used.law().gain_ratio()), bits3(used.law().estimate_cov()));
     let counters = (used.law().model_entries(), used.law().model_steps(), used.law().adapt_steps());
     assert_eq!((counters.0, counters.1), (1, 100));
     used.reset();
     let law = used.law();
     let fresh_law = AdaptiveIndi::new();
     assert_eq!(
-        [law.feedback_nm(), law.model_nm(), law.lag_state_nm(), law.accel_nm(), law.filtered_torque_nm(), law.gain_ratio(), law.estimate_cov()],
+        [law.feedback_nm(), law.model_nm(), law.lag_state_nm(), law.accel_nm(), law.filtered_torque_nm()],
         [
             fresh_law.feedback_nm(),
             fresh_law.model_nm(),
             fresh_law.lag_state_nm(),
             fresh_law.accel_nm(),
-            fresh_law.filtered_torque_nm(),
-            fresh_law.gain_ratio(),
-            fresh_law.estimate_cov()
+            fresh_law.filtered_torque_nm()
         ]
     );
+    assert_eq!((bits3(law.gain_ratio()), bits3(law.estimate_cov())), learned);
     assert!(law.on_model() && !law.adapting());
     assert_eq!((law.model_entries(), law.model_steps(), law.adapt_steps()), counters);
     let mut fresh = contract(AdaptiveIndi::new());
-    assert_eq!(run(&mut used, 10_000, 100..150), run(&mut fresh, 10_000, 100..150));
+    assert_ne!(run(&mut used, 10_000, 100..150), run(&mut fresh, 10_000, 100..150));
     assert_eq!(first, run(&mut contract(AdaptiveIndi::new()), 0, 200..300));
+    let mut unlearned = contract(AdaptiveIndi::new());
+    run(&mut unlearned, 0, 0..steps(3.0));
+    assert_eq!(unlearned.law().adapt_steps(), [0; 3]);
+    assert_ne!(unlearned.law().feedback_nm(), [0.0; 3]);
+    unlearned.reset();
+    assert_eq!(run(&mut unlearned, 10_000, 100..150), run(&mut contract(AdaptiveIndi::new()), 10_000, 100..150));
+}
+
+#[test]
+fn a_latched_fallback_returns_the_learned_estimate_to_nominal_at_the_reset_and_without_one_the_reset_keeps_it() {
+    let mut seen = Vec::new();
+    for poison in [false, true] {
+        let mut c = contract(AdaptiveIndi::new());
+        let mut quad = Quad::card(1.25);
+        let a = steps(ADAPT_S);
+        fly(&mut c, &mut quad, 0..a, excitation, erpm, |_, _, _, _| {});
+        tell(&mut c, &mut quad, Telemetry::Erpm);
+        let mut nav = quad.nav(a);
+        if poison {
+            nav.rates_rads[1] = f32::NAN;
+        }
+        c.update(&nav, &excitation(a), &quad.limited).unwrap();
+        assert_eq!(c.fallen_back(), poison);
+        let (learned, cov, counts) = (c.law().gain_ratio(), c.law().estimate_cov(), c.law().adapt_steps());
+        assert!(learned.iter().all(|g| (g - 0.8).abs() <= 0.8 * CONVERGE_TOL_FRAC), "{learned:?}");
+        c.reset();
+        let law = c.law();
+        seen.push(format!("poisoned {poison}: estimate {learned:?} cov {cov:?} -> after the reset {:?} cov {:?}", law.gain_ratio(), law.estimate_cov()));
+        assert!(!c.fallen_back());
+        assert_eq!(c.fallbacks(), u32::from(poison));
+        assert_eq!(law.adapt_steps(), counts);
+        if poison {
+            assert_eq!((law.gain_ratio(), law.estimate_cov()), ([GAIN_START_RATIO; 3], [ESTIMATE_START_COV; 3]), "{}", seen.join("\n"));
+        } else {
+            assert_eq!((bits3(law.gain_ratio()), bits3(law.estimate_cov())), (bits3(learned), bits3(cov)), "{}", seen.join("\n"));
+        }
+        let once = bits3(law.gain_ratio());
+        c.reset();
+        assert_eq!(bits3(c.law().gain_ratio()), once);
+    }
+    println!("{}", seen.join("\n"));
+}
+
+const DISARM_S: f64 = 1.0;
+const WARM_OF_COLD_DEVIATION_RATIO: f64 = 0.5;
+
+fn second_flight<L: TorqueLaw>(c: &mut CtlContract<L>, scale: f64, axis: usize, k0: u64) -> Vec<f64> {
+    let mut quad = Quad::card(scale);
+    let l = k0 + steps(LEVEL_S);
+    let sp = move |k: u64| if k < l { level() } else { attitude(about(axis, STEP_RAD)) };
+    let mut y = Vec::new();
+    fly(c, &mut quad, k0..l + steps(STEP_S), sp, erpm, |k, _, quad, _| {
+        if k >= l {
+            y.push(quad.angle_rad(axis));
+        }
+    });
+    assert_eq!(c.fallbacks(), 0);
+    y
+}
+
+fn deviation_rad(y: &[f64], design: &[f64]) -> f64 {
+    (y.iter().zip(design).map(|(a, b)| (a - b) * (a - b)).sum::<f64>() / y.len() as f64).sqrt()
+}
+
+#[test]
+fn the_estimate_learned_in_one_flight_survives_a_disarm_and_arm_and_brings_the_next_step_closer_to_the_design_than_a_cold_law() {
+    let mut seen = Vec::new();
+    for axis in 0..3 {
+        let design = second_flight(&mut contract(AdaptiveIndi::new()), 1.0, axis, 0);
+        for scale in [0.75, 1.25] {
+            let truth = (1.0 / scale) as f32;
+            let mut warm = contract(AdaptiveIndi::new());
+            let mut quad = Quad::card(scale);
+            let a = steps(ADAPT_S);
+            fly(&mut warm, &mut quad, 0..a, excitation, erpm, |_, _, _, _| {});
+            let learned = warm.law().gain_ratio();
+            let d = a + steps(DISARM_S);
+            let mut rest = Quad::card(scale);
+            let ground = Setpoint::Attitude {
+                attitude_quat: [1.0, 0.0, 0.0, 0.0],
+                heading_rate_rads: 0.0,
+                thrust_n: 0.0,
+            };
+            for k in a..d {
+                warm.reset();
+                warm.set_rotor_hz([None; 4], true);
+                warm.update(&rest.nav(k), &ground, &NO_LIMIT).unwrap();
+                assert_eq!(bits3(warm.law().gain_ratio()), bits3(learned), "disarmed step {k}");
+            }
+            warm.reset();
+            let y_warm = second_flight(&mut warm, scale, axis, d);
+            let y_cold = second_flight(&mut contract(AdaptiveIndi::new()), scale, axis, d);
+            let (dw, dc) = (deviation_rad(&y_warm, &design), deviation_rad(&y_cold, &design));
+            seen.push(format!(
+                "axis {axis} inertia x{scale}: true ratio {truth:.3}, carried estimate {learned:?}, rms deviation from the nominal-inertia step warm {dw:.2e} rad cold {dc:.2e} rad"
+            ));
+            assert!((learned[axis] - truth).abs() <= truth * CONVERGE_TOL_FRAC, "{}", seen.join("\n"));
+            assert!(dw <= WARM_OF_COLD_DEVIATION_RATIO * dc, "{}", seen.join("\n"));
+        }
+    }
+    println!("{}", seen.join("\n"));
 }

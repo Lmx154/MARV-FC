@@ -66,6 +66,9 @@ pub struct LawInput<'a> {
 pub trait TorqueLaw {
     fn torque_nm(&mut self, input: &LawInput) -> [f32; 3];
     fn reset(&mut self);
+    fn forget(&mut self) {
+        self.reset();
+    }
     fn set_speed_limit_xy(&mut self, _speed_mps: f32) {}
     fn set_gains(&mut self, _gains: &Gains) {}
     fn set_thrust_ref(&mut self, _weight_ref_n: f32, _pilot_thrust_max_g: f32) {}
@@ -182,7 +185,11 @@ impl<L: TorqueLaw> Controller for CtlContract<L> {
 
     fn reset(&mut self) {
         self.pid.reset();
-        self.law.reset();
+        if self.fallen_back {
+            self.law.forget();
+        } else {
+            self.law.reset();
+        }
         self.t_prev_us = None;
         self.torque_nm = [0.0; 3];
         self.fallen_back = false;

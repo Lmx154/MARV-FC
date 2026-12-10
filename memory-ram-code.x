@@ -15,20 +15,20 @@
  * build hil,est-eskf2: ELF sha256 8d9b8108cdaf8d2197713ad094c11bb6c163e8ed7ebfde1f1a088cb99dc9ffbc, 267 lines
  * build est-mahony-baro: ELF sha256 a288d21aec1fa1b2efe6b9ba8cc57a189a5ad68bbba146aafda2229da9d3630e, 270 lines
  * build hil,est-mahony-baro: ELF sha256 8c1c126b1f74efac03282f3b2dce126a52b896ab106628b445cb798096afe6b1, 251 lines
- * build hil,est-ekf1: ELF sha256 fb82e666c22a851a4b25f57fd943346b0884f4b681273b4679c05dbac008716c, 247 lines
- * build hil,est-ekf2: ELF sha256 f90bc941d3303c4696dfc321d92bec79b81e8b61f69ded3d06535195c7f74976, 251 lines
- * build hil,est-ukf2: ELF sha256 8f3a180003efd3786dc7aca279c9a45101e6581ff05f6d2ba760948b09b62500, 253 lines
- * build hil,ctl-lqr: ELF sha256 fb4167d555c4e4b6fbe50d0baec681ee53d723bfe503ed5ce3ddd68daf581283, 275 lines
- * build hil,ctl-lqi: ELF sha256 91b2c5000b4431d024460d09bc473b4057ac4944732c78b190f4631a5173006f, 275 lines
- * build hil,ctl-so3: ELF sha256 6ddadda0823ac44d759a7b341489c4e6e54a374c57c3d7bb1c4949e7d518c1c6, 275 lines
- * build hil,ctl-ladrc: ELF sha256 303c73fdfb3719e21a7636568195bff6f4e9b61f1043d4226fdfa0a05830ecd0, 274 lines
- * build hil,ctl-indi: ELF sha256 6bd0bc30467e13fa5076eefe4b51618ae1e0a48963bf6498c1d1ce68aa524169, 276 lines
- * build hil,ctl-aindi: ELF sha256 1e9a4bb1a6ee1c18576c51ca20e9ce5c230620928d3eabf6c11ad25684da7771, 279 lines
- * build hil,ctl-geol1: ELF sha256 15f764b79bcd43e46a654b59f0bf0bc64feda8cecbf17731d4d13848e7ebe3f1, 278 lines
- * build hil,ctl-stsmc: ELF sha256 d7c1e4924bfe11d0ef4d967165ff5dde9e2a01b1f5eca1de30ca96f653cc5c6c, 274 lines
- * build hil,ctl-empc: ELF sha256 f940bb04850c80ef284efc601d31d2978365ca18aa46a507376989843bd26ad2, 276 lines
- * build hil,ctl-lmpc: ELF sha256 b70fe643198edd77caa800de7cda70372bf2caef1834ed2fd912d62df77481b1, 282 lines
- * 397 lines; 27 functions with more than one line form. */
+ * build hil,est-ekf1: ELF sha256 4b4b3316d3196d85f7afade532248c8ddb91d321a2dadf2129d778775910313a, 247 lines
+ * build hil,est-ekf2: ELF sha256 f2ecbb850946f8775933dfbe195564147e899594be63bfd24b8ac8afeee402b0, 251 lines
+ * build hil,est-ukf2: ELF sha256 465f4c62406589e2cba5d1a63dce261dde19b572d4aabb0f8d1f06421293b280, 253 lines
+ * build hil,ctl-lqr: ELF sha256 611511d68cfba7b747c9cdc9568e63a449310f1c4a11ac234be2bb09154c6e6b, 275 lines
+ * build hil,ctl-lqi: ELF sha256 a5911aa7fa1942fb2a6231c6d22de16aaaaaf85d7f61f8229bdbe0e3177f8ffd, 275 lines
+ * build hil,ctl-so3: ELF sha256 9a017ad788ede76b59078ffac8923aea0bab637f79bc0bfb585783c4f136fc8c, 275 lines
+ * build hil,ctl-ladrc: ELF sha256 264731d296b08861ab03d8ffc258a8accd3a2beca45056e43ce465638744bc5e, 274 lines
+ * build hil,ctl-indi: ELF sha256 ead2a2c4f4d8453fb4b59d76571d06cba8f60aeb3b08f76ec40b888f6684a1ed, 277 lines
+ * build hil,ctl-aindi: ELF sha256 0bba8fbcff0b0d54c9a08b73ef8d698ca3f0be915e14ff1a743ddc6bffa47efa, 280 lines
+ * build hil,ctl-geol1: ELF sha256 998174b4befc575f73eb0f0e1f37be557137e981af9199471049e10b699e0d47, 278 lines
+ * build hil,ctl-stsmc: ELF sha256 0306db088b6b6f9d423f9580e90a24a73f0b20b39a52f8b0930ffdfc50994d4e, 274 lines
+ * build hil,ctl-empc: ELF sha256 cc38ac64d5341f11abe5402e6acd7ba8b665e9c9fe6d6ae8c1ffb75245b186e6, 276 lines
+ * build hil,ctl-lmpc: ELF sha256 4d8d308804f429798bff0d91d5d0f30a4908a6dc0b5e2a8fb41e1b1f636ed16f, 282 lines
+ * 399 lines; 27 functions with more than one line form. */
 *(.text.DMA_IRQ_0*)
 *(.text.IO_IRQ_BANK0*)
 *(.text.PIO2_IRQ_0*)
@@ -355,6 +355,7 @@
 *(.text._RNvXs1_NtCs*_16marv_v2_firmware6flightNtB5_7StepperNtNtCs*_9fw_flight3imu10SampleSink6sample*)
 *(.text._RNvXs1_NtCs*_9fw_flight8eskf_outNtB5_9EskfSteerNtNtB7_3gnc9Estimator6update*)
 *(.text._RNvXs1_NtNtCs*_9fw_flight3lab13adaptive_indiNtB5_12AdaptiveIndiNtNtB7_3ctl9TorqueLaw12set_rotor_hz*)
+*(.text._RNvXs1_NtNtCs*_9fw_flight3lab13adaptive_indiNtB5_12AdaptiveIndiNtNtB7_3ctl9TorqueLaw5reset*)
 *(.text._RNvXs1_NtNtCs*_9fw_flight3lab13adaptive_indiNtB5_12AdaptiveIndiNtNtB7_3ctl9TorqueLaw9torque_nm*)
 *(.text._RNvXs1_NtNtCs*_9fw_flight3lab4indiNtB5_4IndiNtNtB7_3ctl9TorqueLaw12set_rotor_hz*)
 *(.text._RNvXs1_NtNtCs*_9fw_flight3lab4indiNtB5_4IndiNtNtB7_3ctl9TorqueLaw9torque_nm*)
@@ -383,6 +384,7 @@
 *(.text._RNvXs_NtNtCs*_9fw_flight3lab3ctlINtB4_11CtlContractNtNtB6_3lqr3LqrENtNtB8_3gnc10Controller6updateCs*_16marv_v2_firmware*)
 *(.text._RNvXs_NtNtCs*_9fw_flight3lab3ctlINtB4_11CtlContractNtNtB6_3so33So3ENtNtB8_3gnc10Controller6updateCs*_16marv_v2_firmware*)
 *(.text._RNvXs_NtNtCs*_9fw_flight3lab3ctlINtB4_11CtlContractNtNtB6_4empc4EmpcENtNtB8_3gnc10Controller6updateCs*_16marv_v2_firmware*)
+*(.text._RNvXs_NtNtCs*_9fw_flight3lab3ctlINtB4_11CtlContractNtNtB6_4indi4IndiENtNtB8_3gnc10Controller5resetCs*_16marv_v2_firmware*)
 *(.text._RNvXs_NtNtCs*_9fw_flight3lab3ctlINtB4_11CtlContractNtNtB6_4indi4IndiENtNtB8_3gnc10Controller6updateCs*_16marv_v2_firmware*)
 *(.text._RNvXs_NtNtCs*_9fw_flight3lab3ctlINtB4_11CtlContractNtNtB6_4lmpc4LmpcENtNtB8_3gnc10Controller5resetCs*_16marv_v2_firmware*)
 *(.text._RNvXs_NtNtCs*_9fw_flight3lab3ctlINtB4_11CtlContractNtNtB6_4lmpc4LmpcENtNtB8_3gnc10Controller6updateCs*_16marv_v2_firmware*)

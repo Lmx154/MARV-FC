@@ -362,6 +362,15 @@ impl TorqueLaw for AdaptiveIndi {
     }
 
     fn reset(&mut self) {
+        let kept = self.axes;
+        self.forget();
+        for (axis, k) in self.axes.iter_mut().zip(kept) {
+            axis.gain_ratio = k.gain_ratio;
+            axis.estimate_cov = k.estimate_cov;
+        }
+    }
+
+    fn forget(&mut self) {
         *self = AdaptiveIndi {
             rotor_hz: self.rotor_hz,
             model_entries: self.model_entries,
