@@ -269,6 +269,10 @@ static CTL_RESIDUAL: [AtomicU32; 3] = [AtomicU32::new(0), AtomicU32::new(0), Ato
 static CTL_LTV_STEPS: AtomicU32 = AtomicU32::new(0);
 
 #[cfg(feature = "ctl-ltvmpc")]
+static LTV_WORK: static_cell::ConstStaticCell<fw_flight::lab::ltvmpc::LtvWork> =
+    static_cell::ConstStaticCell::new(fw_flight::lab::ltvmpc::LtvWork::NONE);
+
+#[cfg(feature = "ctl-ltvmpc")]
 static CTL_LMPC_STEPS: AtomicU32 = AtomicU32::new(0);
 
 #[cfg(feature = "ctl-ltvmpc")]
@@ -281,7 +285,6 @@ static CTL_LTV_RESIDUAL: [AtomicU32; 3] = [AtomicU32::new(0), AtomicU32::new(0),
 pub struct LabController(
     CtlContract<BoardLaw>,
     #[cfg(feature = "ctl-plantest")] fw_flight::lab::link::Core1Link<'static>,
-    #[cfg(feature = "ctl-ltvmpc")] fw_flight::lab::ltvmpc::LtvLink<'static>,
 );
 
 #[cfg(feature = "lab-ctl")]
@@ -291,8 +294,6 @@ impl Controller for LabController {
         if let Some((plan, age_us)) = self.1.take_plan(nav.t_us) {
             self.0.set_plan(&plan, age_us);
         }
-        #[cfg(feature = "ctl-ltvmpc")]
-        self.1.take_plan(nav.t_us, |plan, age_us| self.0.set_ltv_plan(plan, age_us));
         let out = self.0.update(nav, sp, limited);
         CTL_FALLBACKS.store(self.0.fallbacks(), Ordering::Relaxed);
         #[cfg(any(feature = "ctl-indi", feature = "ctl-aindi"))]
@@ -336,7 +337,6 @@ impl Controller for LabController {
             for (slot, residual) in CTL_LTV_RESIDUAL.iter().zip(law.residual_nm()) {
                 slot.store(residual.to_bits(), Ordering::Relaxed);
             }
-            self.1.end_step(nav, self.0.attitude_setpoint_quat(), law.lmpc().integral_state_rad(), law.gate());
         }
         out
     }
@@ -1423,11 +1423,9 @@ impl Stepper {
                 #[cfg(not(feature = "ctl-ltvmpc"))]
                 BoardLaw::new(),
                 #[cfg(feature = "ctl-ltvmpc")]
-                BoardLaw::new(crate::lab_link::law_plan()?),
+                BoardLaw::new(LTV_WORK.try_take()?),
             ),
             #[cfg(feature = "ctl-plantest")]
-            crate::lab_link::core1()?,
-            #[cfg(feature = "ctl-ltvmpc")]
             crate::lab_link::core1()?),
             CardAllocator::new(),
             &Tuning::DEFAULT,

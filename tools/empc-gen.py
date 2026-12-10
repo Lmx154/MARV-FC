@@ -27,6 +27,14 @@ drive -2 D F / L (p to the step's constant), the box E/D in w, D, the momentum, 
 D_0 L/mu: one projected-gradient step T from w gives |u0(w) - u0*| <= D_0 (L/mu) |w - T(w)|_2. The iteration
 count is ITERATIONS (at most ITERATIONS_MAX); tests/lab_lmpc.rs holds u0 within 1 % of E of the exact QP.
 
+The LTV-MPC table (crates/fw-flight/src/lab/ltv_table.rs): the same QP for the COUPLED 3-axis model (12 states, the
+gyroscopic term w x Jw linearised at the rates w, its Jacobian in the rate rows), condensed exactly in f64 at w = 0, +-2 rad/s
+on each axis and on each pair of axes, and expanded to second order in w (10 terms: 1, w_i, w_i^2, w_i w_j), each term
+pre-scaled into LMPC's Jacobi-scaled step (gain 2/L_axis times D): core 1 sums the terms at its current w. The step factor
+1/(1 + c|w|) and the convexity floor are bounds fitted (margin 1.25) on the eigenvalues of the scaled Hessian over rates up to
+LTV_RATES_MAX_RADS on a grid of radii and directions; tests/lab_ltvmpc.rs checks both, and the expansion, against an exact
+f64 condensing.
+
 Usage: tools/empc-gen.py          write the tables
        tools/empc-gen.py --check  regenerate and byte-compare with the tracked tables (exit 1 on a difference)
 Exit 2 on a generator failure (a bound exceeded, an input not found).
@@ -59,6 +67,11 @@ LP_EPS = 1e-11
 LEAF = 0x80
 ITERATIONS = 20
 ITERATIONS_MAX = 40
+LTV_RS = os.path.join(ROOT, "crates", "fw-flight", "src", "lab", "ltv_table.rs")
+LTV_STEP_RADS = 2.0
+LTV_RATES_MAX_RADS = 8.0
+LTV_BOUND_MARGIN = 1.25
+LTV_RADII_RADS = (0.125, 0.5, 2.0, 8.0)
 
 
 def fail(msg):
@@ -652,6 +665,176 @@ def emit_lmpc(out_axes):
     return "\n".join(lines) + "\n"
 
 
+def coupled_qp(h_s, lag_s, axes, terms, w):
+    j = [ax["inertia"] for ax in axes]
+    p, q, r = w
+    g = [[0.0, (j[2] - j[1]) * r, (j[2] - j[1]) * q],
+         [(j[0] - j[2]) * r, 0.0, (j[0] - j[2]) * p],
+         [(j[1] - j[0]) * q, (j[1] - j[0]) * p, 0.0]]
+    m = [[0.0] * 18 for _ in range(18)]
+    for a, ax in enumerate(axes):
+        i = 4 * a
+        m[i][i + 1] = ax["angle_to_rate"] * h_s
+        m[i][i + 2] = h_s
+        m[i + 1][i + 2] = h_s
+        for b in range(3):
+            m[i + 2][4 * b + 2] = -g[a][b] / j[a] * h_s
+        m[i + 2][i + 3] = -h_s / j[a]
+        m[i + 2][15 + a] = -h_s / j[a]
+        m[i + 3][i + 3] = -h_s / lag_s
+        m[i + 3][12 + a] = h_s / lag_s
+    e = expm(m)
+    q_w = [[1.0 / v ** 2 for v in ax["bryson"]] + [0.0] for ax in axes]
+    x = [[1.0 if c == 9 + i else 0.0 for c in range(24)] for i in range(12)]
+    hess = [[0.0] * 9 for _ in range(9)]
+    lin = [[0.0] * 15 for _ in range(9)]
+    for a, ax in enumerate(axes):
+        for jb, n in enumerate(BLOCKS):
+            hess[3 * a + jb][3 * a + jb] = n / ax["bryson_torque"] ** 2
+    owner = [jb for jb, n in enumerate(BLOCKS) for _ in range(n)]
+    steps = len(owner)
+    for k in range(steps):
+        nxt = [[sum(e[i][l] * x[l][c] for l in range(12) if e[i][l] != 0.0) for c in range(24)] for i in range(12)]
+        for i in range(12):
+            for b in range(3):
+                nxt[i][3 * b + owner[k]] += e[i][12 + b]
+                nxt[i][21 + b] += e[i][15 + b]
+        x = nxt
+        wx = [[0.0] * 24 for _ in range(12)]
+        for a in range(3):
+            for s in range(4):
+                for c in range(24):
+                    if k + 1 < steps:
+                        wx[4 * a + s][c] = q_w[a][s] * x[4 * a + s][c]
+                    else:
+                        wx[4 * a + s][c] = sum(terms[a][s][t] * x[4 * a + t][c] for t in range(4))
+        for rr in range(9):
+            for c in range(24):
+                v = sum(x[i][rr] * wx[i][c] for i in range(12))
+                if c < 9:
+                    hess[rr][c] += v
+                else:
+                    lin[rr][c - 9] += v
+    return hess, lin
+
+
+LTV_TERMS = ((), (0,), (1,), (2,), (0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2))
+
+
+def eig_sym_loose(m):
+    n = len(m)
+    a = [row[:] for row in m]
+    for _ in range(200):
+        off = max(abs(a[i][j]) for i in range(n) for j in range(n) if i != j)
+        if off <= 1e-12 * max(abs(a[i][i]) for i in range(n)):
+            return sorted(a[i][i] for i in range(n))
+        for p in range(n):
+            for q in range(p + 1, n):
+                if a[p][q] == 0.0:
+                    continue
+                th = 0.5 * math.atan2(2.0 * a[p][q], a[q][q] - a[p][p])
+                c, s = math.cos(th), math.sin(th)
+                for k in range(n):
+                    a[k][p], a[k][q] = c * a[k][p] - s * a[k][q], s * a[k][p] + c * a[k][q]
+                for k in range(n):
+                    a[p][k], a[q][k] = c * a[p][k] - s * a[q][k], s * a[p][k] + c * a[q][k]
+    fail("the 9 x 9 Jacobi eigenvalue iteration did not converge")
+
+
+def ltv_generate(out_axes):
+    h_s, lag_s, axes = inputs()
+    terms = [ax["term"] for ax in out_axes]
+    d = LTV_STEP_RADS
+
+    def at(w):
+        return coupled_qp(h_s, lag_s, axes, terms, w)
+
+    def lin_comb(pairs):
+        h = [[sum(c * pr[0][i][j] for c, pr in pairs) for j in range(9)] for i in range(9)]
+        f = [[sum(c * pr[1][i][j] for c, pr in pairs) for j in range(15)] for i in range(9)]
+        return h, f
+
+    base = at((0.0, 0.0, 0.0))
+    first, square = [], []
+    for i in range(3):
+        wp = [0.0] * 3
+        wp[i] = d
+        plus, minus = at(tuple(wp)), at(tuple(-v for v in wp))
+        first.append(lin_comb([(0.5 / d, plus), (-0.5 / d, minus)]))
+        square.append(lin_comb([(0.5 / d ** 2, plus), (0.5 / d ** 2, minus), (-1.0 / d ** 2, base)]))
+    cross = []
+    for i, k in ((0, 1), (0, 2), (1, 2)):
+        wp = [0.0] * 3
+        wp[i] = d
+        wp[k] = d
+        plus, minus = at(tuple(wp)), at(tuple(-v for v in wp))
+        cross.append(lin_comb([(0.5 / d ** 2, plus), (0.5 / d ** 2, minus), (-1.0 / d ** 2, base),
+                               (-1.0, square[i]), (-1.0, square[k])]))
+    coeffs = [base] + first + square + cross
+    scale = [ax["lmpc"]["scale"][jb] for ax in out_axes for jb in range(3)]
+    gain = [2.0 / ax["lmpc"]["lip"] for ax in out_axes for _ in range(3)]
+    iterate = [[[gain[i] * scale[i] * h[i][j] * scale[j] for j in range(9)] for i in range(9)] for h, _ in coeffs]
+    drive = [[[gain[i] * scale[i] * f[i][j] for j in range(15)] for i in range(9)] for _, f in coeffs]
+
+    def metric(w):
+        mono = [1.0] + [w[t[0]] if len(t) == 1 else w[t[0]] * w[t[1]] for t in LTV_TERMS[1:]]
+        h = [[sum(c * hh[0][i][j] for c, hh in zip(mono, coeffs)) for j in range(9)] for i in range(9)]
+        root = [math.sqrt(gain[i]) * scale[i] for i in range(9)]
+        return eig_sym_loose([[root[i] * h[i][j] * root[j] for j in range(9)] for i in range(9)])
+
+    ev0 = metric((0.0, 0.0, 0.0))
+    grow, loss = 0.0, 0.0
+    unit = (-1.0, -0.5, 0.0, 0.5, 1.0)
+    for w in ((r * a, r * b, r * c) for r in LTV_RADII_RADS for a in unit for b in unit for c in unit):
+        n2 = math.sqrt(sum(v * v for v in w))
+        if n2 == 0.0:
+            continue
+        ev = metric(w)
+        grow = max(grow, (ev[-1] - ev0[-1]) / n2)
+        loss = max(loss, (ev0[0] - ev[0]) / n2)
+    grow *= LTV_BOUND_MARGIN
+    loss *= LTV_BOUND_MARGIN
+    floor = ev0[0] - loss * math.sqrt(3.0) * LTV_RATES_MAX_RADS
+    if floor <= 0.0:
+        fail(f"the convexity bound reaches {floor} inside the rate box")
+    widest = max(math.sqrt(1.0 / g) for g in gain)
+    certify = [scale[3 * a] * math.sqrt(gain[3 * a]) * widest for a in range(3)]
+    return {"iterate": iterate, "drive": drive, "grow": grow, "loss": loss, "convexity": ev0[0], "top": ev0[-1],
+            "certify": certify, "floor": floor}
+
+
+def emit_ltv(ltv):
+    lines = ["use super::ltv::{AXES, EXPANSION_TERMS, MOVES, PARAMS};", ""]
+    lines.append(f"pub const EXPANSION_STEP_RADS: f32 = {rust_f32(LTV_STEP_RADS)};")
+    lines.append("")
+    lines.append(f"pub const RATES_LIN_MAX_RADS: f32 = {rust_f32(LTV_RATES_MAX_RADS)};")
+    lines.append("")
+    lines.append(f"pub const STEP_GROWTH_ANY: f32 = {rust_f32(ltv['grow'])};")
+    lines.append("")
+    lines.append(f"pub const CONVEXITY_ANY: f32 = {rust_f32(ltv['convexity'])};")
+    lines.append("")
+    lines.append(f"pub const CONVEXITY_LOSS_ANY: f32 = {rust_f32(ltv['loss'])};")
+    lines.append("")
+    lines.append(f"pub const CERTIFY_BASE_ANY: [f32; AXES] = {arr(ltv['certify'])};")
+    lines.append("")
+    lines.append("pub const ITERATE_ANY: [[[f32; MOVES]; MOVES]; EXPANSION_TERMS] = [")
+    for mat in ltv["iterate"]:
+        lines.append("    [")
+        for row in mat:
+            lines.append(f"        {arr(row)},")
+        lines.append("    ],")
+    lines.append("];")
+    lines.append("")
+    lines.append("pub const DRIVE_ANY: [[[f32; PARAMS]; MOVES]; EXPANSION_TERMS] = [")
+    for mat in ltv["drive"]:
+        lines.append("    [")
+        for row in mat:
+            lines.append(f"        {arr(row)},")
+        lines.append("    ],")
+    lines.append("];")
+    return "\n".join(lines) + "\n"
+
+
 def main():
     ap = argparse.ArgumentParser(description="Generate the Explicit and Linear MPC tables of the controls lab.")
     ap.add_argument("--check", action="store_true", help="regenerate and byte-compare with the tracked tables")
@@ -659,6 +842,10 @@ def main():
     out_axes = generate()
     text = emit(out_axes)
     lmpc_text = emit_lmpc(out_axes)
+    ltv = ltv_generate(out_axes)
+    ltv_text = emit_ltv(ltv)
+    ltv_summary = (f"step growth {ltv['grow']:.4g} per rad/s, convexity {ltv['convexity']:.4g} losing {ltv['loss']:.4g} "
+                   f"per rad/s (floor {ltv['floor']:.4g}), top {ltv['top']:.6f}")
     lmpc_summary = "; ".join(
         f"axis {n}: L/mu {ax['lmpc']['lip'] / ax['lmpc']['mu']:.3f}, momentum {ax['lmpc']['momentum']:.4f}"
         for n, ax in enumerate(out_axes))
@@ -667,7 +854,7 @@ def main():
         for n, ax in enumerate(out_axes))
     total = sum(table_bytes(ax) for ax in out_axes)
     if args.check:
-        for path, want in ((TABLE_RS, text), (LMPC_RS, lmpc_text)):
+        for path, want in ((TABLE_RS, text), (LMPC_RS, lmpc_text), (LTV_RS, ltv_text)):
             try:
                 with open(path, encoding="utf-8") as f:
                     have = f.read()
@@ -679,6 +866,7 @@ def main():
                 return 1
         print(f"empc-gen: table matches ({total} B; {summary})")
         print(f"empc-gen: lmpc table matches ({ITERATIONS} iterations; {lmpc_summary})")
+        print(f"empc-gen: ltv table matches ({ltv_summary})")
         return 0
     with open(TABLE_RS, "w", encoding="utf-8") as f:
         f.write(text)
@@ -686,6 +874,9 @@ def main():
     with open(LMPC_RS, "w", encoding="utf-8") as f:
         f.write(lmpc_text)
     print(f"empc-gen: wrote {os.path.relpath(LMPC_RS, ROOT)} ({ITERATIONS} iterations; {lmpc_summary})")
+    with open(LTV_RS, "w", encoding="utf-8") as f:
+        f.write(ltv_text)
+    print(f"empc-gen: wrote {os.path.relpath(LTV_RS, ROOT)} ({ltv_summary})")
     return 0
 
 

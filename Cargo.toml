@@ -199,10 +199,10 @@ ctl-plantest = ["lab-ctl", "embassy-executor/trace"]
 # after 3 fresh plans. HIL only (--features hil,ctl-plantest,lab-core0-stall); never for flight.
 lab-core0-stall = ["ctl-plantest"]
 # ctl-ltvmpc flies the controls lab's LTV-MPC attitude law (crates/fw-flight/src/lab/ltvmpc.rs), torque only (thrust stays the
-# PID's): core 0 condenses the QP of the coupled 3-axis model linearised about the latest rates, the gyroscopic term included
-# (crates/fw-flight/src/lab/ltv.rs), at 50 Hz in slices of at most 200 us (src/lab_link.rs, [STAT] LAB0 and LTV0); core 1 runs a
-# fixed-iteration V-FISTA solve on the latest fresh plan, and LMPC's per-axis solve while the plan is stale or refused. Build it
-# with hil (--features hil,ctl-ltvmpc).
+# PID's), all on core 1: every 16 flight steps (50 Hz) it relinearises the coupled 3-axis model, the gyroscopic term included, at
+# the current rates and rebuilds the QP from tools/empc-gen.py's expansion tables (crates/fw-flight/src/lab/ltv.rs, ltv_table.rs)
+# one row per step, swapping a plan in only when complete; a fixed-iteration V-FISTA solve flies the latest complete plan, LMPC's
+# per-axis solve while it is older than 2 periods or refused. No core-0 lab link. Build it with hil (--features hil,ctl-ltvmpc).
 ctl-ltvmpc = ["lab-ctl"]
 
 [profile.release]

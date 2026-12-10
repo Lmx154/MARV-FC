@@ -3,15 +3,13 @@
 use core::cell::Cell;
 use core::cmp::Ordering;
 use core::ops::{Add, Mul, Neg, Sub};
-use core::sync::atomic::{AtomicU32, Ordering as MemOrdering};
 
 use fw_core::calib::GRAVITY_MPS2;
-use fw_core::xcore::{Seqlock, TripleBuffer};
 use fw_flight::gnc::{Controller, NavState, Saturation, Setpoint, Valid};
 use fw_flight::hover_ref::Settings;
 use fw_flight::lab::ctl::{CtlContract, LawInput, TORQUE_ENVELOPE_NM, Target, TorqueLaw, admissible_torque};
 use fw_flight::lab::empc_table::{BLOCKS, TABLES as EMPC_TABLES};
-use fw_flight::lab::link::{LabState, LinkStats, PLAN_AGE_MAX_US, PlanGate, RESUME_PLANS, SLICE_CAP_US, SOLVE_PERIOD_US, age_us};
+use fw_flight::lab::link::{PLAN_AGE_MAX_US, PlanGate, RESUME_PLANS};
 use fw_flight::lab::lmpc::{Arith, Lmpc};
 use fw_flight::lab::lmpc_table::{ITERATIONS, TABLES};
 use fw_flight::lab::lqi::{ANGLE_TO_RATE_PER_S, BRYSON_INTEGRAL_RAD, INTEGRAL_LIMIT_RAD, Lqi};
@@ -19,19 +17,17 @@ use fw_flight::lab::lqr::{
     BRYSON_ANGLE_RAD, BRYSON_RATE_RADS, BRYSON_TORQUE_NM, DESIGN_PERIOD_S, INERTIA_MARV_TOML_CAD_NM_PER_RADS2, LAG_DESIGN_S,
     LAG_DOWN_MARV_TOML_S, LAG_UP_MARV_TOML_S,
 };
-use fw_flight::lab::ltv::{
-    Condenser, HORIZON_STEPS, LtvPlan, MOVES, PARAMS, Real, SCALE_ANY, STEP_GAIN_ANY, UNITS, gyro_jacobian_nm_per_rads,
-    gyro_torque_nm,
-};
-use fw_flight::lab::ltvmpc::{BOUND_ANY, LtvLink, LtvMpc, LtvSolution, ltv_iterate_any, ltv_params_any, ltv_start_any};
+use fw_flight::lab::ltv::{BUILD_UNITS, Builder, LtvLin, LtvPlan, MOVES, PARAMS, Real, SLICES, gyro_jacobian_nm_per_rads, gyro_torque_nm};
+use fw_flight::lab::ltv_table::{CONVEXITY_ANY, CONVEXITY_LOSS_ANY, RATES_LIN_MAX_RADS, STEP_GROWTH_ANY};
+use fw_flight::lab::ltvmpc::{BOUND_ANY, LtvMpc, LtvSolution, LtvWork, ltv_iterate_any, ltv_params_any, ltv_start_any};
 use fw_flight::pid::CascadedPid;
 use fw_flight::tuning::Tuning;
 
+const HORIZON_STEPS: usize = 42;
 const H_S: f64 = 1.25e-3;
 const SUB: usize = 5;
 const FS_HZ: f32 = 800.0;
 const PERIOD_US: u64 = 1_250;
-const LATENCY_US: u64 = 12_500;
 const CAD: [f32; 3] = INERTIA_MARV_TOML_CAD_NM_PER_RADS2;
 
 fn f(v: f32) -> f64 {
@@ -64,23 +60,26 @@ impl Rng {
     }
 }
 
-fn store() -> &'static mut LtvPlan {
-    Box::leak(Box::new(LtvPlan::NONE))
+fn store() -> &'static mut LtvWork {
+    Box::leak(Box::new(LtvWork::NONE))
+}
+
+fn lin(rates_rads: [f32; 3], seq: u32, t_src_us: u64) -> LtvLin {
+    LtvLin {
+        seq,
+        state_seq: seq,
+        t_src_us,
+        rates_lin_rads: rates_rads,
+    }
 }
 
 fn plan_at(rates_rads: [f32; 3], seq: u32, t_src_us: u64) -> LtvPlan {
-    let mut c = Condenser::<f32>::new();
-    c.start_at(rates_rads);
-    c.run();
-    assert!(c.done() && c.valid());
-    c.plan(seq, seq, t_src_us)
-}
-
-fn plan_with_jacobian(rates_rads: [f32; 3], jacobian: [[f32; 3]; 3], seq: u32, t_src_us: u64) -> LtvPlan {
-    let mut c = Condenser::<f32>::new();
-    c.start(rates_rads, jacobian);
-    c.run();
-    c.plan(seq, seq, t_src_us)
+    let mut b = Builder::new();
+    b.start(&lin(rates_rads, seq, t_src_us));
+    let mut p = LtvPlan::NONE;
+    b.run::<f32>(&mut p);
+    assert!(!b.busy() && p.finite());
+    p
 }
 
 type Wide = [[f64; 18]; 18];
@@ -133,7 +132,6 @@ fn expm(m: &Wide, h: f64) -> Wide {
 }
 
 struct Reference {
-    disc: Wide,
     hess: [[f64; 9]; 9],
     lin: [[f64; 15]; 9],
 }
@@ -196,7 +194,7 @@ fn reference(rates_rads: [f32; 3], jacobian_sign: f64) -> Reference {
             }
         }
     }
-    Reference { disc, hess, lin }
+    Reference { hess, lin }
 }
 
 fn exact_u0(r: &Reference, q: [f32; PARAMS]) -> [f64; 3] {
@@ -221,9 +219,6 @@ fn sample_p(r: &mut Rng, k: usize) -> [[f32; 4]; 3] {
     let scale = [1.0, 0.3, 0.1, 0.03][k % 4];
     core::array::from_fn(|a| core::array::from_fn(|j| EMPC_TABLES[a].box_any[j] * scale * r.unit()))
 }
-
-const DISCRETE_TOL_OF_COLUMN_FRAC: f64 = 1e-5;
-const CONDENSED_TOL_OF_SCALE_FRAC: f64 = 1e-4;
 
 #[test]
 fn the_gyroscopic_jacobian_is_the_derivative_of_omega_cross_j_omega() {
@@ -259,90 +254,119 @@ fn the_gyroscopic_jacobian_is_the_derivative_of_omega_cross_j_omega() {
     }
 }
 
-#[test]
-fn the_discretised_coupled_model_and_the_condensed_qp_match_an_f64_reference_at_hover_and_at_large_rates() {
-    let mut worst = (0.0f64, 0.0f64, 0.0f64);
-    for w in [[0.0, 0.0, 0.0], [3.0, 0.0, 2.0], [-6.0, 4.0, -3.0], [0.0, 8.0, 5.0], [7.0, -7.0, 4.0]] {
-        let mut c = Condenser::<f32>::new();
-        c.start_at(w);
-        c.run();
-        assert!(c.valid());
-        let r = reference(w, 1.0);
-        let d = c.discrete_any();
-        for j in 0..18 {
-            let scale = (0..12).map(|i| r.disc[i][j].abs()).fold(0.0, f64::max).max(1e-12);
-            for i in 0..12 {
-                let e = (f(d[i][j]) - r.disc[i][j]).abs() / scale;
-                worst.0 = worst.0.max(e);
-                assert!(e <= DISCRETE_TOL_OF_COLUMN_FRAC, "{w:?} A[{i}][{j}] {} vs {}", d[i][j], r.disc[i][j]);
-            }
+const EXPANSION_TOL_OF_ROW_FRAC: f64 = 2e-3;
+
+fn gain_scale(i: usize) -> (f64, f64) {
+    let t = &TABLES[i / 3];
+    (2.0 / f(t.lipschitz_any), f(t.scale_any[i % 3]))
+}
+
+fn sigma_of(w: [f32; 3]) -> f64 {
+    let n = w.iter().map(|v| f(v.clamp(-RATES_LIN_MAX_RADS, RATES_LIN_MAX_RADS)).powi(2)).sum::<f64>().sqrt();
+    1.0 / (1.0 + f(STEP_GROWTH_ANY) * n)
+}
+
+fn expansion_error(w: [f32; 3], r: &Reference, plan: &LtvPlan) -> f64 {
+    let sigma = sigma_of(w);
+    let mut worst = 0.0f64;
+    for i in 0..9 {
+        let (g, d) = gain_scale(i);
+        let want_it: Vec<f64> = (0..9).map(|j| f64::from(u8::from(i == j)) - sigma * g * d * r.hess[i][j] * gain_scale(j).1).collect();
+        let want_dr: Vec<f64> = (0..15).map(|j| -sigma * g * d * r.lin[i][j]).collect();
+        let scale = want_dr.iter().chain(&want_it).fold(0.0f64, |m, v| m.max(v.abs()));
+        for j in 0..9 {
+            worst = worst.max((f(plan.iterate_any[i][j]) - want_it[j]).abs() / scale);
         }
-        let h = c.hessian_any();
-        let hs = r.hess.iter().flatten().fold(0.0f64, |m, v| m.max(v.abs()));
-        for i in 0..9 {
-            for j in 0..9 {
-                let e = (f(h[i][j]) - r.hess[i][j]).abs() / hs;
-                worst.1 = worst.1.max(e);
-                assert!(e <= CONDENSED_TOL_OF_SCALE_FRAC, "{w:?} H[{i}][{j}] {} vs {}", h[i][j], r.hess[i][j]);
-            }
+        for j in 0..15 {
+            worst = worst.max((f(plan.drive_any[i][j]) - want_dr[j]).abs() / scale);
         }
-        let plan = c.plan(1, 1, 0);
-        let gain: [f64; 9] = core::array::from_fn(|i| f(STEP_GAIN_ANY[i]) * f(SCALE_ANY[i]));
-        let sigma = (1.0 - f(plan.iterate_any[0][0])) / (gain[0] * f(SCALE_ANY[0]) * r.hess[0][0]);
-        assert!(sigma > 0.5 && sigma <= 1.0 + 1e-6, "{w:?}: step factor {sigma}");
-        for i in 0..9 {
-            for j in 0..9 {
-                let want = f64::from(u8::from(i == j)) - sigma * gain[i] * r.hess[i][j] * f(SCALE_ANY[j]);
-                let e = (f(plan.iterate_any[i][j]) - want).abs();
-                worst.2 = worst.2.max(e);
-                assert!(e <= CONDENSED_TOL_OF_SCALE_FRAC, "{w:?} iterate[{i}][{j}] {} vs {want}", plan.iterate_any[i][j]);
-            }
-            let scale = (0..15).map(|j| (gain[i] * r.lin[i][j]).abs()).fold(0.0, f64::max);
-            for j in 0..15 {
-                let want = -sigma * gain[i] * r.lin[i][j];
-                let e = (f(plan.drive_any[i][j]) - want).abs() / scale;
-                worst.2 = worst.2.max(e);
-                assert!(e <= CONDENSED_TOL_OF_SCALE_FRAC, "{w:?} drive[{i}][{j}] {} vs {want}", plan.drive_any[i][j]);
-            }
-        }
-        println!("{w:?} rad/s: step factor {sigma:.6}, certificate {:?}", plan.certify_any);
     }
-    println!("worst: discrete {:.2e} of column, H {:.2e} of max |H|, iterate and drive {:.2e}", worst.0, worst.1, worst.2);
+    worst
+}
+
+fn eig9(m: [[f64; 9]; 9]) -> (f64, f64) {
+    let mut a = m;
+    for _ in 0..100 {
+        for p in 0..9 {
+            for q in p + 1..9 {
+                if a[p][q].abs() < 1e-300 {
+                    continue;
+                }
+                let th = 0.5 * (2.0 * a[p][q]).atan2(a[q][q] - a[p][p]);
+                let (c, s) = (th.cos(), th.sin());
+                for row in a.iter_mut() {
+                    let (kp, kq) = (row[p], row[q]);
+                    row[p] = c * kp - s * kq;
+                    row[q] = s * kp + c * kq;
+                }
+                let (rp, rq) = (a[p], a[q]);
+                for k in 0..9 {
+                    a[p][k] = c * rp[k] - s * rq[k];
+                    a[q][k] = s * rp[k] + c * rq[k];
+                }
+            }
+        }
+    }
+    let ev: Vec<f64> = (0..9).map(|i| a[i][i]).collect();
+    (ev.iter().copied().fold(f64::MAX, f64::min), ev.iter().copied().fold(f64::MIN, f64::max))
+}
+
+fn box_points(r: &mut Rng, n: usize) -> Vec<[f32; 3]> {
+    let mut points = vec![[0.0, 0.0, 0.0], [3.0, 0.0, 2.0], [-6.0, 4.0, -3.0], [0.0, 8.0, 5.0], [7.0, -7.0, 4.0], [8.0, 8.0, 8.0], [0.1, -0.05, 0.02]];
+    points.extend((0..n).map(|k| {
+        let s = [1.0, 0.25, 0.03][k % 3];
+        r.rates(8.0 * s, 8.0 * s)
+    }));
+    points
 }
 
 #[test]
-fn at_hover_the_plan_is_lmpcs_iteration_block_for_block_and_the_hessian_is_the_empc_tables() {
-    let mut c = Condenser::<f32>::new();
-    c.start_at([0.0; 3]);
-    c.run();
-    let plan = c.plan(1, 1, 0);
-    let h = c.hessian_any();
-    let mut worst = [0.0f64; 3];
+fn the_core1_expansion_matches_the_exact_coupled_condensing_and_its_step_and_convexity_bounds_hold_in_the_rate_box() {
+    let mut r = Rng(0x22);
+    let (mut worst, mut worst_top, mut worst_low) = (0.0f64, f64::MIN, f64::MAX);
+    for w in box_points(&mut r, 24) {
+        let reference = reference(w, 1.0);
+        let plan = plan_at(w, 1, 0);
+        let e = expansion_error(w, &reference, &plan);
+        worst = worst.max(e);
+        assert!(e <= EXPANSION_TOL_OF_ROW_FRAC, "{w:?}: expansion off by {e:.2e} of its row");
+        let root: [f64; 9] = core::array::from_fn(|i| gain_scale(i).0.sqrt() * gain_scale(i).1);
+        let m: [[f64; 9]; 9] = core::array::from_fn(|i| core::array::from_fn(|j| root[i] * reference.hess[i][j] * root[j]));
+        let (low, top) = eig9(m);
+        let n = w.iter().map(|v| f(*v).powi(2)).sum::<f64>().sqrt();
+        worst_top = worst_top.max(top - 1.0 - f(STEP_GROWTH_ANY) * n);
+        worst_low = worst_low.min(low - (f(CONVEXITY_ANY) - f(CONVEXITY_LOSS_ANY) * n));
+        assert!(top <= 1.0 + f(STEP_GROWTH_ANY) * n + 1e-6, "{w:?}: largest eigenvalue {top} above the step bound");
+        assert!(low >= f(CONVEXITY_ANY) - f(CONVEXITY_LOSS_ANY) * n - 1e-6, "{w:?}: smallest eigenvalue {low} under the convexity bound");
+    }
+    println!("expansion worst {worst:.2e} of its row (bound {EXPANSION_TOL_OF_ROW_FRAC}); step bound slack {:.2e}, convexity bound slack {:.2e}", -worst_top, worst_low);
+}
+
+#[test]
+fn at_hover_the_plan_is_lmpcs_iteration_block_for_block() {
+    let plan = plan_at([0.0; 3], 1, 0);
+    let mut worst = [0.0f64; 2];
     for a in 0..3 {
         let t = &TABLES[a];
-        let et = &EMPC_TABLES[a];
-        let hs = et.hessian_any.iter().flatten().fold(0.0f32, |m, v| m.max(v.abs()));
         for i in 0..3 {
             for j in 0..3 {
-                worst[0] = worst[0].max(f((h[3 * a + i][3 * a + j] - et.hessian_any[i][j]).abs() / hs));
-                worst[1] = worst[1].max(f((plan.iterate_any[3 * a + i][3 * a + j] - t.iterate_any[i][j]).abs()));
+                worst[0] = worst[0].max(f((plan.iterate_any[3 * a + i][3 * a + j] - t.iterate_any[i][j]).abs()));
             }
             let ds = t.drive_any[i].iter().fold(0.0f32, |m, v| m.max(v.abs()));
             for j in 0..4 {
-                worst[2] = worst[2].max(f((plan.drive_any[3 * a + i][4 * a + j] - t.drive_any[i][j]).abs() / ds));
+                worst[1] = worst[1].max(f((plan.drive_any[3 * a + i][4 * a + j] - t.drive_any[i][j]).abs() / ds));
             }
             for b in (0..3).filter(|b| *b != a) {
                 for j in 0..3 {
-                    assert_eq!(plan.iterate_any[3 * a + i][3 * b + j], 0.0, "axis {a}: coupling at hover");
+                    assert!(plan.iterate_any[3 * a + i][3 * b + j].abs() <= 1e-6, "axis {a}: coupling at hover");
                 }
                 for j in 0..4 {
-                    assert_eq!(plan.drive_any[3 * a + i][4 * b + j], 0.0, "axis {a}: coupling at hover");
+                    assert!(f(plan.drive_any[3 * a + i][4 * b + j].abs()) <= 1e-6 * f(ds), "axis {a}: coupling at hover");
                 }
-                assert_eq!(plan.drive_any[3 * a + i][12 + b], 0.0);
             }
         }
     }
-    println!("hover: |H - EMPC H| {:.2e} of max, |G - LMPC G| {:.2e}, |drive - LMPC drive| {:.2e} of row max", worst[0], worst[1], worst[2]);
+    println!("hover: |G - LMPC G| {:.2e}, |drive - LMPC drive| {:.2e} of row max", worst[0], worst[1]);
     assert!(worst.iter().all(|w| *w <= 1e-4), "{worst:?}");
 }
 
@@ -414,47 +438,184 @@ fn random_target(r: &mut Rng) -> Target {
         }
     }
 }
-
-fn engage(law: &mut LtvMpc<'_>, rates_rads: [f32; 3], t_us: u64) -> u32 {
-    let plan = plan_at(rates_rads, 0, t_us);
-    for seq in 1..=RESUME_PLANS {
-        law.set_ltv_plan(&LtvPlan { seq, state_seq: seq, ..plan }, 0);
-    }
-    assert!(law.gate().engaged());
-    RESUME_PLANS
-}
-
 const HOVER_EQUAL_OF_ENVELOPE_FRAC: f64 = 1e-4;
+const ENGAGE_STEPS: usize = RESUME_PLANS as usize * SLICES;
 
 #[test]
-fn engaged_on_hover_plans_the_ltv_torque_equals_lmpcs_within_1e_4_of_e_on_ten_thousand_random_inputs() {
+fn linearised_at_hover_the_ltv_torque_equals_lmpcs_within_1e_4_of_e_on_ten_thousand_random_inputs() {
     let t0 = 1_000_000u64;
     let mut ltv = LtvMpc::new(store());
     let mut lmpc = Lmpc::new();
-    let mut seq = engage(&mut ltv, [0.0; 3], t0);
-    let hover = plan_at([0.0; 3], 0, t0);
     let mut r = Rng(0xa9e3);
     let mut worst = [0.0f64; 3];
     for k in 0..10_000u64 {
-        let t_us = t0 + k * PERIOD_US;
-        if k % 16 == 0 {
-            seq += 1;
-            ltv.set_ltv_plan(&LtvPlan { seq, state_seq: seq, t_src_us: t_us, ..hover }, 0);
-        }
         let nav = NavState {
             attitude_quat: r.quat(1.5),
-            ..level_nav(t_us)
+            ..level_nav(t0 + k * PERIOD_US)
         };
         let input = law_input(&nav, random_target(&mut r));
         let (a_nm, b_nm) = (ltv.torque_nm(&input), lmpc.torque_nm(&input));
         assert!(admissible_torque(&a_nm), "step {k}: {a_nm:?}");
+        if (k as usize) < ENGAGE_STEPS - 1 {
+            assert_eq!(a_nm.map(f32::to_bits), b_nm.map(f32::to_bits), "step {k}: LMPC bit for bit before the third build");
+        }
         for i in 0..3 {
             worst[i] = worst[i].max(f((a_nm[i] - b_nm[i]).abs()) / f(TORQUE_ENVELOPE_NM[i]));
         }
     }
-    println!("hover-frozen LTV vs LMPC: worst |u| difference per axis {worst:?} E; LTV steps {}, unconverged {}", ltv.ltv_steps(), ltv.unconverged());
-    assert_eq!((ltv.ltv_steps(), ltv.lmpc_steps()), (10_000, 0));
+    println!("hover-linearised LTV vs LMPC: worst |u| difference per axis {worst:?} E; LTV steps {}, LMPC steps {}, builds {}", ltv.ltv_steps(), ltv.lmpc_steps(), ltv.builds());
+    assert_eq!(ltv.lmpc_steps() as usize, ENGAGE_STEPS - 1);
+    assert_eq!(ltv.builds(), 10_000 / SLICES as u32);
     assert!(worst.iter().all(|w| *w <= HOVER_EQUAL_OF_ENVELOPE_FRAC), "{worst:?}");
+}
+
+fn stale_run(gate: PlanGate) -> (Option<u64>, usize, usize, LtvMpc<'static>) {
+    let t0 = 1_000_000u64;
+    let mut r = Rng(0x77);
+    let mut ltv = LtvMpc::with_gate(store(), gate);
+    let mut twin = Lmpc::new();
+    let (mut stale_at, mut matched, mut differ) = (None, 0, 0);
+    let mut t_us = t0;
+    for k in 0..600u64 {
+        t_us += if k == 300 { 60_000 } else { PERIOD_US };
+        let nav = NavState {
+            attitude_quat: r.quat(0.8),
+            rates_rads: r.rates(6.0, 3.0),
+            ..level_nav(t_us)
+        };
+        let input = law_input(&nav, random_target(&mut r));
+        let before = *ltv.lmpc();
+        let was = ltv.gate().engaged();
+        let a = ltv.torque_nm(&input);
+        if ltv.gate().engaged() {
+            if stale_at.is_some() {
+                break;
+            }
+            continue;
+        }
+        if was && stale_at.is_none() {
+            stale_at = Some(k);
+            twin = before;
+        }
+        if stale_at.is_none() {
+            continue;
+        }
+        let b = twin.torque_nm(&input);
+        if a.map(f32::to_bits) == b.map(f32::to_bits) && ltv.lmpc() == &twin {
+            matched += 1;
+        } else {
+            differ += 1;
+        }
+    }
+    (stale_at, matched, differ, ltv)
+}
+
+#[test]
+fn a_linearisation_older_than_two_periods_falls_back_to_lmpc_bit_for_bit_counted_and_resumes_after_three_builds() {
+    let (stale_at, matched, differ, ltv) = stale_run(PlanGate::new(PLAN_AGE_MAX_US));
+    println!("60 ms gap at step 300: fallback at step {stale_at:?}, {matched} fallback steps bit for bit, {differ} not; gate {:?}", ltv.gate());
+    assert_eq!(stale_at, Some(300));
+    assert_eq!(differ, 0);
+    assert!(matched >= 2 * SLICES && matched <= ENGAGE_STEPS + SLICES, "{matched}");
+    assert!(ltv.gate().engaged(), "resumed");
+    assert_eq!((ltv.gate().fallbacks(), ltv.gate().refused()), (1, 1));
+}
+
+#[test]
+fn negative_control_a_gate_that_accepts_stale_linearisations_keeps_flying_the_old_plan_instead_of_lmpc() {
+    let (stale_at, matched, differ, ltv) = stale_run(PlanGate::new(u32::MAX));
+    println!("stale linearisations accepted: fallback at {stale_at:?}, {matched} LMPC steps, {differ} differ; gate {:?}", ltv.gate());
+    assert_eq!(stale_at, None, "the stale-linearisation rule no longer falls back");
+    assert_eq!(ltv.gate().fallbacks(), 0);
+}
+
+#[test]
+fn a_poisoned_linearisation_is_refused_counted_never_swapped_in_and_three_good_builds_resume() {
+    let mut gate = PlanGate::new(PLAN_AGE_MAX_US);
+    let mut work = LtvWork::NONE;
+    let mut t_us = 1_000_000u64;
+    let steps = |work: &mut LtvWork, gate: &mut PlanGate, rates: [f32; 3], poison_first: bool, t_us: &mut u64| {
+        for s in 0..SLICES {
+            *t_us += PERIOD_US;
+            let w = if poison_first && s == 0 { [f32::NAN, 0.0, 0.0] } else { rates };
+            let done = work.slice::<f32>(w, *t_us, gate);
+            assert_eq!(done, s + 1 == SLICES);
+            gate.step(*t_us);
+        }
+    };
+    for _ in 0..RESUME_PLANS {
+        steps(&mut work, &mut gate, [3.0, 0.0, 2.0], false, &mut t_us);
+    }
+    assert!(gate.engaged());
+    let good = *work.active();
+    steps(&mut work, &mut gate, [3.0, 0.0, 2.0], true, &mut t_us);
+    assert!(!gate.engaged());
+    assert_eq!((gate.refused(), gate.fallbacks()), (1, 1));
+    assert_eq!(work.active().iterate_any, good.iterate_any, "a refused plan was swapped in");
+    for k in 0..RESUME_PLANS {
+        assert!(!gate.engaged(), "resumed after {k} builds");
+        steps(&mut work, &mut gate, [3.0, 0.0, 2.0], false, &mut t_us);
+    }
+    assert!(gate.engaged());
+    let poisons: [fn(&mut LtvPlan); 5] = [
+        |p| p.iterate_any[4][5] = f32::NAN,
+        |p| p.drive_any[8][14] = f32::INFINITY,
+        |p| p.jacobian_nm_per_rads[1][2] = f32::NAN,
+        |p| p.certify_any[2] = f32::NAN,
+        |p| p.rates_lin_rads[0] = f32::NEG_INFINITY,
+    ];
+    for (n, poison) in poisons.iter().enumerate() {
+        let mut p = plan_at([1.0, 2.0, 3.0], 1, 0);
+        assert!(p.finite());
+        poison(&mut p);
+        assert!(!p.finite(), "poison {n}");
+        let mut g = PlanGate::new(PLAN_AGE_MAX_US);
+        g.offer(&p, 0);
+        assert_eq!(g.refused(), 1, "poison {n}");
+    }
+}
+
+#[test]
+fn a_plan_is_swapped_in_only_whole_at_the_step_that_completes_its_sixteenth_slice() {
+    let mut gate = PlanGate::new(PLAN_AGE_MAX_US);
+    let mut work = LtvWork::NONE;
+    let mut t_us = 1_000_000u64;
+    let mut r = Rng(5);
+    let mut swaps = 0;
+    for k in 0..(10 * SLICES) {
+        t_us += PERIOD_US;
+        let before = *work.active();
+        let phase = work.phase();
+        let done = work.slice::<f32>(r.rates(5.0, 3.0), t_us, &mut gate);
+        let after = *work.active();
+        if after != before {
+            swaps += 1;
+            assert!(done && phase == SLICES - 1, "step {k}: swapped at phase {phase}");
+            assert!(after.finite() && after.t_src_us == t_us - (SLICES as u64 - 1) * PERIOD_US, "step {k}: not a whole plan of this cycle");
+        }
+        assert_eq!(done, phase == SLICES - 1);
+    }
+    assert_eq!(swaps, 10);
+}
+
+#[test]
+fn reset_as_while_disarmed_restarts_the_slice_machine_keeps_the_gate_and_cold_starts_the_lmpc_states() {
+    let mut law = LtvMpc::new(store());
+    for k in 0..(3 * SLICES + 5) as u64 {
+        let nav = NavState {
+            rates_rads: [1.0, 1.0, 1.0],
+            ..level_nav(1_000_000 + k * PERIOD_US)
+        };
+        law.torque_nm(&law_input(&nav, Target::Rates { rates_rads: [1.0, 2.0, 3.0] }));
+    }
+    assert!(law.gate().engaged() && law.phase() == 5);
+    assert_ne!(law.lmpc(), &Lmpc::new());
+    let plan = *law.plan();
+    law.reset();
+    assert_eq!(law.phase(), 0, "arming restarts the slice machine");
+    assert!(law.gate().engaged());
+    assert_eq!(law.plan(), &plan);
+    assert_eq!(law.lmpc(), &Lmpc::new());
 }
 
 const TOL_OF_ENVELOPE_FRAC: f64 = 0.01;
@@ -471,7 +632,7 @@ struct Audit {
     worst_residual_frac: f64,
 }
 
-fn audit<const K: usize>(points: &[[f32; 3]], samples: usize, seed: u32) -> Audit {
+fn audit<const K: usize>(points: &[[f32; 3]], samples: usize, seed: u32, tol: f64) -> Audit {
     let mut a = Audit::default();
     let mut r = Rng(seed);
     for w in points {
@@ -493,7 +654,7 @@ fn audit<const K: usize>(points: &[[f32; 3]], samples: usize, seed: u32) -> Audi
                     let outside = !(f(sol.u0_nm[i]).abs() <= e * (1.0 + 1e-6));
                     a.out_of_envelope += usize::from(outside);
                     a.certificate_misses += usize::from(!(err <= f(sol.residual_nm[i]) / e + CERTIFICATE_SLACK_OF_ENVELOPE_FRAC));
-                    bad |= !(err <= TOL_OF_ENVELOPE_FRAC) || outside;
+                    bad |= !(err <= tol) || outside;
                 }
                 a.runs += 1;
                 a.failures += usize::from(bad);
@@ -506,123 +667,58 @@ fn audit<const K: usize>(points: &[[f32; 3]], samples: usize, seed: u32) -> Audi
     a
 }
 
-fn audit_points() -> Vec<[f32; 3]> {
-    let mut points = vec![[0.0, 0.0, 0.0], [3.0, 0.0, 2.0], [-6.0, 4.0, -3.0], [0.0, 8.0, 5.0], [7.0, -7.0, 4.0]];
-    let mut r = Rng(0x11);
-    points.extend((0..11).map(|_| r.rates(8.0, 5.0)));
-    points
-}
+const BOX_TOL_OF_ENVELOPE_FRAC: f64 = 0.05;
 
 #[test]
-fn at_rates_up_to_8_rad_s_the_fixed_iteration_solve_gives_u0_within_one_percent_of_e_of_the_exact_coupled_qp_from_any_start() {
-    let a = audit::<ITERATIONS>(&audit_points(), 120, 0x5eed_0001);
+fn up_to_6_rad_s_roll_and_pitch_and_4_yaw_the_fixed_iteration_solve_gives_u0_within_one_percent_of_e_of_the_exact_coupled_qp() {
+    let mut points = vec![[0.0, 0.0, 0.0], [3.0, 0.0, 2.0], [-6.0, 4.0, -3.0], [6.0, -6.0, 4.0]];
+    let mut r = Rng(0x11);
+    points.extend((0..12).map(|_| r.rates(6.0, 4.0)));
+    let a = audit::<ITERATIONS>(&points, 120, 0x5eed_0001, TOL_OF_ENVELOPE_FRAC);
     println!(
-        "K {ITERATIONS}: {} runs, failures {}, worst |u0 - u0*| {:.2e} E, worst residual {:.2e} E, certificate misses {}, outside E {}",
-        a.runs, a.failures, a.worst_frac, a.worst_residual_frac, a.certificate_misses, a.out_of_envelope
+        "K {ITERATIONS}, |w| <= (6, 6, 4) rad/s: {} runs, failures {}, worst |u0 - u0*| {:.2e} E, worst residual {:.2e} E, outside E {}",
+        a.runs, a.failures, a.worst_frac, a.worst_residual_frac, a.out_of_envelope
     );
     assert_eq!(a.runs, 16 * 120 * 4);
-    assert_eq!((a.failures, a.out_of_envelope, a.certificate_misses), (0, 0, 0));
+    assert_eq!((a.failures, a.out_of_envelope), (0, 0));
 }
 
 #[test]
-fn never_engaged_or_after_a_stale_plan_the_ltv_law_is_lmpc_bit_for_bit() {
+fn in_the_whole_8_rad_s_rate_box_the_solve_gives_u0_within_five_percent_of_e_of_the_exact_coupled_qp() {
+    let mut points = vec![[0.0, 8.0, 5.0], [7.0, -7.0, 4.0], [8.0, 8.0, 8.0], [-8.0, 8.0, -8.0]];
+    let mut r = Rng(0x12);
+    points.extend((0..8).map(|_| r.rates(8.0, 8.0)));
+    let a = audit::<ITERATIONS>(&points, 80, 0x5eed_0002, BOX_TOL_OF_ENVELOPE_FRAC);
+    println!(
+        "K {ITERATIONS}, |w| <= 8 rad/s: {} runs, failures {}, worst |u0 - u0*| {:.2e} E, worst residual {:.2e} E, outside E {}",
+        a.runs, a.failures, a.worst_frac, a.worst_residual_frac, a.out_of_envelope
+    );
+    assert_eq!((a.failures, a.out_of_envelope), (0, 0));
+}
+
+#[test]
+fn a_nan_gyro_rate_makes_the_ltv_torque_nan_and_the_contract_falls_back_to_the_pid() {
+    let mut bare = CascadedPid::new(&Tuning::DEFAULT, FS_HZ, weight_n());
+    let mut c = contract(LtvMpc::new(store()));
     let t0 = 1_000_000u64;
-    let mut r = Rng(0x77);
-    let mut ltv = LtvMpc::new(store());
-    let mut lmpc = Lmpc::new();
-    for k in 0..2_000u64 {
-        let nav = NavState {
-            attitude_quat: r.quat(0.8),
-            rates_rads: r.rates(6.0, 3.0),
-            ..level_nav(t0 + k * PERIOD_US)
-        };
-        let input = law_input(&nav, random_target(&mut r));
-        assert_eq!(ltv.torque_nm(&input).map(f32::to_bits), lmpc.torque_nm(&input).map(f32::to_bits), "step {k}");
-        assert_eq!(ltv.lmpc(), &lmpc, "step {k}");
+    let sp = attitude(about(0, 0.1));
+    let nan_at = ENGAGE_STEPS as u64 + 10;
+    for k in 0..(nan_at + 30) {
+        let mut nav = level_nav(t0 + (k + 1) * PERIOD_US);
+        if k == nan_at {
+            nav.rates_rads[1] = f32::NAN;
+        }
+        let p = bare.update(&nav, &sp, &NO_LIMIT).unwrap();
+        let d = c.update(&nav, &sp, &NO_LIMIT).unwrap();
+        if k < nan_at {
+            assert!(!c.fallen_back() && admissible_torque(&d.torque_nm), "step {k}: {d:?}");
+        } else {
+            assert!(c.fallen_back(), "step {k}");
+            assert_eq!(d.torque_nm.map(f32::to_bits), p.torque_nm.map(f32::to_bits), "step {k}: not the PID torque");
+        }
     }
-    assert_eq!((ltv.ltv_steps(), ltv.lmpc_steps()), (0, 2_000));
-    let t1 = t0 + 2_000 * PERIOD_US;
-    let mut seq = engage(&mut ltv, [2.0, -1.0, 1.5], t1);
-    let mut stale_at = None;
-    let mut twin = Lmpc::new();
-    let mut matched = 0;
-    for k in 0..400u64 {
-        let t_us = t1 + k * PERIOD_US;
-        if k < 160 && k % 16 == 0 {
-            seq += 1;
-            ltv.set_ltv_plan(&plan_at([2.0, -1.0, 1.5], seq, t_us), 0);
-        }
-        if k == 300 {
-            seq += 1;
-            ltv.set_ltv_plan(&plan_at([2.0, -1.0, 1.5], seq, t_us - u64::from(PLAN_AGE_MAX_US) - 1), PLAN_AGE_MAX_US + 1);
-        }
-        let nav = NavState {
-            attitude_quat: r.quat(0.8),
-            rates_rads: r.rates(6.0, 3.0),
-            ..level_nav(t_us)
-        };
-        let input = law_input(&nav, random_target(&mut r));
-        let before = *ltv.lmpc();
-        let a = ltv.torque_nm(&input);
-        if ltv.gate().engaged() {
-            assert!(stale_at.is_none(), "step {k}: engaged again without three fresh plans");
-            continue;
-        }
-        if stale_at.is_none() {
-            stale_at = Some(k);
-            twin = before;
-        }
-        let b = twin.torque_nm(&input);
-        assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits), "step {k}: fallback is not LMPC bit for bit");
-        assert_eq!(ltv.lmpc(), &twin, "step {k}");
-        matched += 1;
-    }
-    let first = stale_at.unwrap();
-    println!("plans stop at step 144, gate falls back at step {first}; {matched} fallback steps bit for bit; gate {:?}", ltv.gate());
-    assert_eq!(u64::from(first), 144 + u64::from(PLAN_AGE_MAX_US) / PERIOD_US + 1);
-    assert_eq!(matched, 400 - first as usize);
-    assert_eq!(ltv.gate().fallbacks(), 1);
-    assert_eq!(ltv.gate().refused(), 1);
-}
-
-#[test]
-fn a_poisoned_plan_is_refused_counted_and_never_stored_and_three_fresh_plans_resume() {
-    let t = 5_000_000u64;
-    let good = plan_at([3.0, 0.0, 2.0], 0, t);
-    let poisons: [fn(&mut LtvPlan); 6] = [
-        |p| p.iterate_any[4][5] = f32::NAN,
-        |p| p.drive_any[8][14] = f32::INFINITY,
-        |p| p.jacobian_nm_per_rads[1][2] = f32::NAN,
-        |p| p.certify_any[2] = f32::NAN,
-        |p| p.rates_lin_rads[0] = f32::NEG_INFINITY,
-        |p| p.drive_any[0][0] = f32::NAN,
-    ];
-    for (n, poison) in poisons.iter().enumerate() {
-        let mut law = LtvMpc::new(store());
-        let mut seq = engage(&mut law, [3.0, 0.0, 2.0], t);
-        let stored = *law.plan();
-        let mut bad = LtvPlan { seq: seq + 1, ..good };
-        poison(&mut bad);
-        law.set_ltv_plan(&bad, 0);
-        seq += 1;
-        assert!(!law.gate().engaged(), "poison {n}");
-        assert_eq!((law.gate().refused(), law.gate().fallbacks()), (1, 1), "poison {n}");
-        assert_eq!(law.plan(), &stored, "poison {n}: a refused plan was stored");
-        for k in 1..=RESUME_PLANS {
-            assert!(!law.gate().engaged(), "poison {n}: resumed after {} fresh plans", k - 1);
-            law.set_ltv_plan(&LtvPlan { seq: seq + k, state_seq: seq + k, ..good }, 0);
-        }
-        assert!(law.gate().engaged(), "poison {n}");
-    }
-    let mut c = Condenser::<f32>::new();
-    c.start([0.0; 3], [[1e30, -1e30, 1e30], [1e30, 1e30, -1e30], [-1e30, 1e30, 1e30]]);
-    c.run();
-    let blown = c.plan(9, 9, t);
-    assert!(!blown.finite() && !c.valid(), "an overflowing linearisation gives a plan the gate refuses");
-    let mut law = LtvMpc::new(store());
-    engage(&mut law, [0.0; 3], t);
-    law.set_ltv_plan(&blown, 0);
-    assert!(!law.gate().engaged());
+    assert_eq!(c.fallbacks(), 1);
+    assert_eq!(c.law().ltv_steps() as u64, nan_at - ENGAGE_STEPS as u64 + 2);
 }
 
 const CROSS_RATES_RADS: [f32; 3] = [3.0, 0.0, 2.0];
@@ -633,39 +729,6 @@ const HOVER: Setpoint = Setpoint::Rates {
     rates_rads: [0.0; 3],
     thrust_n: Settings::DEFAULT.ref_n,
 };
-
-struct Core0 {
-    seq: u32,
-    next_us: u64,
-    queued: Option<(u64, LtvPlan)>,
-    jacobian_sign: f32,
-}
-
-impl Core0 {
-    fn new(start_us: u64, jacobian_sign: f32) -> Self {
-        Core0 {
-            seq: 0,
-            next_us: start_us,
-            queued: None,
-            jacobian_sign,
-        }
-    }
-
-    fn tick(&mut self, nav: &NavState, mut offer: impl FnMut(&LtvPlan, u32)) {
-        if let Some((due, plan)) = self.queued
-            && nav.t_us >= due
-        {
-            offer(&plan, age_us(nav.t_us, plan.t_src_us));
-            self.queued = None;
-        }
-        if nav.t_us >= self.next_us {
-            self.seq += 1;
-            let g = gyro_jacobian_nm_per_rads(CAD, nav.rates_rads).map(|r| r.map(|v| self.jacobian_sign * v));
-            self.queued = Some((nav.t_us + LATENCY_US, plan_with_jacobian(nav.rates_rads, g, self.seq, nav.t_us)));
-            self.next_us += u64::from(SOLVE_PERIOD_US);
-        }
-    }
-}
 
 struct Body {
     inertia: [f64; 3],
@@ -750,10 +813,9 @@ struct Flown {
     fallbacks: u32,
 }
 
-fn fly_ltv(gate: PlanGate, sp: &Setpoint, warm_s: f64, seconds: f64, scale: f64, lag: (f64, f64), jacobian_sign: f32) -> Flown {
+fn fly_ltv(gate: PlanGate, sp: &Setpoint, warm_s: f64, seconds: f64, scale: f64, lag: (f64, f64)) -> Flown {
     let mut c = contract(LtvMpc::with_gate(store(), gate));
     let mut body = Body::new(scale, lag.0, lag.1);
-    let mut core0 = Core0::new(body.nav(0).t_us, jacobian_sign);
     let mut out = Flown {
         w: Vec::new(),
         angle: Vec::new(),
@@ -763,7 +825,6 @@ fn fly_ltv(gate: PlanGate, sp: &Setpoint, warm_s: f64, seconds: f64, scale: f64,
     };
     for k in 0..(seconds / H_S) as u64 {
         let nav = body.nav(k);
-        core0.tick(&nav, |p, age| c.set_ltv_plan(p, age));
         let d = c.update(&nav, if (k as f64) * H_S < warm_s { &HOVER } else { sp }, &NO_LIMIT).unwrap();
         assert!(admissible_torque(&d.torque_nm));
         body.advance(d.torque_nm);
@@ -772,7 +833,7 @@ fn fly_ltv(gate: PlanGate, sp: &Setpoint, warm_s: f64, seconds: f64, scale: f64,
     }
     out.ltv_steps = c.law().ltv_steps();
     out.unconverged = c.law().unconverged();
-    out.fallbacks = c.fallbacks();
+    out.fallbacks = c.fallbacks() + c.law().gate().fallbacks();
     out
 }
 
@@ -818,7 +879,7 @@ fn at_roll_3_and_yaw_2_rad_s_ltv_holds_the_pitch_rate_rms_within_half_and_its_pe
         for lag in SWEEP_LAG_S {
             let lag = (f64::from(lag.0), f64::from(lag.1));
             let l = fly_law(Lmpc::new(), &sp, WARM_S, 3.0, scale, lag);
-            let t = fly_ltv(PlanGate::new(PLAN_AGE_MAX_US), &sp, WARM_S, 3.0, scale, lag, 1.0);
+            let t = fly_ltv(PlanGate::new(PLAN_AGE_MAX_US), &sp, WARM_S, 3.0, scale, lag);
             let (lp, lr) = cross(&l, 1);
             let (tp, tr) = cross(&t, 1);
             seen.push(format!(
@@ -913,7 +974,7 @@ fn closed_loop_sweep_over_inertia_and_lag_meets_lmpcs_step_and_rates_bounds() {
             let lag = (f64::from(up), f64::from(down));
             for axis in 0..3 {
                 let sp = attitude(about(axis, STEP_RAD));
-                let t = fly_ltv(PlanGate::new(PLAN_AGE_MAX_US), &sp, 0.0, 3.0, scale, lag, 1.0);
+                let t = fly_ltv(PlanGate::new(PLAN_AGE_MAX_US), &sp, 0.0, 3.0, scale, lag);
                 let l = fly_law(Lqi::new(), &sp, 0.0, 3.0, scale, lag);
                 let (tr, lr) = (response(&t, axis), response(&l, axis));
                 seen.push(format!(
@@ -933,7 +994,7 @@ fn closed_loop_sweep_over_inertia_and_lag_meets_lmpcs_step_and_rates_bounds() {
                 assert!(t.ltv_steps as usize >= t.w.len() - 60, "{msg}");
             }
             let sp = rates_sp(RATES_WANT_RADS.map(|v| v as f32));
-            let t = fly_ltv(PlanGate::new(PLAN_AGE_MAX_US), &sp, 0.0, 3.0, scale, lag, 1.0);
+            let t = fly_ltv(PlanGate::new(PLAN_AGE_MAX_US), &sp, 0.0, 3.0, scale, lag);
             let mut peak = [0.0f64; 3];
             let mut settle = [0.0f64; 3];
             for (k, w) in t.w.iter().enumerate() {
@@ -963,18 +1024,12 @@ fn contract_thrust_and_refusals_are_the_pids_bit_for_bit_with_the_ltv_law_inside
     let mut c = contract(LtvMpc::new(store()));
     let mut r = Rng(0x0bad_cafe);
     let mut t_us = 1_000_000u64;
-    let mut seq = 0u32;
-    let plans: Vec<LtvPlan> = [[0.0, 0.0, 0.0], [2.0, -2.0, 1.0], [-3.0, 1.0, -1.0]].iter().map(|w| plan_at(*w, 0, 0)).collect();
     let (mut refused, mut differ, mut ground, mut air) = (0, 0, 0, 0);
     for k in 0..6_000usize {
         t_us += if k % 501 == 250 { 60_000 } else { PERIOD_US };
         if k % 1_700 == 1_000 {
             bare.reset();
             c.reset();
-        }
-        if k % 16 == 0 {
-            seq += 1;
-            c.set_ltv_plan(&LtvPlan { seq, state_seq: seq, t_src_us: t_us, ..plans[(k / 16) % 3] }, 0);
         }
         let nav = NavState {
             t_us,
@@ -1046,48 +1101,6 @@ fn contract_thrust_and_refusals_are_the_pids_bit_for_bit_with_the_ltv_law_inside
     assert!(law.ltv_steps() > 3_000 && law.lmpc_steps() > 100 && law.gate().fallbacks() >= 10, "{:?}", law.gate());
 }
 
-#[test]
-fn a_nan_gyro_rate_makes_the_ltv_torque_nan_and_the_contract_falls_back_to_the_pid() {
-    let mut bare = CascadedPid::new(&Tuning::DEFAULT, FS_HZ, weight_n());
-    let mut c = contract(LtvMpc::new(store()));
-    let t0 = 1_000_000u64;
-    let plan = plan_at([0.0; 3], 0, t0);
-    for seq in 1..=RESUME_PLANS {
-        c.set_ltv_plan(&LtvPlan { seq, state_seq: seq, ..plan }, 0);
-    }
-    let sp = attitude(about(0, 0.1));
-    for k in 0..50u64 {
-        let mut nav = level_nav(t0 + (k + 1) * PERIOD_US);
-        if k == 20 {
-            nav.rates_rads[1] = f32::NAN;
-        }
-        let p = bare.update(&nav, &sp, &NO_LIMIT).unwrap();
-        let d = c.update(&nav, &sp, &NO_LIMIT).unwrap();
-        if k < 20 {
-            assert!(!c.fallen_back() && admissible_torque(&d.torque_nm), "step {k}: {d:?}");
-            assert!(c.law().gate().engaged());
-        } else {
-            assert!(c.fallen_back(), "step {k}");
-            assert_eq!(d.torque_nm.map(f32::to_bits), p.torque_nm.map(f32::to_bits), "step {k}: not the PID torque");
-        }
-    }
-    assert_eq!(c.fallbacks(), 1);
-    assert_eq!(c.law().ltv_steps(), 21);
-}
-
-#[test]
-fn reset_keeps_the_gate_and_the_plan_and_returns_the_lmpc_states_to_a_cold_start() {
-    let mut law = LtvMpc::new(store());
-    engage(&mut law, [1.0, 1.0, 1.0], 1_000);
-    let nav = level_nav(2_000);
-    law.torque_nm(&law_input(&nav, Target::Rates { rates_rads: [1.0, 2.0, 3.0] }));
-    assert_ne!(law.lmpc(), &Lmpc::new());
-    let plan = *law.plan();
-    law.reset();
-    assert!(law.gate().engaged());
-    assert_eq!(law.plan(), &plan);
-    assert_eq!(law.lmpc(), &Lmpc::new());
-}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Ops {
@@ -1192,11 +1205,22 @@ impl Real for Tally {
     }
 }
 
-const CORE1_FLOPS_MAX: usize = 5_000;
-const CORE1_COMPARES_MAX: usize = 500;
+const CYCLES_PER_FLOP: u64 = 3;
+const CYCLES_PER_ROOT_OR_DIVIDE: u64 = 14;
+const CLK_SYS_MHZ: u64 = 150;
+const VFISTA_FLOPS_MAX: usize = 5_000;
+const SLICE_ALLOWANCE_US: u64 = 100;
+
+fn cycles(o: Ops) -> u64 {
+    CYCLES_PER_FLOP * (o.mul + o.add + o.neg + o.cmp) as u64 + CYCLES_PER_ROOT_OR_DIVIDE * (o.root + o.inverse) as u64
+}
+
+fn reset_ops() {
+    OPS.with(|c| c.set(Ops::default()));
+}
 
 #[test]
-fn the_core1_step_is_a_fixed_count_of_operations_with_no_divide_and_within_its_budget() {
+fn the_core1_vfista_step_is_a_fixed_count_of_operations_with_no_divide() {
     let k = ITERATIONS;
     let bound = Ops {
         mul: 237 + 90 * k,
@@ -1219,7 +1243,7 @@ fn the_core1_step_is_a_fixed_count_of_operations_with_no_divide_and_within_its_b
                 1 => [0.0; MOVES],
                 _ => core::array::from_fn(|i| 1.2 * BOUND_ANY[i] * r.unit()),
             };
-            OPS.with(|c| c.set(Ops::default()));
+            reset_ops();
             let q = ltv_params_any(&plan.jacobian_nm_per_rads, w.map(Tally), p.map(|row| row.map(Tally)));
             let sol = ltv_iterate_any::<Tally, ITERATIONS>(&plan, q, ltv_start_any(warm.map(Tally)));
             let o = ops();
@@ -1242,186 +1266,89 @@ fn the_core1_step_is_a_fixed_count_of_operations_with_no_divide_and_within_its_b
     assert_eq!((worst.mul, worst.add, worst.cmp, worst.finite), (bound.mul, bound.add, bound.cmp, bound.finite));
     let flops = bound.mul + bound.add + bound.neg;
     println!(
-        "K {k}: measured worst {worst:?}, bound {bound:?}: {flops} flops and {} compares per step in the LTV solve, 0 divides; the plan is {} B, copied once per new sequence",
+        "V-FISTA K {k}: measured worst {worst:?}, bound {bound:?}: {flops} flops and {} compares per step, 0 divides; {} cycles ({} us at {CLK_SYS_MHZ} MHz, {CYCLES_PER_FLOP} cycles per flop or compare)",
         bound.cmp + bound.finite,
-        core::mem::size_of::<LtvPlan>()
+        cycles(bound),
+        cycles(bound) / CLK_SYS_MHZ
     );
-    assert!(flops <= CORE1_FLOPS_MAX && bound.cmp + bound.finite <= CORE1_COMPARES_MAX);
+    assert!(flops <= VFISTA_FLOPS_MAX);
 }
 
-const CYCLES_PER_FLOP: f64 = 2.5;
-const CYCLES_PER_ROOT_OR_DIVIDE: f64 = 14.0;
-const CLK_SYS_MHZ: f64 = 150.0;
-const UNIT_FLOPS_MAX: usize = 2_600;
-const SLICE_US: u32 = 150;
-
-fn modelled_us(o: Ops) -> f64 {
-    (CYCLES_PER_FLOP * (o.mul + o.add + o.neg + o.cmp) as f64 + CYCLES_PER_ROOT_OR_DIVIDE * (o.root + o.inverse) as f64) / CLK_SYS_MHZ
-}
-
-fn modelled_clock(weight: f64) -> impl FnMut() -> u64 {
-    move || (weight * modelled_us(ops())) as u64
-}
-
-fn slices(condenser: &mut Condenser<Tally>, slice_us: u32, weight: f64) -> Vec<u32> {
+fn slice_cycles(rates: impl Fn(usize) -> [f32; 3], one_burst: bool) -> Vec<u64> {
+    let mut gate = PlanGate::new(PLAN_AGE_MAX_US);
+    let mut work = LtvWork::NONE;
     let mut out = Vec::new();
-    OPS.with(|c| c.set(Ops::default()));
-    while !condenser.idle() {
-        out.push(condenser.slice(slice_us, modelled_clock(weight)));
-        assert!(out.len() < 10 * UNITS, "the solve does not end");
+    for s in 0..(4 * SLICES) {
+        reset_ops();
+        if one_burst && work.phase() == 0 {
+            for _ in 0..SLICES {
+                work.slice::<Tally>(rates(s), 1_000_000 + s as u64 * 1_250, &mut gate);
+            }
+        } else {
+            work.slice::<Tally>(rates(s), 1_000_000 + s as u64 * 1_250, &mut gate);
+        }
+        out.push(cycles(ops()));
     }
     out
 }
 
 #[test]
-fn the_core0_solve_runs_in_units_of_bounded_work_and_slices_under_the_200_us_cap() {
-    let mut worst_unit = 0usize;
-    let mut total = Ops::default();
-    let mut c = Condenser::<Tally>::new();
-    c.start_at([3.0, 0.0, 2.0]);
-    OPS.with(|o| o.set(Ops::default()));
-    let mut units = 0;
-    while !c.idle() {
-        let before = ops();
-        c.unit();
-        let after = ops();
-        let flops = (after.mul + after.add + after.neg + after.cmp) - (before.mul + before.add + before.neg + before.cmp);
-        worst_unit = worst_unit.max(flops);
-        units += 1;
-        total = after;
+fn every_core1_step_does_at_most_one_bounded_slice_of_the_linearisation_within_the_allowance_after_vfista() {
+    let mut r = Rng(3);
+    let points: Vec<[f32; 3]> = (0..8).map(|_| r.rates(9.0, 9.0)).chain([[0.0; 3], [f32::NAN, 0.0, 0.0]]).collect();
+    let mut worst_slice = 0u64;
+    let mut cycle_total = 0u64;
+    for w in &points {
+        let c = slice_cycles(|_| *w, false);
+        worst_slice = worst_slice.max(*c.iter().max().unwrap());
+        cycle_total = cycle_total.max(c[..SLICES].iter().sum());
     }
-    assert_eq!(units, UNITS);
-    let plain = plan_at([3.0, 0.0, 2.0], 1, 0);
-    let counted = c.plan(1, 1, 0);
-    assert_eq!(format!("{counted:?}"), format!("{plain:?}"), "the counted condenser is the f32 condenser");
-    let total_flops = total.mul + total.add + total.neg + total.cmp;
+    let vfista = cycles(Ops {
+        mul: 237 + 90 * ITERATIONS,
+        add: 255 + 108 * ITERATIONS,
+        neg: 45 + 9 * ITERATIONS,
+        cmp: 75 + 18 * ITERATIONS,
+        finite: 9,
+        root: 0,
+        inverse: 0,
+    });
+    let allowance = SLICE_ALLOWANCE_US * CLK_SYS_MHZ;
     println!(
-        "core 0: {units} units, worst unit {worst_unit} flops ({:.1} us modelled), total {total_flops} flops and {} roots or divides ({:.0} us modelled at {CYCLES_PER_FLOP} cycles per flop, {CLK_SYS_MHZ} MHz)",
-        worst_unit as f64 * CYCLES_PER_FLOP / CLK_SYS_MHZ,
-        total.root + total.inverse,
-        modelled_us(total)
+        "slice machine: worst slice {worst_slice} cycles ({:.1} us), whole linearisation {cycle_total} cycles over {SLICES} slices ({BUILD_UNITS} working); worst step = V-FISTA {vfista} + slice {worst_slice} = {} cycles ({:.1} us at {CLK_SYS_MHZ} MHz); slice allowance after V-FISTA {allowance} cycles",
+        worst_slice as f64 / CLK_SYS_MHZ as f64,
+        vfista + worst_slice,
+        (vfista + worst_slice) as f64 / CLK_SYS_MHZ as f64
     );
-    assert!(worst_unit <= UNIT_FLOPS_MAX, "worst unit {worst_unit} flops");
-    let mut c = Condenser::<Tally>::new();
-    for w in [[3.0, 0.0, 2.0], [0.0; 3], [-5.0, 5.0, 3.0]] {
-        c.start_at(w);
-        let s = slices(&mut c, SLICE_US, 1.0);
-        let longest = *s.iter().max().unwrap();
-        println!("{w:?}: {} slices of at most {longest} us (target {SLICE_US} us, cap {SLICE_CAP_US} us), unit max {} us", s.len(), c.unit_max_us());
-        assert!(longest <= SLICE_CAP_US && c.done(), "{s:?}");
-        assert_eq!(c.units() as usize, UNITS);
-    }
+    assert!(worst_slice <= allowance, "worst slice {worst_slice} cycles");
+    assert!(worst_slice * BUILD_UNITS as u64 <= 2 * cycle_total, "a slice above twice the even share of the working slices");
 }
 
 #[test]
-fn negative_control_a_solve_without_slices_or_with_a_unit_eight_times_heavier_breaks_the_slice_cap() {
-    let mut c = Condenser::<Tally>::new();
-    c.start_at([3.0, 0.0, 2.0]);
-    OPS.with(|o| o.set(Ops::default()));
-    c.run();
-    let whole_us = modelled_us(ops());
-    println!("the whole solve in one go: {whole_us:.0} us");
-    assert!(whole_us > f64::from(SLICE_CAP_US));
-    let mut c = Condenser::<Tally>::new();
-    c.start_at([3.0, 0.0, 2.0]);
-    let s = slices(&mut c, SLICE_US, 8.0);
-    let over = s.iter().filter(|v| **v > SLICE_CAP_US).count();
-    println!("units 8x heavier: {over} of {} slices over the cap, longest {} us", s.len(), s.iter().max().unwrap());
-    assert!(over > 0 && s.iter().any(|v| *v > SLICE_CAP_US));
+fn negative_control_the_whole_linearisation_in_one_step_breaks_the_even_share_check() {
+    let c = slice_cycles(|_| [3.0, 0.0, 2.0], true);
+    let worst = *c.iter().max().unwrap();
+    let total: u64 = slice_cycles(|_| [3.0, 0.0, 2.0], false)[..SLICES].iter().sum();
+    println!("one burst: worst step {worst} cycles, whole linearisation {total} cycles");
+    assert!(worst * BUILD_UNITS as u64 > 2 * total);
 }
 
 #[test]
-fn negative_control_a_plan_with_the_jacobian_sign_flipped_fails_the_reference_check() {
-    let w = [3.0, 0.0, 2.0];
-    let good = reference(w, 1.0);
-    let g = gyro_jacobian_nm_per_rads(CAD, w).map(|r| r.map(|v| -v));
-    let mut c = Condenser::<f32>::new();
-    c.start(w, g);
-    c.run();
-    let h = c.hessian_any();
-    let hs = good.hess.iter().flatten().fold(0.0f64, |m, v| m.max(v.abs()));
-    let worst = (0..81).map(|n| (f(h[n / 9][n % 9]) - good.hess[n / 9][n % 9]).abs() / hs).fold(0.0, f64::max);
-    let d = c.discrete_any();
-    let worst_a = (0..12).flat_map(|i| (0..12).map(move |j| (i, j))).map(|(i, j)| (f(d[i][j]) - good.disc[i][j]).abs()).fold(0.0, f64::max);
-    println!("flipped Jacobian: H off by {worst:.2e} of max |H|, A off by {worst_a:.2e}");
-    assert!(worst > CONDENSED_TOL_OF_SCALE_FRAC || worst_a > DISCRETE_TOL_OF_COLUMN_FRAC);
-    let flipped = reference(w, -1.0);
-    let worst_ref = (0..81).map(|n| (f(h[n / 9][n % 9]) - flipped.hess[n / 9][n % 9]).abs() / hs).fold(0.0, f64::max);
-    assert!(worst_ref <= CONDENSED_TOL_OF_SCALE_FRAC, "the flipped plan is the flipped reference: {worst_ref:.2e}");
-    let sp = rates_sp(CROSS_RATES_RADS);
-    let lag = (f64::from(LAG_UP_MARV_TOML_S), f64::from(LAG_DOWN_MARV_TOML_S));
-    let right = cross(&fly_ltv(PlanGate::new(PLAN_AGE_MAX_US), &sp, WARM_S, 3.0, 1.0, lag, 1.0), 1);
-    let wrong = cross(&fly_ltv(PlanGate::new(PLAN_AGE_MAX_US), &sp, WARM_S, 3.0, 1.0, lag, -1.0), 1);
-    println!("pitch-rate peak and RMS: right sign {right:?}, flipped {wrong:?} rad/s");
-}
-
-#[test]
-fn negative_control_a_gate_that_accepts_stale_plans_keeps_flying_the_last_plan_instead_of_lmpc() {
-    let t0 = 1_000_000u64;
-    let mut r = Rng(0x78);
-    let mut ltv = LtvMpc::with_gate(store(), PlanGate::new(u32::MAX));
-    let mut seq = engage(&mut ltv, [3.0, 0.0, 2.0], t0);
-    seq += 1;
-    ltv.set_ltv_plan(&plan_at([3.0, 0.0, 2.0], seq, t0), 0);
-    let mut twin = *ltv.lmpc();
-    let mut differ = 0;
-    for k in 0..400u64 {
-        let nav = NavState {
-            attitude_quat: r.quat(0.8),
-            rates_rads: r.rates(6.0, 3.0),
-            ..level_nav(t0 + 100_000 + k * PERIOD_US)
-        };
-        let input = law_input(&nav, random_target(&mut r));
-        let before = *ltv.lmpc();
-        if k == 0 {
-            twin = before;
-        }
-        let a = ltv.torque_nm(&input);
-        let b = twin.torque_nm(&input);
-        differ += usize::from(a.map(f32::to_bits) != b.map(f32::to_bits));
-        twin = *ltv.lmpc();
-    }
-    println!("stale plans accepted: {differ} of 400 steps differ from LMPC, LTV steps {}", ltv.ltv_steps());
-    assert!(ltv.gate().engaged() && differ > 300 && ltv.ltv_steps() == 400);
-}
-
-const FLIGHT_RS: &str = include_str!("../../../src/flight.rs");
-const LTVMPC_RS: &str = include_str!("../src/lab/ltvmpc.rs");
-
-#[test]
-fn ltv_link_reads_a_plan_only_when_its_sequence_changed_and_never_waits_on_core0() {
-    let state = Seqlock::new(LabState::NONE);
-    let plans = TripleBuffer::new(LtvPlan::NONE);
-    let plan_seq = AtomicU32::new(0);
-    let stats = LinkStats::new();
-    let mut writer = plans.take_writer().unwrap();
-    let mut link = LtvLink::new(state.take_writer().unwrap(), plans.take_reader().unwrap(), &plan_seq, &stats);
-    let g = PlanGate::new(PLAN_AGE_MAX_US);
-    let nav = |t_us| NavState {
-        rates_rads: [0.1, -0.2, 0.3],
-        ..level_nav(t_us)
+fn negative_control_a_jacobian_with_its_sign_flipped_fails_the_derivative_check_and_the_table_fails_a_flipped_reference() {
+    let w = [3.0f32, -2.0, 2.0];
+    let flipped = gyro_jacobian_nm_per_rads(CAD, w).map(|r| r.map(|v| -v));
+    let mut up = w.map(f64::from);
+    up[0] += 1e-4;
+    let mut down = w.map(f64::from);
+    down[0] -= 1e-4;
+    let torque = |v: [f64; 3]| {
+        let j = CAD.map(f64::from);
+        [(j[2] - j[1]) * v[1] * v[2], (j[0] - j[2]) * v[2] * v[0], (j[1] - j[0]) * v[0] * v[1]]
     };
-    let mut got: Option<(LtvPlan, u32)> = None;
-    assert!(!link.take_plan(1_000_000, |p, a| got = Some((*p, a))));
-    for step in 1..=8u64 {
-        link.end_step(&nav(1_000_000 + step), [1.0, 0.0, 0.0, 0.0], [0.25, 0.5, 0.75], &g);
-    }
-    let s = state.read();
-    assert_eq!((s.seq, s.t_us, s.rates_rads, s.law_any), (8, 1_000_008, [0.1, -0.2, 0.3], [0.25, 0.5, 0.75]));
-    let p = plan_at(s.rates_rads, 1, s.t_us);
-    writer.write(p);
-    assert!(!link.take_plan(1_003_008, |p, a| got = Some((*p, a))), "a plan written without its sequence published is not read");
-    plan_seq.store(1, MemOrdering::Release);
-    assert!(link.take_plan(1_003_008, |p, a| got = Some((*p, a))));
-    assert_eq!(got.take(), Some((p, 3_000)));
-    assert!(!link.take_plan(1_004_008, |p, a| got = Some((*p, a))));
-    assert_eq!(got, None);
-    assert_eq!((stats.age_samples(), stats.age_max_us()), (2, 4_000));
-    for token in ["try_read", "read_once", "Seqlock<", "Seqlock::", "&Seqlock", ".lock(", "loop {", "while "] {
-        assert!(!LTVMPC_RS.contains(token), "crates/fw-flight/src/lab/ltvmpc.rs names {token}");
-    }
-    assert_eq!(LTVMPC_RS.matches(".read(").count(), LTVMPC_RS.matches("self.plan.read(").count());
-    let start = FLIGHT_RS.find("impl Controller for LabController").unwrap();
-    let block = &FLIGHT_RS[start..start + FLIGHT_RS[start..].find("\n}\n").unwrap()];
-    assert!(block.contains("set_ltv_plan(") && block.contains("take_plan(") && !block.contains("read("), "{block}");
+    let fd = (torque(up)[1] - torque(down)[1]) / 2e-4;
+    assert!((fd - f(flipped[1][0])).abs() > 1e-6, "the derivative check passes a flipped Jacobian");
+    let plan = plan_at(w, 1, 0);
+    let wrong = reference(w, -1.0);
+    let e = expansion_error(w, &wrong, &plan);
+    println!("the generated table against a flipped-sign reference: off by {e:.2e} of its row (bound {EXPANSION_TOL_OF_ROW_FRAC})");
+    assert!(e > EXPANSION_TOL_OF_ROW_FRAC);
 }

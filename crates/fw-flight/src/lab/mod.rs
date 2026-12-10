@@ -14,6 +14,7 @@ pub mod lmpc_table;
 pub mod lqi;
 pub mod lqr;
 pub mod ltv;
+pub mod ltv_table;
 pub mod ltvmpc;
 pub mod plan_echo;
 pub mod so3;

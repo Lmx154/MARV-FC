@@ -1,15 +1,11 @@
-use core::sync::atomic::{AtomicU32, Ordering};
-
 use fw_core::esc::LINES;
-use fw_core::xcore::{SeqlockWriter, TripleReader};
 
 use super::ctl::{LawInput, TORQUE_ENVELOPE_NM, TorqueLaw};
-use super::link::{LabState, LinkStats, PLAN_AGE_MAX_US, PlanGate, STATE_EVERY_STEPS, age_us};
+use super::link::{PLAN_AGE_MAX_US, PlanGate, age_us};
 use super::lmpc::{Arith, Lmpc, UNCONVERGED_OF_ENVELOPE_FRAC};
 use super::lmpc_table::{ITERATIONS, TABLES as LMPC_TABLES};
 use super::lqr::INERTIA_MARV_TOML_CAD_NM_PER_RADS2;
-use super::ltv::{AXES, LtvPlan, MOVES, PARAMS};
-use crate::gnc::NavState;
+use super::ltv::{AXES, Builder, LtvLin, LtvPlan, MOVES, PARAMS, Real, SLICES};
 use crate::tuning::Gains;
 
 pub const BOUND_ANY: [f32; MOVES] = per_move([LMPC_TABLES[0].bound_any, LMPC_TABLES[1].bound_any, LMPC_TABLES[2].bound_any]);
@@ -139,31 +135,98 @@ fn clamp_within(x: f32, limit: f32) -> f32 {
     out
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LtvWork {
+    plans: [LtvPlan; 2],
+    active: usize,
+    builder: Builder,
+    phase: usize,
+    seq: u32,
+}
+
+impl Default for LtvWork {
+    fn default() -> Self {
+        Self::NONE
+    }
+}
+
+impl LtvWork {
+    pub const NONE: LtvWork = LtvWork {
+        plans: [LtvPlan::NONE; 2],
+        active: 0,
+        builder: Builder::new(),
+        phase: 0,
+        seq: 0,
+    };
+
+    pub fn phase(&self) -> usize {
+        self.phase
+    }
+
+    pub fn active(&self) -> &LtvPlan {
+        let [a, b] = &self.plans;
+        if self.active == 0 { a } else { b }
+    }
+
+    pub fn slice<T: Real>(&mut self, rates_rads: [f32; 3], now_us: u64, gate: &mut PlanGate) -> bool {
+        if self.phase == 0 {
+            self.seq = self.seq.wrapping_add(1);
+            self.builder.start(&LtvLin {
+                seq: self.seq,
+                state_seq: self.seq,
+                t_src_us: now_us,
+                rates_lin_rads: rates_rads,
+            });
+        }
+        let [a, b] = &mut self.plans;
+        let spare = if self.active == 0 { b } else { a };
+        self.builder.unit::<T>(spare);
+        self.phase += 1;
+        if self.phase < SLICES {
+            return false;
+        }
+        self.phase = 0;
+        let before = gate.fresh();
+        gate.offer(&*spare, age_us(now_us, spare.t_src_us));
+        if gate.fresh() != before {
+            self.active = 1 - self.active;
+        }
+        true
+    }
+
+    pub fn restart(&mut self) {
+        self.phase = 0;
+        self.builder = Builder::new();
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub struct LtvMpc<'a> {
     lmpc: Lmpc,
     gate: PlanGate,
-    plan: &'a mut LtvPlan,
+    work: &'a mut LtvWork,
     ltv_steps: u32,
     lmpc_steps: u32,
     unconverged: u32,
+    builds: u32,
     residual_nm: [f32; AXES],
 }
 
 impl<'a> LtvMpc<'a> {
-    pub fn new(plan: &'a mut LtvPlan) -> Self {
-        Self::with_gate(plan, PlanGate::new(PLAN_AGE_MAX_US))
+    pub fn new(work: &'a mut LtvWork) -> Self {
+        Self::with_gate(work, PlanGate::new(PLAN_AGE_MAX_US))
     }
 
-    pub fn with_gate(plan: &'a mut LtvPlan, gate: PlanGate) -> Self {
-        *plan = LtvPlan::NONE;
+    pub fn with_gate(work: &'a mut LtvWork, gate: PlanGate) -> Self {
+        *work = LtvWork::NONE;
         LtvMpc {
             lmpc: Lmpc::new(),
             gate,
-            plan,
+            work,
             ltv_steps: 0,
             lmpc_steps: 0,
             unconverged: 0,
+            builds: 0,
             residual_nm: [0.0; AXES],
         }
     }
@@ -177,7 +240,15 @@ impl<'a> LtvMpc<'a> {
     }
 
     pub fn plan(&self) -> &LtvPlan {
-        self.plan
+        self.work.active()
+    }
+
+    pub fn phase(&self) -> usize {
+        self.work.phase()
+    }
+
+    pub fn builds(&self) -> u32 {
+        self.builds
     }
 
     pub fn ltv_steps(&self) -> u32 {
@@ -199,16 +270,20 @@ impl<'a> LtvMpc<'a> {
 
 impl TorqueLaw for LtvMpc<'_> {
     fn torque_nm(&mut self, input: &LawInput) -> [f32; 3] {
+        if self.work.slice::<f32>(input.rates_rads, input.nav.t_us, &mut self.gate) {
+            self.builds = self.builds.wrapping_add(1);
+        }
         let engaged = self.gate.step(input.nav.t_us);
         let p_any = self.lmpc.prepare_any(input);
         if !engaged {
             self.lmpc_steps = self.lmpc_steps.wrapping_add(1);
             return self.lmpc.solve_nm(p_any);
         }
-        let q = ltv_params_any(&self.plan.jacobian_nm_per_rads, input.rates_rads, p_any);
+        let plan = self.work.active();
+        let q = ltv_params_any(&plan.jacobian_nm_per_rads, input.rates_rads, p_any);
         let [[w0, w1, w2], [w3, w4, w5], [w6, w7, w8]] = self.lmpc.moves_any();
         let warm = [w0, w1, w2, w3, w4, w5, w6, w7, w8];
-        let sol = ltv_iterate_any::<f32, ITERATIONS>(self.plan, q, ltv_start_any(warm));
+        let sol = ltv_iterate_any::<f32, ITERATIONS>(plan, q, ltv_start_any(warm));
         let late = sol
             .residual_nm
             .iter()
@@ -229,6 +304,7 @@ impl TorqueLaw for LtvMpc<'_> {
 
     fn reset(&mut self) {
         self.lmpc.reset();
+        self.work.restart();
     }
 
     fn set_speed_limit_xy(&mut self, speed_mps: f32) {
@@ -245,72 +321,5 @@ impl TorqueLaw for LtvMpc<'_> {
 
     fn set_rotor_hz(&mut self, f1_hz: [Option<f32>; LINES], on: bool) {
         self.lmpc.set_rotor_hz(f1_hz, on);
-    }
-
-    fn set_ltv_plan(&mut self, plan: &LtvPlan, age_us: u32) {
-        let before = self.gate.fresh();
-        self.gate.offer(plan, age_us);
-        if self.gate.fresh() != before {
-            *self.plan = *plan;
-        }
-    }
-}
-
-pub struct LtvLink<'a> {
-    state: SeqlockWriter<'a, LabState>,
-    plan: TripleReader<'a, LtvPlan>,
-    plan_seq: &'a AtomicU32,
-    stats: &'a LinkStats,
-    seen_seq: u32,
-    t_src_us: Option<u64>,
-    steps: u32,
-}
-
-impl<'a> LtvLink<'a> {
-    pub fn new(
-        state: SeqlockWriter<'a, LabState>,
-        plan: TripleReader<'a, LtvPlan>,
-        plan_seq: &'a AtomicU32,
-        stats: &'a LinkStats,
-    ) -> Self {
-        LtvLink {
-            state,
-            plan,
-            plan_seq,
-            stats,
-            seen_seq: 0,
-            t_src_us: None,
-            steps: 0,
-        }
-    }
-
-    pub fn take_plan<F: FnOnce(&LtvPlan, u32)>(&mut self, now_us: u64, offer: F) -> bool {
-        let seq = self.plan_seq.load(Ordering::Acquire);
-        let taken = seq != self.seen_seq;
-        if taken {
-            self.seen_seq = seq;
-            let (plan, _) = self.plan.read();
-            self.t_src_us = Some(plan.t_src_us);
-            offer(&plan, age_us(now_us, plan.t_src_us));
-        }
-        if let Some(t_src_us) = self.t_src_us {
-            self.stats.note_age(age_us(now_us, t_src_us));
-        }
-        taken
-    }
-
-    pub fn end_step(&mut self, nav: &NavState, attitude_sp_quat: [f32; 4], law_any: [f32; 3], gate: &PlanGate) {
-        self.stats.note_gate(gate);
-        self.steps = self.steps.wrapping_add(1);
-        if self.steps.is_multiple_of(STATE_EVERY_STEPS) {
-            self.state.write(LabState {
-                seq: self.steps,
-                t_us: nav.t_us,
-                attitude_quat: nav.attitude_quat,
-                rates_rads: nav.rates_rads,
-                attitude_sp_quat,
-                law_any,
-            });
-        }
     }
 }

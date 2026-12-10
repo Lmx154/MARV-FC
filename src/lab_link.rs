@@ -7,36 +7,21 @@ use embassy_rp::pac;
 use embassy_time::{Duration, Ticker};
 use fw_core::watchdog::task;
 use fw_core::xcore::{Seqlock, TripleBuffer};
-use fw_flight::lab::link::{LabState, LinkStats, PLAN_AGE_MAX_US, SLICE_CAP_US, SOLVE_PERIOD_US};
-#[cfg(feature = "ctl-plantest")]
-use fw_flight::lab::link::{Core1Link, Plan, SyntheticLoad};
-#[cfg(feature = "ctl-ltvmpc")]
-use fw_flight::lab::ltv::{Condenser, LtvPlan, UNITS};
-#[cfg(feature = "ctl-ltvmpc")]
-use fw_flight::lab::ltvmpc::LtvLink;
-#[cfg(feature = "ctl-ltvmpc")]
-use static_cell::ConstStaticCell;
+use fw_flight::lab::link::{
+    Core1Link, LabState, LinkStats, PLAN_AGE_MAX_US, Plan, SLICE_CAP_US, SOLVE_PERIOD_US, SyntheticLoad,
+};
 use fw_flight::tagged;
 
-#[cfg(feature = "ctl-plantest")]
 pub const LOAD_US: u32 = 5_000;
-#[cfg(feature = "ctl-plantest")]
 pub const SLICE_US: u32 = 160;
-#[cfg(feature = "ctl-ltvmpc")]
-pub const SLICE_US: u32 = 150;
 const READ_ATTEMPTS: u32 = 8;
 #[cfg(feature = "lab-core0-stall")]
 const STALL_ARMED_US: u64 = 10_000_000;
 #[cfg(feature = "lab-core0-stall")]
 const STALL_US: u64 = 100_000;
 
-#[cfg(feature = "ctl-plantest")]
-type Payload = Plan;
-#[cfg(feature = "ctl-ltvmpc")]
-type Payload = LtvPlan;
-
 static STATE: Seqlock<LabState> = Seqlock::new(LabState::NONE);
-static PLAN: TripleBuffer<Payload> = TripleBuffer::new(Payload::NONE);
+static PLAN: TripleBuffer<Plan> = TripleBuffer::new(Plan::NONE);
 static PLAN_SEQ: AtomicU32 = AtomicU32::new(0);
 static STATS: LinkStats = LinkStats::new();
 static SOLVES: AtomicU32 = AtomicU32::new(0);
@@ -46,18 +31,6 @@ static OVER_CAP: AtomicU32 = AtomicU32::new(0);
 static WALL_LAST_US: AtomicU32 = AtomicU32::new(0);
 static WALL_MAX_US: AtomicU32 = AtomicU32::new(0);
 static OVERRUNS: AtomicU32 = AtomicU32::new(0);
-#[cfg(feature = "ctl-ltvmpc")]
-static LOAD_LAST_US: AtomicU32 = AtomicU32::new(0);
-#[cfg(feature = "ctl-ltvmpc")]
-static LOAD_MAX_US: AtomicU32 = AtomicU32::new(0);
-#[cfg(feature = "ctl-ltvmpc")]
-static SLICES_LAST: AtomicU32 = AtomicU32::new(0);
-#[cfg(feature = "ctl-ltvmpc")]
-static UNIT_MAX_US: AtomicU32 = AtomicU32::new(0);
-#[cfg(feature = "ctl-ltvmpc")]
-static INVALID: AtomicU32 = AtomicU32::new(0);
-#[cfg(feature = "ctl-ltvmpc")]
-static RATES_LIN: [AtomicU32; 3] = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
 static COUNTING: AtomicBool = AtomicBool::new(false);
 static POLL_BEGAN: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
 static POLLS: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
@@ -158,22 +131,8 @@ fn start_counting() {
     COUNTING.store(DWT::has_cycle_counter() && DWT::cycle_counter_enabled(), Ordering::Relaxed);
 }
 
-#[cfg(feature = "ctl-plantest")]
 pub fn core1() -> Option<Core1Link<'static>> {
     Some(Core1Link::new(STATE.take_writer()?, PLAN.take_reader()?, &PLAN_SEQ, &STATS))
-}
-
-#[cfg(feature = "ctl-ltvmpc")]
-static LAW_PLAN: ConstStaticCell<LtvPlan> = ConstStaticCell::new(LtvPlan::NONE);
-
-#[cfg(feature = "ctl-ltvmpc")]
-pub fn law_plan() -> Option<&'static mut LtvPlan> {
-    LAW_PLAN.try_take()
-}
-
-#[cfg(feature = "ctl-ltvmpc")]
-pub fn core1() -> Option<LtvLink<'static>> {
-    Some(LtvLink::new(STATE.take_writer()?, PLAN.take_reader()?, &PLAN_SEQ, &STATS))
 }
 
 fn bump(counter: &AtomicU32) {
@@ -222,8 +181,6 @@ async fn run() -> ! {
     let mut ticker = Ticker::every(Duration::from_micros(u64::from(SOLVE_PERIOD_US)));
     let mut seq: u32 = 0;
     let mut solved: u32 = 0;
-    #[cfg(feature = "ctl-ltvmpc")]
-    let mut condenser = Condenser::<f32>::new();
     #[cfg(feature = "lab-core0-stall")]
     let (mut armed_at_us, mut stalled) = (None, false);
     loop {
@@ -236,52 +193,22 @@ async fn run() -> ! {
         };
         solved = state.seq;
         let began_us = crate::now_us();
-        #[cfg(feature = "ctl-plantest")]
-        {
-            let mut load = SyntheticLoad::new(LOAD_US, SLICE_US);
-            while !load.done() {
-                let spent_us = load.slice(crate::now_us);
-                raise(&SLICE_MAX_US, spent_us);
-                if spent_us > SLICE_CAP_US {
-                    bump(&OVER_CAP);
-                }
-                yield_now().await;
+        let mut load = SyntheticLoad::new(LOAD_US, SLICE_US);
+        while !load.done() {
+            let spent_us = load.slice(crate::now_us);
+            raise(&SLICE_MAX_US, spent_us);
+            if spent_us > SLICE_CAP_US {
+                bump(&OVER_CAP);
             }
-            seq = seq.wrapping_add(1);
-            writer.write(Plan {
-                seq,
-                state_seq: state.seq,
-                t_src_us: state.t_us,
-                torque_nm: [0.0; 3],
-            });
+            yield_now().await;
         }
-        #[cfg(feature = "ctl-ltvmpc")]
-        {
-            condenser.start_at(state.rates_rads);
-            let (mut busy_us, mut slices) = (0u32, 0u32);
-            while !condenser.idle() {
-                let spent_us = condenser.slice(SLICE_US, crate::now_us);
-                busy_us = busy_us.saturating_add(spent_us);
-                slices = slices.wrapping_add(1);
-                raise(&SLICE_MAX_US, spent_us);
-                if spent_us > SLICE_CAP_US {
-                    bump(&OVER_CAP);
-                }
-                yield_now().await;
-            }
-            if !condenser.valid() {
-                bump(&INVALID);
-            }
-            LOAD_LAST_US.store(busy_us, Ordering::Relaxed);
-            raise(&LOAD_MAX_US, busy_us);
-            SLICES_LAST.store(slices, Ordering::Relaxed);
-            UNIT_MAX_US.store(condenser.unit_max_us(), Ordering::Relaxed);
-            for (slot, w) in RATES_LIN.iter().zip(state.rates_rads) {
-                slot.store(w.to_bits(), Ordering::Relaxed);
-            }
-            seq = seq.wrapping_add(1);
-            writer.write(condenser.plan(seq, state.seq, state.t_us));
-        }
+        seq = seq.wrapping_add(1);
+        writer.write(Plan {
+            seq,
+            state_seq: state.seq,
+            t_src_us: state.t_us,
+            torque_nm: [0.0; 3],
+        });
         PLAN_SEQ.store(seq, Ordering::Release);
         let wall_us = u32::try_from(crate::now_us().saturating_sub(began_us)).unwrap_or(u32::MAX);
         WALL_LAST_US.store(wall_us, Ordering::Relaxed);
@@ -294,15 +221,11 @@ async fn run() -> ! {
 }
 
 pub fn stat() {
-    #[cfg(feature = "ctl-plantest")]
-    let load_us = LOAD_US;
-    #[cfg(feature = "ctl-ltvmpc")]
-    let load_us = LOAD_LAST_US.load(Ordering::Relaxed);
     defmt::info!(
         "[STAT] LAB0: solves {=u32}, ticks without a new state {=u32}; load {=u32} us in slices of {=u32} us: longest slice {=u32} us (cap {=u32} us), slices over the cap {=u32}; solve wall time last {=u32} us, max {=u32} us, overruns of the {=u32} us period {=u32}; plan age seen by core 1 p99 {=u32} us, max {=u32} us (limit {=u32} us), samples {=u64}; plans fresh {=u32}, refused {=u32}, fallbacks {=u32}",
         SOLVES.load(Ordering::Relaxed),
         IDLE.load(Ordering::Relaxed),
-        load_us,
+        LOAD_US,
         SLICE_US,
         SLICE_MAX_US.load(Ordering::Relaxed),
         SLICE_CAP_US,
@@ -318,19 +241,6 @@ pub fn stat() {
         STATS.fresh(),
         STATS.refused(),
         STATS.fallbacks()
-    );
-    #[cfg(feature = "ctl-ltvmpc")]
-    defmt::info!(
-        "[STAT] LTV0: condensing load max {=u32} us, last {=u32} slices of {=usize} units, longest unit {=u32} us; plans with an invalid QP {=u32}; last linearised at (x, y, z) {=f32}, {=f32}, {=f32} rad/s; plan {=usize} B",
-        LOAD_MAX_US.load(Ordering::Relaxed),
-        SLICES_LAST.load(Ordering::Relaxed),
-        UNITS,
-        UNIT_MAX_US.load(Ordering::Relaxed),
-        INVALID.load(Ordering::Relaxed),
-        f32::from_bits(RATES_LIN[0].load(Ordering::Relaxed)),
-        f32::from_bits(RATES_LIN[1].load(Ordering::Relaxed)),
-        f32::from_bits(RATES_LIN[2].load(Ordering::Relaxed)),
-        core::mem::size_of::<LtvPlan>()
     );
     cpu_stat();
 }
