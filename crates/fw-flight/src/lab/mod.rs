@@ -1,3 +1,4 @@
+pub mod adaptive_indi;
 pub mod contract;
 pub mod ctl;
 pub mod ekf1;
