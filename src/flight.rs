@@ -131,7 +131,18 @@ compile_error!("lab estimators are HIL only: build a lab est-* feature with hil"
     all(feature = "ctl-geol1", feature = "ctl-plantest"),
     all(feature = "ctl-stsmc", feature = "ctl-plantest"),
     all(feature = "ctl-empc", feature = "ctl-plantest"),
-    all(feature = "ctl-lmpc", feature = "ctl-plantest")
+    all(feature = "ctl-lmpc", feature = "ctl-plantest"),
+    all(feature = "ctl-lqr", feature = "ctl-ltvmpc"),
+    all(feature = "ctl-lqi", feature = "ctl-ltvmpc"),
+    all(feature = "ctl-so3", feature = "ctl-ltvmpc"),
+    all(feature = "ctl-ladrc", feature = "ctl-ltvmpc"),
+    all(feature = "ctl-indi", feature = "ctl-ltvmpc"),
+    all(feature = "ctl-aindi", feature = "ctl-ltvmpc"),
+    all(feature = "ctl-geol1", feature = "ctl-ltvmpc"),
+    all(feature = "ctl-stsmc", feature = "ctl-ltvmpc"),
+    all(feature = "ctl-empc", feature = "ctl-ltvmpc"),
+    all(feature = "ctl-lmpc", feature = "ctl-ltvmpc"),
+    all(feature = "ctl-plantest", feature = "ctl-ltvmpc")
 ))]
 compile_error!("the ctl-* features are exclusive: one controller per image");
 
@@ -197,6 +208,8 @@ pub type BoardLaw = fw_flight::lab::empc::Empc;
 pub type BoardLaw = fw_flight::lab::lmpc::Lmpc;
 #[cfg(feature = "ctl-plantest")]
 pub type BoardLaw = fw_flight::lab::plan_echo::PlanEcho;
+#[cfg(feature = "ctl-ltvmpc")]
+pub type BoardLaw = fw_flight::lab::ltvmpc::LtvMpc<'static>;
 
 #[cfg(not(feature = "lab-ctl"))]
 pub const CONTROLLER_NAME: &str = "CascadedPid";
@@ -222,6 +235,8 @@ pub const CONTROLLER_NAME: &str = "EMPC";
 pub const CONTROLLER_NAME: &str = "LMPC";
 #[cfg(feature = "ctl-plantest")]
 pub const CONTROLLER_NAME: &str = "PlanEcho";
+#[cfg(feature = "ctl-ltvmpc")]
+pub const CONTROLLER_NAME: &str = "LTVMPC";
 
 #[cfg(feature = "lab-ctl")]
 static CTL_FALLBACKS: AtomicU32 = AtomicU32::new(0);
@@ -250,10 +265,23 @@ static CTL_UNCONVERGED: [AtomicU32; 3] = [AtomicU32::new(0), AtomicU32::new(0), 
 #[cfg(feature = "ctl-lmpc")]
 static CTL_RESIDUAL: [AtomicU32; 3] = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
 
+#[cfg(feature = "ctl-ltvmpc")]
+static CTL_LTV_STEPS: AtomicU32 = AtomicU32::new(0);
+
+#[cfg(feature = "ctl-ltvmpc")]
+static CTL_LMPC_STEPS: AtomicU32 = AtomicU32::new(0);
+
+#[cfg(feature = "ctl-ltvmpc")]
+static CTL_LTV_UNCONVERGED: AtomicU32 = AtomicU32::new(0);
+
+#[cfg(feature = "ctl-ltvmpc")]
+static CTL_LTV_RESIDUAL: [AtomicU32; 3] = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
+
 #[cfg(feature = "lab-ctl")]
 pub struct LabController(
     CtlContract<BoardLaw>,
     #[cfg(feature = "ctl-plantest")] fw_flight::lab::link::Core1Link<'static>,
+    #[cfg(feature = "ctl-ltvmpc")] fw_flight::lab::ltvmpc::LtvLink<'static>,
 );
 
 #[cfg(feature = "lab-ctl")]
@@ -263,6 +291,8 @@ impl Controller for LabController {
         if let Some((plan, age_us)) = self.1.take_plan(nav.t_us) {
             self.0.set_plan(&plan, age_us);
         }
+        #[cfg(feature = "ctl-ltvmpc")]
+        self.1.take_plan(nav.t_us, |plan, age_us| self.0.set_ltv_plan(plan, age_us));
         let out = self.0.update(nav, sp, limited);
         CTL_FALLBACKS.store(self.0.fallbacks(), Ordering::Relaxed);
         #[cfg(any(feature = "ctl-indi", feature = "ctl-aindi"))]
@@ -296,6 +326,17 @@ impl Controller for LabController {
         {
             let law = self.0.law();
             self.1.end_step(nav, self.0.attitude_setpoint_quat(), law.lqi().integral_state_rad(), law.gate());
+        }
+        #[cfg(feature = "ctl-ltvmpc")]
+        {
+            let law = self.0.law();
+            CTL_LTV_STEPS.store(law.ltv_steps(), Ordering::Relaxed);
+            CTL_LMPC_STEPS.store(law.lmpc_steps(), Ordering::Relaxed);
+            CTL_LTV_UNCONVERGED.store(law.unconverged(), Ordering::Relaxed);
+            for (slot, residual) in CTL_LTV_RESIDUAL.iter().zip(law.residual_nm()) {
+                slot.store(residual.to_bits(), Ordering::Relaxed);
+            }
+            self.1.end_step(nav, self.0.attitude_setpoint_quat(), law.lmpc().integral_state_rad(), law.gate());
         }
         out
     }
@@ -619,7 +660,7 @@ pub fn stat() {
     #[cfg(feature = "lab-ctl")]
     {
         let fallbacks = CTL_FALLBACKS.load(Ordering::Relaxed);
-        #[cfg(not(any(feature = "ctl-indi", feature = "ctl-aindi", feature = "ctl-lmpc")))]
+        #[cfg(not(any(feature = "ctl-indi", feature = "ctl-aindi", feature = "ctl-lmpc", feature = "ctl-ltvmpc")))]
         defmt::info!(
             "[STAT] CTL: {=str} (controls lab) in its contract around CascadedPid: fallbacks to the PID torque {=u32}",
             CONTROLLER_NAME,
@@ -660,6 +701,18 @@ pub fn stat() {
             f32::from_bits(CTL_RESIDUAL[0].load(Ordering::Relaxed)),
             f32::from_bits(CTL_RESIDUAL[1].load(Ordering::Relaxed)),
             f32::from_bits(CTL_RESIDUAL[2].load(Ordering::Relaxed))
+        );
+        #[cfg(feature = "ctl-ltvmpc")]
+        defmt::info!(
+            "[STAT] CTL: {=str} (controls lab) in its contract around CascadedPid: fallbacks to the PID torque {=u32}; steps on the LTV plan {=u32}, on the LMPC fallback {=u32}; unconverged LTV solves {=u32}; last residual (x, y, z) {=f32}, {=f32}, {=f32} N m",
+            CONTROLLER_NAME,
+            fallbacks,
+            CTL_LTV_STEPS.load(Ordering::Relaxed),
+            CTL_LMPC_STEPS.load(Ordering::Relaxed),
+            CTL_LTV_UNCONVERGED.load(Ordering::Relaxed),
+            f32::from_bits(CTL_LTV_RESIDUAL[0].load(Ordering::Relaxed)),
+            f32::from_bits(CTL_LTV_RESIDUAL[1].load(Ordering::Relaxed)),
+            f32::from_bits(CTL_LTV_RESIDUAL[2].load(Ordering::Relaxed))
         );
         if fallbacks != CTL_FALLBACKS_SEEN.swap(fallbacks, Ordering::Relaxed) {
             defmt::warn!("[WARN] {=str} torque refused by its contract: the PID torque flies until the next reset", CONTROLLER_NAME);
@@ -1367,9 +1420,14 @@ impl Stepper {
                 &Tuning::DEFAULT,
                 1_000_000.0 / period_us.max(1) as f32,
                 HoverSettings::DEFAULT.ref_n,
+                #[cfg(not(feature = "ctl-ltvmpc"))]
                 BoardLaw::new(),
+                #[cfg(feature = "ctl-ltvmpc")]
+                BoardLaw::new(crate::lab_link::law_plan()?),
             ),
             #[cfg(feature = "ctl-plantest")]
+            crate::lab_link::core1()?,
+            #[cfg(feature = "ctl-ltvmpc")]
             crate::lab_link::core1()?),
             CardAllocator::new(),
             &Tuning::DEFAULT,

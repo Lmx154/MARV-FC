@@ -198,6 +198,12 @@ ctl-plantest = ["lab-ctl", "embassy-executor/trace"]
 # thread-mode executor 100 ms without a yield, so the plans age past 2 solve periods, PlanEcho falls back (counted) and resumes
 # after 3 fresh plans. HIL only (--features hil,ctl-plantest,lab-core0-stall); never for flight.
 lab-core0-stall = ["ctl-plantest"]
+# ctl-ltvmpc flies the controls lab's LTV-MPC attitude law (crates/fw-flight/src/lab/ltvmpc.rs), torque only (thrust stays the
+# PID's): core 0 condenses the QP of the coupled 3-axis model linearised about the latest rates, the gyroscopic term included
+# (crates/fw-flight/src/lab/ltv.rs), at 50 Hz in slices of at most 200 us (src/lab_link.rs, [STAT] LAB0 and LTV0); core 1 runs a
+# fixed-iteration V-FISTA solve on the latest fresh plan, and LMPC's per-axis solve while the plan is stale or refused. Build it
+# with hil (--features hil,ctl-ltvmpc).
+ctl-ltvmpc = ["lab-ctl"]
 
 [profile.release]
 debug = true

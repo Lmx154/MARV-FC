@@ -13,6 +13,8 @@ pub mod lmpc;
 pub mod lmpc_table;
 pub mod lqi;
 pub mod lqr;
+pub mod ltv;
+pub mod ltvmpc;
 pub mod plan_echo;
 pub mod so3;
 pub mod stsmc;

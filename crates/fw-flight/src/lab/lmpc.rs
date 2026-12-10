@@ -144,26 +144,28 @@ struct Shared {
     ground: bool,
 }
 
-struct AxisDesign<'a> {
-    table: &'a LmpcAxis,
+struct AxisDesign {
     angle_to_rate_per_s: f32,
     integral_limit_rad: f32,
-    envelope_nm: f32,
 }
 
-fn axis(s: &mut AxisState, angle_rad: f32, rate_error_rads: f32, limited: bool, shared: &Shared, d: &AxisDesign) -> f32 {
+fn advance(s: &mut AxisState, angle_rad: f32, rate_error_rads: f32, limited: bool, shared: &Shared, d: &AxisDesign) -> [f32; 4] {
     let lag_next_nm = s.lag_nm + shared.a_frac * (s.u_prev_nm - s.lag_nm);
     s.lag_nm = wind_any(s.lag_nm, lag_next_nm, limited, shared.ground);
     let integral_next_rad = s.integral_rad + shared.dt_s * (d.angle_to_rate_per_s * angle_rad + rate_error_rads);
     s.integral_rad = clamp_within(wind_any(s.integral_rad, integral_next_rad, limited, shared.ground), d.integral_limit_rad);
-    let start = start_any(d.table, s.moves_any);
-    let sol = iterate_any::<f32, ITERATIONS>(d.table, [s.integral_rad, angle_rad, rate_error_rads, s.lag_nm], start);
+    [s.integral_rad, angle_rad, rate_error_rads, s.lag_nm]
+}
+
+fn solve_axis(s: &mut AxisState, p_any: [f32; 4], table: &LmpcAxis, envelope_nm: f32) -> f32 {
+    let start = start_any(table, s.moves_any);
+    let sol = iterate_any::<f32, ITERATIONS>(table, p_any, start);
     s.moves_any = sol.moves_any;
     s.residual_nm = sol.residual_nm;
-    if sol.residual_nm.is_nan() || sol.residual_nm > UNCONVERGED_OF_ENVELOPE_FRAC * d.table.envelope_nm {
+    if sol.residual_nm.is_nan() || sol.residual_nm > UNCONVERGED_OF_ENVELOPE_FRAC * table.envelope_nm {
         s.unconverged = s.unconverged.saturating_add(1);
     }
-    let u_nm = clamp_within(sol.u0_nm, d.envelope_nm);
+    let u_nm = clamp_within(sol.u0_nm, envelope_nm);
     s.u_prev_nm = u_nm;
     u_nm
 }
@@ -219,10 +221,8 @@ impl Lmpc {
             s.moves_any = m;
         }
     }
-}
 
-impl TorqueLaw for Lmpc {
-    fn torque_nm(&mut self, input: &LawInput) -> [f32; 3] {
+    pub fn prepare_any(&mut self, input: &LawInput) -> [[f32; 4]; 3] {
         let (angle_rad, rate_ref_rads) = match input.target {
             Target::Attitude {
                 attitude_quat,
@@ -239,34 +239,48 @@ impl TorqueLaw for Lmpc {
             ground: input.below_ground,
         };
         let lim = input.limited;
-        let [t0, t1, t2] = self.tables;
         let [c0, c1, c2] = ANGLE_TO_RATE_PER_S;
         let [z0, z1, z2] = self.integral_limit_rad;
-        let [e0, e1, e2] = TORQUE_ENVELOPE_NM;
         let [a0, a1, a2] = angle_rad;
         let [s0, s1, s2] = rate_ref_rads;
         let [m0, m1, m2] = input.rates_rads;
         let [x0, x1, x2] = &mut self.axes;
         [
-            axis(x0, a0, s0 - m0, lim.roll, &shared, &AxisDesign {
-                table: t0,
+            advance(x0, a0, s0 - m0, lim.roll, &shared, &AxisDesign {
                 angle_to_rate_per_s: c0,
                 integral_limit_rad: z0,
-                envelope_nm: e0,
             }),
-            axis(x1, a1, s1 - m1, lim.pitch, &shared, &AxisDesign {
-                table: t1,
+            advance(x1, a1, s1 - m1, lim.pitch, &shared, &AxisDesign {
                 angle_to_rate_per_s: c1,
                 integral_limit_rad: z1,
-                envelope_nm: e1,
             }),
-            axis(x2, a2, s2 - m2, lim.yaw, &shared, &AxisDesign {
-                table: t2,
+            advance(x2, a2, s2 - m2, lim.yaw, &shared, &AxisDesign {
                 angle_to_rate_per_s: c2,
                 integral_limit_rad: z2,
-                envelope_nm: e2,
             }),
         ]
+    }
+
+    pub fn solve_nm(&mut self, p_any: [[f32; 4]; 3]) -> [f32; 3] {
+        let [t0, t1, t2] = self.tables;
+        let [e0, e1, e2] = TORQUE_ENVELOPE_NM;
+        let [p0, p1, p2] = p_any;
+        let [x0, x1, x2] = &mut self.axes;
+        [solve_axis(x0, p0, t0, e0), solve_axis(x1, p1, t1, e1), solve_axis(x2, p2, t2, e2)]
+    }
+
+    pub fn commit(&mut self, u_nm: [f32; 3], moves_any: [[f32; 3]; 3]) {
+        for ((s, u), m) in self.axes.iter_mut().zip(u_nm).zip(moves_any) {
+            s.u_prev_nm = u;
+            s.moves_any = m;
+        }
+    }
+}
+
+impl TorqueLaw for Lmpc {
+    fn torque_nm(&mut self, input: &LawInput) -> [f32; 3] {
+        let p_any = self.prepare_any(input);
+        self.solve_nm(p_any)
     }
 
     fn reset(&mut self) {

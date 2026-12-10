@@ -162,3 +162,7 @@ lab = true
 [ctl.plantest]
 data_roots = []
 lab = true
+
+[ctl.ltvmpc]
+data_roots = []
+lab = true

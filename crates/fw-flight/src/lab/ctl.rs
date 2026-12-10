@@ -74,6 +74,7 @@ pub trait TorqueLaw {
     fn set_thrust_ref(&mut self, _weight_ref_n: f32, _pilot_thrust_max_g: f32) {}
     fn set_rotor_hz(&mut self, _f1_hz: [Option<f32>; LINES], _on: bool) {}
     fn set_plan(&mut self, _plan: &super::link::Plan, _age_us: u32) {}
+    fn set_ltv_plan(&mut self, _plan: &super::ltv::LtvPlan, _age_us: u32) {}
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -121,6 +122,10 @@ impl<L: TorqueLaw> CtlContract<L> {
 
     pub fn set_plan(&mut self, plan: &super::link::Plan, age_us: u32) {
         self.law.set_plan(plan, age_us);
+    }
+
+    pub fn set_ltv_plan(&mut self, plan: &super::ltv::LtvPlan, age_us: u32) {
+        self.law.set_ltv_plan(plan, age_us);
     }
 }
 

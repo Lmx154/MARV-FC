@@ -54,6 +54,26 @@ impl LabState {
     };
 }
 
+pub trait Stamped {
+    fn seq(&self) -> u32;
+    fn t_src_us(&self) -> u64;
+    fn finite(&self) -> bool;
+}
+
+impl Stamped for Plan {
+    fn seq(&self) -> u32 {
+        self.seq
+    }
+
+    fn t_src_us(&self) -> u64 {
+        self.t_src_us
+    }
+
+    fn finite(&self) -> bool {
+        Plan::finite(self)
+    }
+}
+
 pub fn age_us(now_us: u64, t_src_us: u64) -> u32 {
     now_us
         .checked_sub(t_src_us)
@@ -90,12 +110,12 @@ impl PlanGate {
         }
     }
 
-    pub fn offer(&mut self, plan: &Plan, age_us: u32) {
-        let ordered = self.last_seq.is_none_or(|last| after(plan.seq, last));
-        self.last_seq = Some(plan.seq);
+    pub fn offer<P: Stamped>(&mut self, plan: &P, age_us: u32) {
+        let ordered = self.last_seq.is_none_or(|last| after(plan.seq(), last));
+        self.last_seq = Some(plan.seq());
         if ordered && plan.finite() && age_us <= self.max_age_us {
             self.fresh = self.fresh.wrapping_add(1);
-            self.t_src_us = Some(plan.t_src_us);
+            self.t_src_us = Some(plan.t_src_us());
             self.run = self.run.saturating_add(1);
             if self.run >= RESUME_PLANS {
                 self.engaged = true;
