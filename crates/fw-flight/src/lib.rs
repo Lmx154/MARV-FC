@@ -27,6 +27,8 @@ pub mod gate;
 #[path = "flight_critical/control/gnc.rs"]
 pub mod gnc;
 pub mod imu;
+#[cfg(feature = "lab")]
+pub mod lab;
 #[path = "flight_critical/estimation/mahony.rs"]
 pub mod mahony;
 #[path = "flight_critical/control/pid.rs"]

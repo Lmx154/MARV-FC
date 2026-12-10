@@ -34,6 +34,9 @@ sim-fault = []
 # its free-fall test reads true, so arm ON within 5 s restarts the motors on the bench (spin-up from ESC telemetry). Never
 # in the flight image.
 restart-bench = []
+# The controls lab (src/lab/): estimators under trial and the contract that wraps them, built only with this feature; HIL
+# only, never in the default image (tools/check-ram-code.py fails on a lab symbol). Not under the flight-critical lock.
+lab = []
 
 [package.metadata.marv]
 comment-free = true

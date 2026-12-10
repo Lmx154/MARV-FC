@@ -25,6 +25,11 @@ The same check, with no terminals, over two more closures:
 --hil applies tools/cores.toml [hil] (the build of the feature hil has no DShot driver: PIO2_IRQ_0 is no core 1 interrupt and
 the DShot critical-section callers are gone, so a vector for PIO2_IRQ_0 fails the ownership check) and fails on any symbol
 matching [hil] forbidden_symbols, or on no symbol of [hil] code_symbol; without --hil a symbol of code_symbol fails.
+Any symbol of tools/cores.toml [lab] code_symbol (fw-flight's controls lab, its feature lab) fails, in every build (I1: no
+image carries lab code yet; the negative control lab-negative links it).
+Software double precision (I5): a function of the core-1 closure that calls a routine of [core1.double] routines
+(compiler_builtins' __aeabi_d*, __adddf3 and kin) must match one of [core1.double.callers], at most as many callers per entry
+as declared (a ratchet, every build); with --panic-ratchet (the default build) also exactly as many.
 --by-archive also prints, per archive of the link map (default <elf>.map, written by build.rs),
 the functions, code bytes and data bytes of the core-1 closure and of the XIP-off closure.
 A constant in the window but beyond the end of the flash image (a register value such as
@@ -141,6 +146,19 @@ try:
     CS_ACQUIRE = CORES["core1"]["critical_section"]
     CS_CALLERS = [re.compile(p) for p in CORES["core1"]["critical_section_callers"]]
     CORE0_IRQS = list(CORES["core0"]["interrupts"])
+    _dt = CORES["core1"]["double"]
+    if not isinstance(_dt, dict):
+        raise TypeError("[core1.double] must be a table")
+    _typed(_dt, "core1.double", "routines", "strs")
+    if not isinstance(_dt["callers"], dict) or not all(
+            isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in _dt["callers"].values()):
+        raise TypeError("[core1.double.callers] must be a table of non-negative integers")
+    DOUBLE_ROUTINES = [re.compile(p) for p in _dt["routines"]]
+    DOUBLE_CALLERS = {re.compile(k): v for k, v in _dt["callers"].items()}
+    if not isinstance(CORES["lab"], dict):
+        raise TypeError("[lab] must be a table")
+    _typed(CORES["lab"], "lab", "code_symbol", "str")
+    LAB_CODE = re.compile(re.escape(CORES["lab"]["code_symbol"]))
 except (OSError, KeyError, TypeError, re.error, tomllib.TOMLDecodeError) as _e:
     print(f"check-ram-code: ERROR: {CORES_PATH}: {_e!r}", file=sys.stderr)
     sys.exit(2)
@@ -694,6 +712,62 @@ def hil_verdict(elf):
     return True
 
 
+def lab_verdict(elf):
+    where = f"{CORES_SHOWN} [lab] code_symbol"
+    names = [v[2] for v in elf.funcs.values()] + list(elf.onames)
+    code = sorted({n for n in names if LAB_CODE.search(n)})
+    if code:
+        print(f"  FAIL: controls-lab code in the image: {len(code)} symbols")
+        for n in code[:10]:
+            print(f"FAIL check-ram-code lab: {n[:120]} | {where} | lab code in an image: no build carries fw-flight's lab module")
+        return True
+    print(f"  PASS: no symbol of this ELF is controls-lab code (/{LAB_CODE.pattern}/, {where})")
+    return False
+
+
+def double_verdict(elf, calls, parent, terminals, ratchet):
+    where = f"{CORES_SHOWN} [core1.double] routines, [core1.double.callers]"
+    fails = []
+    if not DOUBLE_ROUTINES:
+        fails.append(f"routines | {where} | empty: the check would hold for any code")
+    routines = {f for f in parent if any(p.search(elf.funcs[f][2]) for p in DOUBLE_ROUTINES)}
+    callers = {}
+    for f in parent:
+        if f in routines or f in terminals or "Thunk_" in elf.funcs[f][1]:
+            continue
+        hit = {through(elf, calls, g) for g in calls[f]} & routines
+        if hit:
+            callers[f] = hit
+    owners = collections.defaultdict(list)
+    for f in callers:
+        for p in DOUBLE_CALLERS:
+            if p.search(elf.funcs[f][2]):
+                owners[f].append(p)
+    for f in sorted(callers):
+        if not owners[f]:
+            fails.append(f"{elf.funcs[f][2][:120]} | {path_of(elf, parent, f)} | calls "
+                         f"{', '.join(sorted(elf.funcs[g][2] for g in callers[f]))[:120]}, software double precision, "
+                         f"and is no declared caller ({where})")
+        elif len(owners[f]) > 1:
+            fails.append(f"{elf.funcs[f][2][:120]} | {where} | matched by {len(owners[f])} entries, one wanted")
+    counts = {p: sum(1 for f in callers if p in owners[f]) for p in DOUBLE_CALLERS}
+    for p, want in DOUBLE_CALLERS.items():
+        if counts[p] > want:
+            fails.append(f"{p.pattern} | {where} | {counts[p]} flight-core callers, {want} declared")
+        elif ratchet and counts[p] < want:
+            fails.append(f"{p.pattern} | {where} | {counts[p]} flight-core callers, {want} declared: lower the figure to {counts[p]}")
+    if not fails:
+        shown = ", ".join(f"{p.pattern} {n}" for p, n in counts.items() if n)
+        print(f"  PASS: {len(callers)} functions of the flight core's closure call software double precision ({len(routines)} "
+              f"routines reached), each a declared caller ({'counts as declared' if ratchet else 'counts at most as declared'}, "
+              f"{where}): {shown or 'no callers'}")
+        return False
+    print(f"  FAIL: software double precision: {len(fails)} mismatches between the flight core's closure and {CORES_SHOWN}")
+    for line in fails:
+        print(f"FAIL check-ram-code double: {line}")
+    return True
+
+
 LOG_TRANSPORT_SHARE = 0.05
 
 
@@ -929,9 +1003,11 @@ def main():
     bad |= timer_verdict(elf, parent)
     bad |= ownership_verdict(elf, path)
     bad |= hil_verdict(elf)
+    bad |= lab_verdict(elf)
     bad |= log_verdict(elf, calls, parent, terminals)
     bad |= cs_verdict(elf, calls, parent, terminals)
     bad |= panic_verdict(elf, calls, parent, terminals, ratchet)
+    bad |= double_verdict(elf, calls, parent, terminals, ratchet)
 
     if archives:
         by_archive(elf, map_path or path + ".map", [

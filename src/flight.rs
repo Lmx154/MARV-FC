@@ -194,6 +194,16 @@ impl EstStat {
 }
 
 #[derive(Clone, Copy, Default)]
+pub struct NavPose {
+    pub t_us: u64,
+    pub attitude_quat: [f32; 4],
+    pub rates_rads: [f32; 3],
+    pub velocity_mps: [f32; 3],
+    pub position_m: [f32; 3],
+    pub sigma_ne_m: f32,
+}
+
+#[derive(Clone, Copy, Default)]
 #[cfg_attr(
     feature = "est-mahony",
     expect(dead_code, reason = "the ESKF fields stay zero in a Mahony image, which has no ESKF")
@@ -205,6 +215,7 @@ impl EstStat {
 pub struct NavStat {
     pub steps: u32,
     pub mb: EstStat,
+    pub pose: NavPose,
     pub mb_baro: [u32; 3],
     pub shadow: bool,
     pub tilt_aligned: bool,
@@ -221,6 +232,14 @@ pub static NAV_STAT: Seqlock<NavStat> = Seqlock::new(NavStat {
         vd_mps: 0.0,
         sigma_d_m: 0.0,
         sigma_vd_mps: 0.0,
+    },
+    pose: NavPose {
+        t_us: 0,
+        attitude_quat: [0.0; 4],
+        rates_rads: [0.0; 3],
+        velocity_mps: [0.0; 3],
+        position_m: [0.0; 3],
+        sigma_ne_m: 0.0,
     },
     mb_baro: [0; 3],
     shadow: false,
@@ -355,6 +374,102 @@ pub fn stat() {
         k.replaced,
         k.dropped
     );
+}
+
+const VALID_TILT: u8 = 1;
+const VALID_HEADING: u8 = 1 << 1;
+const VALID_RATES: u8 = 1 << 2;
+const VALID_VELOCITY_NE: u8 = 1 << 3;
+const VALID_VELOCITY_D: u8 = 1 << 4;
+const VALID_POSITION_NE: u8 = 1 << 5;
+const VALID_POSITION_D: u8 = 1 << 6;
+const NAV_STALE_US: u64 = 1_000_000;
+const UNKNOWN: f32 = f32::NAN;
+
+fn nav_fresh(now_us: u64) -> Option<NavStat> {
+    let s = NAV_STAT.try_read(4)?;
+    (s.steps != 0 && now_us.saturating_sub(s.pose.t_us) < NAV_STALE_US).then_some(s)
+}
+
+fn valid_or_unknown<const N: usize>(valid: u8, bit: u8, values: [f32; N]) -> [f32; N] {
+    if valid & bit == bit { values } else { [UNKNOWN; N] }
+}
+
+fn boot_ms(t_us: u64) -> u32 {
+    u32::try_from(t_us / 1000).unwrap_or(u32::MAX)
+}
+
+pub fn push_attitude_quaternion(now_us: u64, out: &mut mavlink_device::Outgoing<'_>) -> bool {
+    let Some(s) = nav_fresh(now_us) else {
+        return false;
+    };
+    let [q1, q2, q3, q4] = valid_or_unknown(s.mb.valid, VALID_TILT, s.pose.attitude_quat);
+    let [rollspeed, pitchspeed, yawspeed] = valid_or_unknown(s.mb.valid, VALID_RATES, s.pose.rates_rads);
+    out.push(&mavlink_device::dialect::ATTITUDE_QUATERNION_DATA {
+        time_boot_ms: boot_ms(s.pose.t_us),
+        q1,
+        q2,
+        q3,
+        q4,
+        rollspeed,
+        pitchspeed,
+        yawspeed,
+        repr_offset_q: [0.0; 4],
+    })
+    .is_ok()
+}
+
+pub fn push_local_position_ned(now_us: u64, out: &mut mavlink_device::Outgoing<'_>) -> bool {
+    let Some(s) = nav_fresh(now_us) else {
+        return false;
+    };
+    let v = s.mb.valid;
+    let ([pn, pe, pd], [vn, ve, vd]) = (s.pose.position_m, s.pose.velocity_mps);
+    let [x, y] = valid_or_unknown(v, VALID_POSITION_NE, [pn, pe]);
+    let [z] = valid_or_unknown(v, VALID_POSITION_D, [pd]);
+    let [vx, vy] = valid_or_unknown(v, VALID_VELOCITY_NE, [vn, ve]);
+    let [vz] = valid_or_unknown(v, VALID_VELOCITY_D, [vd]);
+    out.push(&mavlink_device::dialect::LOCAL_POSITION_NED_DATA {
+        time_boot_ms: boot_ms(s.pose.t_us),
+        x,
+        y,
+        z,
+        vx,
+        vy,
+        vz,
+    })
+    .is_ok()
+}
+
+pub fn push_estimator_status(now_us: u64, out: &mut mavlink_device::Outgoing<'_>) -> bool {
+    use mavlink_device::dialect::EstimatorStatusFlags as F;
+    let Some(s) = nav_fresh(now_us) else {
+        return false;
+    };
+    let v = s.mb.valid;
+    let flag = |bits: u8, f: F| if v & bits == bits { f } else { F::empty() };
+    let flags = flag(VALID_TILT | VALID_HEADING, F::ESTIMATOR_ATTITUDE)
+        | flag(VALID_VELOCITY_NE, F::ESTIMATOR_VELOCITY_HORIZ)
+        | flag(VALID_VELOCITY_D, F::ESTIMATOR_VELOCITY_VERT)
+        | flag(VALID_POSITION_NE, F::ESTIMATOR_POS_HORIZ_REL)
+        | flag(VALID_POSITION_D, F::ESTIMATOR_POS_VERT_ABS);
+    let accuracy = |bit: u8, sigma_m: f32| match valid_or_unknown(v, bit, [sigma_m]) {
+        [m] if m.is_finite() => m,
+        _ => UNKNOWN,
+    };
+    out.push(&mavlink_device::dialect::ESTIMATOR_STATUS_DATA {
+        time_usec: s.pose.t_us,
+        vel_ratio: UNKNOWN,
+        pos_horiz_ratio: UNKNOWN,
+        pos_vert_ratio: UNKNOWN,
+        mag_ratio: UNKNOWN,
+        hagl_ratio: UNKNOWN,
+        tas_ratio: UNKNOWN,
+        pos_horiz_accuracy: accuracy(VALID_POSITION_NE, s.pose.sigma_ne_m),
+        pos_vert_accuracy: accuracy(VALID_POSITION_D, s.mb.sigma_d_m),
+        flags,
+    })
+    .is_ok()
 }
 
 #[derive(Clone, Copy)]
@@ -862,6 +977,7 @@ impl Stepper {
             self.stat.write(NavStat {
                 steps: self.step,
                 mb: EstStat::of(&out.nav),
+                pose: NavPose::of(&out.nav),
                 ..NavStat::default()
             });
         }
@@ -889,6 +1005,7 @@ impl Stepper {
             self.stat.write(NavStat {
                 steps: self.step,
                 mb: EstStat::of(&out.nav),
+                pose: NavPose::of(&out.nav),
                 mb_baro: [k.baro_fused, k.baro_gated, k.height_resets],
                 tilt_aligned: eskf.tilt_aligned(),
                 yaw_aligned: eskf.yaw_aligned(),
@@ -958,6 +1075,7 @@ impl Stepper {
             self.stat.write(NavStat {
                 steps: self.step,
                 mb: EstStat::of(&out.nav),
+                pose: NavPose::of(&out.nav),
                 mb_baro: [vert.stats().baro_fused, vert.stats().baro_gated, vert.stats().height_resets],
                 shadow: true,
                 tilt_aligned: core.tilt_aligned(),
@@ -1162,6 +1280,19 @@ impl Stepper {
                 let count = (cell.load(Ordering::Relaxed) >> 8).wrapping_add(1);
                 cell.store(count << 8 | r as u32, Ordering::Release);
             }
+        }
+    }
+}
+
+impl NavPose {
+    fn of(nav: &NavState) -> Self {
+        NavPose {
+            t_us: nav.t_us,
+            attitude_quat: nav.attitude_quat,
+            rates_rads: nav.rates_rads,
+            velocity_mps: nav.velocity_mps,
+            position_m: nav.position_m,
+            sigma_ne_m: nav.sigma.map_or(f32::INFINITY, |s| s.position_ne_m),
         }
     }
 }

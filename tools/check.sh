@@ -22,11 +22,13 @@ Every gate that needs no hardware, stopping at the first failing step:
                   const, static, fn result, parameter or typed let ends in _ms, _mss or _ms2; then tools/locked.py: every file
                   of crates/fw-flight/src/flight_critical/ has the hash recorded in crates/fw-flight/flight-critical.lock, no
                   listed file is missing and no .rs file of the folder is unlisted
-  2. host-clippy  cargo host-clippy -p fw-core -p fw-flight -p fw-settings -- -D warnings
+  2. host-clippy  cargo host-clippy -p fw-core -p fw-flight -p fw-settings -- -D warnings; then cargo host-clippy -p fw-flight
+                  --features lab -- -D warnings (the controls lab, crates/fw-flight/src/lab/)
   3. firmware-clippy  cargo clippy --release --bin marv-v2-firmware -- -D warnings; then the examples that must not compile,
                   each failing cargo check --release --example with its error: motor_command_negative E0451 (a motor
                   command built outside the gate), sim_hook_negative E0599 (the simulator's heading override in the board image)
-  4. host-test    cargo host-test -p fw-core -p fw-flight -p fw-settings; then cargo host-test -p fw-flight --features restart-bench
+  4. host-test    cargo host-test -p fw-core -p fw-flight -p fw-settings; then cargo host-test -p fw-flight --features restart-bench;
+                  then cargo host-test -p fw-flight --features lab (the lab contract's poison test, tests/lab_contract.rs)
   5. deps         tools/deps.py: each crate's [package.metadata.marv] forbidden-deps, against cargo tree (no ELF needed)
   6. build        cargo clean --release -p marv-v2-firmware, then cargo build --release (no features)
   7. gates        tools/gates.sh on that ELF (the gates tools/run.sh applies before flashing); in the full run then
@@ -55,8 +57,8 @@ Every gate that needs no hardware, stopping at the first failing step:
                   built again without features after it
 fast: only steps 0 to 3 and 5 (no test, no ELF, no gate), not with --negative, and its last line says so.
 res: only steps 6 and 7, step 7 tools/res.sh (stack fit, SRAM budget); arch: only steps 5 to 7, step 7 tools/arch.sh
-(check-ram-code with its timer-queue, interrupt-ownership, logging, critical-section and panic-path checks, place --check, the S4
-interrupt-save gate).
+(check-ram-code with its timer-queue, interrupt-ownership, logging, critical-section, panic-path, controls-lab (I1) and software
+double-precision (I5) checks, place --check, the S4 interrupt-save gate).
 --negative also requires each negative control of the selected checks to fail its tool for its reason:
   res, no extra build, on a copy of tools/mem-budget.toml:
   budget-over   [class.code_core1] max 1 B under the measured figure  tools/mem-ledger.py exits 1 naming code_core1
@@ -71,10 +73,13 @@ interrupt-save gate).
   panic-core0        the same root, with --panic-ratchet  tools/check-ram-code.py exits 1 with a panic FAIL line naming a path
   interrupt-undeclared  tools/cores.toml with the first of [core0] interrupts removed  tools/check-ram-code.py --cores
                      exits 1 with an interrupts FAIL line naming it
+  double-undeclared  tools/cores.toml with the first of [core1.double.callers] removed  tools/check-ram-code.py --cores
+                     exits 1 with a double FAIL line naming that caller
   arch, each feature built alone:
   ram-negative, rodata-negative, psram-negative  tools/check-ram-code.py exits 1
   hil-motor-negative                             tools/check-ram-code.py --hil exits 1 with an interrupts FAIL line naming PIO2_IRQ_0
   save-irq-negative                              tools/stack-chain.py --gate-arch exits nonzero naming S4 and settings::save
+  lab-negative                                   tools/check-ram-code.py exits 1 with a lab FAIL line naming fw_flight::lab
   full run only, no build:
   comments           tools/comments.py --file on a temporary file of a line, a block, an outer and an inner doc comment, the doc
                      attributes #[doc = ..], #![doc = ..] and #[cfg_attr(.., doc = ..)], and two strings holding `//`: exits 1 with
@@ -222,6 +227,7 @@ if [ -z "$selector" ] || [ "$selector" = fast ]; then
     python3 tools/locked.py || fail "comments: locked"
     echo "== step 2: host-clippy"
     cargo host-clippy -p fw-core -p fw-flight -p fw-settings -- -D warnings || fail "host-clippy"
+    cargo host-clippy -p fw-flight --features lab -- -D warnings || fail "host-clippy lab"
     echo "== step 3: firmware-clippy"
     cargo clippy --release --bin "$bin" -- -D warnings || fail "firmware-clippy"
     for pair in motor_command_negative:E0451 sim_hook_negative:E0599; do
@@ -240,6 +246,7 @@ if [ -z "$selector" ] || [ "$selector" = fast ]; then
         echo "== step 4: host-test"
         cargo host-test -p fw-core -p fw-flight -p fw-settings || fail "host-test"
         cargo host-test -p fw-flight --features restart-bench || fail "host-test restart-bench"
+        cargo host-test -p fw-flight --features lab || fail "host-test lab"
     fi
 fi
 if [ "$selector" != res ]; then
@@ -324,7 +331,15 @@ if [ "$negative" -eq 1 ] && [ "$selector" != res ]; then
     cmp -s tools/cores.toml "$work/cores-undeclared.toml" && fail "negative interrupt-undeclared: $irq not removed from the copy"
     negative_arch interrupt-undeclared "^FAIL check-ram-code interrupts: $irq | .* | installed and declared nowhere" \
         "interrupts FAIL line naming $irq" --cores "$work/cores-undeclared.toml"
-    for feature in ram-negative rodata-negative psram-negative save-irq-negative hil-motor-negative; do
+    echo "== negative control: double-undeclared"
+    caller="$(python3 -c 'import sys, tomllib; print(next(iter(tomllib.load(open(sys.argv[1], "rb"))["core1"]["double"]["callers"])))' tools/cores.toml)" \
+        || fail "negative double-undeclared: no [core1.double.callers] in tools/cores.toml"
+    grep -vxF "\"$caller\" = 1" tools/cores.toml >"$work/cores-double.toml"
+    cmp -s tools/cores.toml "$work/cores-double.toml" && fail "negative double-undeclared: $caller not removed from the copy"
+    shown="$(sed 's/^\^//; s/\$$//' <<<"$caller")"
+    negative_arch double-undeclared "^FAIL check-ram-code double: $shown | .* | calls .*software double precision, and is no declared caller" \
+        "double FAIL line naming $shown" --cores "$work/cores-double.toml"
+    for feature in ram-negative rodata-negative psram-negative save-irq-negative hil-motor-negative lab-negative; do
         echo "== negative control: $feature"
         dirty=1
         build "$feature" || fail "negative build $feature"
@@ -343,6 +358,14 @@ if [ "$negative" -eq 1 ] && [ "$selector" != res ]; then
             named=$?
             grep '^FAIL ' "$work/check-$feature.log"
             echo "negative $feature: check-ram-code.py --hil exit $status (1 required), interrupts FAIL line naming PIO2_IRQ_0: $([ "$named" -eq 0 ] && echo yes || echo no)"
+            { [ "$status" -eq 1 ] && [ "$named" -eq 0 ]; } || fail "negative control $feature did not fail its tool"
+        elif [ "$feature" = lab-negative ]; then
+            python3 tools/check-ram-code.py "$elf" >"$work/check-$feature.log" 2>&1
+            status=$?
+            grep -q '^FAIL check-ram-code lab: .*fw_flight::lab::.* | ' "$work/check-$feature.log"
+            named=$?
+            grep '^FAIL ' "$work/check-$feature.log"
+            echo "negative $feature: check-ram-code.py exit $status (1 required), lab FAIL line naming fw_flight::lab: $([ "$named" -eq 0 ] && echo yes || echo no)"
             { [ "$status" -eq 1 ] && [ "$named" -eq 0 ]; } || fail "negative control $feature did not fail its tool"
         else
             python3 tools/check-ram-code.py "$elf" >"$work/check-$feature.log" 2>&1

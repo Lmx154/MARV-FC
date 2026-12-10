@@ -138,6 +138,7 @@ pub async fn task(mut drv: Driver, mut test: TripleReader<'static, TestCmd>) -> 
 
 static ENDED_SEQ: AtomicU32 = AtomicU32::new(0);
 
+#[inline(never)]
 fn snapshot() -> EscStatus {
     ESC.try_read(READ_ATTEMPTS).unwrap_or(EscStatus::INITIAL)
 }
@@ -227,6 +228,7 @@ pub fn row() -> DeviceRow {
     }
 }
 
+#[inline(never)]
 pub fn message(now_us: u64) -> MARV_DEVICE_STATUS_DATA {
     fw_core::esc::device_status(&snapshot(), now_us)
 }

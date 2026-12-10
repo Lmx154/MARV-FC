@@ -159,6 +159,10 @@ const ESC_STATUS_ID: u32 = 291;
 const ESC_STATUS_INTERVAL_US: i32 = 100_000;
 const ESC_INFO_ID: u32 = 290;
 const ESC_INFO_INTERVAL_US: i32 = 1_000_000;
+const ATTITUDE_QUATERNION_ID: u32 = 31;
+const LOCAL_POSITION_NED_ID: u32 = 32;
+const ESTIMATOR_STATUS_ID: u32 = 230;
+const NAV_INTERVAL_US: i32 = 100_000;
 const GPS_STALE_US: u64 = 3_000_000;
 const STALE_US: u64 = 1_000_000;
 const TEXT_UP: &str = concat!("MARV V2 fw ", env!("CARGO_PKG_VERSION"), ": flight core up");
@@ -540,6 +544,15 @@ impl Telemetry for Board {
         if message_id == ESC_INFO_ID {
             return esc::esc_info(now_us).is_some_and(|m| out.push(&m).is_ok());
         }
+        if message_id == ATTITUDE_QUATERNION_ID {
+            return flight::push_attitude_quaternion(now_us, out);
+        }
+        if message_id == LOCAL_POSITION_NED_ID {
+            return flight::push_local_position_ned(now_us, out);
+        }
+        if message_id == ESTIMATOR_STATUS_ID {
+            return flight::push_estimator_status(now_us, out);
+        }
         if message_id == logdl::LOG_DATA_ID {
             return self.logs.sample(out);
         }
@@ -753,6 +766,21 @@ async fn link_loop(
             message_id: ESC_INFO_ID,
             default_interval_us: ESC_INFO_INTERVAL_US,
             min_interval_us: 100_000,
+        }),
+        StreamSlot::new(Stream {
+            message_id: ATTITUDE_QUATERNION_ID,
+            default_interval_us: NAV_INTERVAL_US,
+            min_interval_us: 20_000,
+        }),
+        StreamSlot::new(Stream {
+            message_id: LOCAL_POSITION_NED_ID,
+            default_interval_us: NAV_INTERVAL_US,
+            min_interval_us: 20_000,
+        }),
+        StreamSlot::new(Stream {
+            message_id: ESTIMATOR_STATUS_ID,
+            default_interval_us: NAV_INTERVAL_US,
+            min_interval_us: 20_000,
         }),
         StreamSlot::new(Stream {
             message_id: logdl::LOG_DATA_ID,
@@ -1066,6 +1094,11 @@ async fn main(spawner: Spawner) {
     watchdog::paint_core0();
     let p = embassy_rp::init(Default::default());
     watchdog::RUNNING0.store(task::MAIN, Ordering::Relaxed);
+    #[cfg(feature = "lab-negative")]
+    core::hint::black_box(
+        <fw_flight::lab::Contract<fw_flight::mahony::Mahony> as fw_flight::gnc::Estimator>::update
+            as fn(&mut fw_flight::lab::Contract<fw_flight::mahony::Mahony>, &fw_flight::gnc::Sensors) -> fw_flight::gnc::NavState,
+    );
     let mut wd = embassy_rp::watchdog::Watchdog::new(p.WATCHDOG);
     watchdog::boot(&mut wd);
     #[cfg(not(feature = "no-fbeat"))]

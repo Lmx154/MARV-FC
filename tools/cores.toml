@@ -34,6 +34,17 @@ handlers = ["^__rustc::rust_begin_unwind$"]
 "^defmt::export::acquire_(and_header|header_and_release)$" = 4
 "^embedded_hal_bus::spi::no_delay_panic$" = 1
 
+[core1.double]
+routines = ["(^|::)__aeabi_(d[a-z0-9]+|f2d|i2d|ui2d|l2d|ul2d)$", "(^|::)__[a-z]+df[23]$", "(^|::)__(truncdfsf2|fix(uns)?df[sdt]i|float(un)?[sdt]idf)$"]
+
+[core1.double.callers]
+"^libm::math::cosf::cosf$" = 1
+"^libm::math::hypotf::hypotf$" = 1
+"^libm::math::rem_pio2_large::rem_pio2_large$" = 1
+"^libm::math::rem_pio2f::rem_pio2f$" = 1
+"^libm::math::sinf::sinf$" = 1
+"^libm::math::tanf::tanf$" = 1
+
 [hil]
 remove_interrupts = ["PIO2_IRQ_0"]
 remove_critical_section_callers = [
@@ -42,6 +53,9 @@ remove_critical_section_callers = [
 ]
 forbidden_symbols = ["dshot::pio_dshot", "dshot::program", "embassy_rp::pio::.*PIO2"]
 code_symbol = "marv_v2_firmware::hil::"
+
+[lab]
+code_symbol = "fw_flight::lab::"
 
 [core0]
 interrupts = ["TIMER0_IRQ_0", "DMA_IRQ_1", "USBCTRL_IRQ", "PIO0_IRQ_0", "PIO1_IRQ_0", "UART0_IRQ", "UART1_IRQ", "ADC_IRQ_FIFO", "I2C0_IRQ", "I2C1_IRQ", "SWI_IRQ_0", "SWI_IRQ_1"]
