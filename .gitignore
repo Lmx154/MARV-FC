@@ -8,3 +8,4 @@ target/
 !/README.md
 !/CLAUDE.md
 mutants.out*/
+__pycache__/

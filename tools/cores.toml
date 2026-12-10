@@ -104,6 +104,10 @@ lab = true
 data_roots = ["EKF2"]
 lab = true
 
+[est.ukf2]
+data_roots = ["UKF2"]
+lab = true
+
 [ctl]
 default = "pid"
 
@@ -112,5 +116,21 @@ data_roots = []
 lab = false
 
 [ctl.lqr]
+data_roots = []
+lab = true
+
+[ctl.lqi]
+data_roots = []
+lab = true
+
+[ctl.so3]
+data_roots = []
+lab = true
+
+[ctl.ladrc]
+data_roots = []
+lab = true
+
+[ctl.indi]
 data_roots = []
 lab = true

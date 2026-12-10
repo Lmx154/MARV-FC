@@ -92,6 +92,17 @@ struct Shared {
     ground: bool,
 }
 
+fn clamp_within(x: f32, limit: f32) -> f32 {
+    let mut out = x;
+    if out < -limit {
+        out = -limit;
+    }
+    if out > limit {
+        out = limit;
+    }
+    out
+}
+
 fn axis(
     integral_rad: &mut f32,
     lag_nm: &mut f32,
@@ -106,10 +117,10 @@ fn axis(
     *lag_nm = wind_any(*lag_nm, lag_next_nm, limited, shared.ground);
     let integral_next_rad = *integral_rad + shared.dt_s * (d.angle_to_rate_per_s * angle_rad + rate_error_rads);
     *integral_rad =
-        wind_any(*integral_rad, integral_next_rad, limited, shared.ground).clamp(-d.integral_limit_rad, d.integral_limit_rad);
+        clamp_within(wind_any(*integral_rad, integral_next_rad, limited, shared.ground), d.integral_limit_rad);
     let u_nm = d.k_integral_nm_per_rad * *integral_rad + d.k_angle_nm_per_rad * angle_rad + d.k_rate_nm_per_rads * rate_error_rads
         - d.k_lag_ratio * *lag_nm;
-    u_nm.clamp(-d.envelope_nm, d.envelope_nm)
+    clamp_within(u_nm, d.envelope_nm)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]

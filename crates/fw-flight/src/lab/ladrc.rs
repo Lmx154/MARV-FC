@@ -70,6 +70,17 @@ struct Eso {
     applied_nm: f32,
 }
 
+fn clamp_within(x: f32, limit: f32) -> f32 {
+    let mut out = x;
+    if out < -limit {
+        out = -limit;
+    }
+    if out > limit {
+        out = limit;
+    }
+    out
+}
+
 fn axis(
     eso: &mut Eso,
     g: &AxisGains,
@@ -88,11 +99,11 @@ fn axis(
     let dist_next = eso.dist_nm + h_s * g.l_dist_nm_per_rad * innovation_rads;
     eso.rate_rads = if ground { measured_rads } else { rate_next };
     eso.torque_nm = wind_any(eso.torque_nm, torque_next, false, ground);
-    eso.dist_nm = wind_any(eso.dist_nm, dist_next, limited, ground).clamp(-envelope_nm, envelope_nm);
+    eso.dist_nm = clamp_within(wind_any(eso.dist_nm, dist_next, limited, ground), envelope_nm);
     let u_nm = g.kp_nm_per_rad * angle_rad + g.kd_nm_per_rads * (rate_ref_rads - eso.rate_rads)
         + g.k_torque_ratio * eso.torque_nm
         - eso.dist_nm;
-    eso.applied_nm = u_nm.clamp(-envelope_nm, envelope_nm);
+    eso.applied_nm = clamp_within(u_nm, envelope_nm);
     eso.applied_nm
 }
 

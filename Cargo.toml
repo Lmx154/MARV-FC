@@ -145,14 +145,31 @@ est-ekf1 = ["lab-est"]
 # est-ekf2 flies the controls lab's EKF2 (crates/fw-flight/src/lab/ekf2.rs, EKF1 plus a barometer vertical channel) inside the lab
 # contract: Angle and Altitude; build it with hil (--features hil,est-ekf2).
 est-ekf2 = ["lab-est"]
+# est-ukf2 flies the controls lab's UKF2 (crates/fw-flight/src/lab/ukf2.rs, EKF2's states and measurements under an unscented
+# transform, decimated in five slices) inside the lab contract: Angle and Altitude; build it with hil (--features hil,est-ukf2).
+est-ukf2 = ["lab-est"]
 
 # The controller the flight core flies (src/flight.rs): without a ctl-* feature CascadedPid, the default image. A ctl-* feature
 # flies a torque law of the controls lab inside its contract around a live CascadedPid (crates/fw-flight/src/lab/ctl.rs:
 # thrust and refusals are the PID's, an inadmissible torque latches the PID torque until reset). Lab controllers fly in HIL
 # only: a ctl-* feature without hil is a compile_error! (src/flight.rs), and tools/cores.toml [ctl.<name>] lab = true lets
-# fw_flight::lab symbols into that variant's image. At most one ctl-* feature per build; any est-* feature may go with it.
+# fw_flight::lab symbols into that variant's image. At most one ctl-* feature per build (src/flight.rs: compile_error! otherwise);
+# any est-* feature may go with it. lab-ctl: a controller of the controls lab flies; every ctl-* feature enables it.
+lab-ctl = ["fw-flight/lab"]
 # ctl-lqr flies the controls lab's LQR (crates/fw-flight/src/lab/lqr.rs); build it with hil (--features hil,ctl-lqr).
-ctl-lqr = ["fw-flight/lab"]
+ctl-lqr = ["lab-ctl"]
+# ctl-lqi flies the controls lab's LQI (crates/fw-flight/src/lab/lqi.rs, LQR plus integral action); build it with hil
+# (--features hil,ctl-lqi).
+ctl-lqi = ["lab-ctl"]
+# ctl-so3 flies the controls lab's geometric SO(3) attitude law (crates/fw-flight/src/lab/so3.rs); build it with hil
+# (--features hil,ctl-so3).
+ctl-so3 = ["lab-ctl"]
+# ctl-ladrc flies the controls lab's LADRC (crates/fw-flight/src/lab/ladrc.rs, a model-assisted ESO per axis); build it with hil
+# (--features hil,ctl-ladrc).
+ctl-ladrc = ["lab-ctl"]
+# ctl-indi flies the controls lab's INDI rate law (crates/fw-flight/src/lab/indi.rs, on the rotor speeds, or on its rotor model
+# while they are missing); build it with hil (--features hil,ctl-indi).
+ctl-indi = ["lab-ctl"]
 
 [profile.release]
 debug = true
