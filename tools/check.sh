@@ -49,10 +49,12 @@ Every gate that needs no hardware, stopping at the first failing step:
                   cargo build --release --features hil and tools/gates.sh on that ELF with the feature hil, which makes
                   tools/arch.sh give tools/check-ram-code.py --hil (tools/cores.toml [hil]: no DShot driver, no PIO2_IRQ_0 on
                   core 1, a HIL symbol present)
- 10. est          full run only, last: for each of est-mahony, est-eskf1, est-eskf2 and each with hil (the estimator variants
-                  Mahony, ESKF1 and ESKF2, alone and in the HIL build), cargo clippy --release --bin marv-v2-firmware --features <it> -- -D warnings, cargo build
+ 10. est          full run only, last: for each of est-mahony, est-eskf1, est-eskf2 and each with hil, and hil,est-ekf1 (the
+                  estimator variants Mahony, ESKF1 and ESKF2 alone and in the HIL build; the controls lab's EKF1 in the HIL build
+                  only, lab estimators being HIL only), cargo clippy --release --bin marv-v2-firmware --features <it> -- -D warnings, cargo build
                   --release --features <it> and tools/gates.sh on that ELF with <it>: check-ram-code.py, place.py --check and
-                  mem-ledger.py get --est <variant> (tools/cores.toml [est.<variant>] data roots), mem-ledger.py checks
+                  mem-ledger.py get --est <variant> (tools/cores.toml [est.<variant>] data roots; its lab, true for ekf1 alone,
+                  lets check-ram-code.py accept fw_flight::lab symbols and requires one), mem-ledger.py checks
                   tools/mem-budget.toml for an est-* feature alone (no budget with hil), no panic ratchet; the release ELF is
                   built again without features after it
 fast: only steps 0 to 3 and 5 (no test, no ELF, no gate), not with --negative, and its last line says so.
@@ -119,7 +121,13 @@ double-precision (I5) checks, place --check, the S4 interrupt-save gate).
   sim                a copy of the suite's table with the first ` PASS ` of the hover row turned into ` FAIL `: the step's comparison
                      with tools/sim-table.txt fails, the unaltered table still passes it (only when step 8 ran; no second suite run)
   est-exclusive      cargo check --release --bin marv-v2-firmware --features <two est-* features>, for each pair of est-mahony,
-                     est-eskf1 and est-eskf2: exits 101 with the compile_error! of src/flight.rs (`the est-* features are exclusive`)
+                     est-eskf1, est-eskf2 and est-ekf1: exits 101 with the compile_error! of src/flight.rs (`the est-* features are
+                     exclusive`)
+  lab-hil-only       cargo check --release --bin marv-v2-firmware --features est-ekf1 (a lab estimator without hil): exits 101 with
+                     the compile_error! of src/flight.rs (`lab estimators are HIL only`)
+  full run only, in step 10 on the hil,est-ekf1 ELF, no extra build:
+  lab-variant        tools/cores.toml with [est.ekf1] lab = false: tools/check-ram-code.py --hil --est ekf1 --cores exits 1 with a
+                     lab FAIL line naming fw_flight::lab (the lab image passes I1 by its variant's rule alone)
   then (also on failure) the default ELF is built again, so the release ELF is never left a negative-control build
 Nothing is flashed. Exit 0 only if every step gave the required result.
 USAGE
@@ -496,7 +504,7 @@ if [ "$negative" -eq 1 ] && [ -z "$selector" ]; then
         { [ "$clean" -eq 0 ] && [ "$altered" -eq 1 ]; } || fail "negative control sim"
     fi
     echo "== negative control: est-exclusive"
-    for pair in est-mahony,est-eskf1 est-mahony,est-eskf2 est-eskf1,est-eskf2; do
+    for pair in est-mahony,est-eskf1 est-mahony,est-eskf2 est-mahony,est-ekf1 est-eskf1,est-eskf2 est-eskf1,est-ekf1 est-eskf2,est-ekf1; do
         cargo check --release --bin "$bin" --features "$pair" >"$work/check-est-exclusive-$pair.log" 2>&1
         status=$?
         grep -q '^error: the est-\* features are exclusive: one estimator per image$' "$work/check-est-exclusive-$pair.log"
@@ -505,6 +513,14 @@ if [ "$negative" -eq 1 ] && [ -z "$selector" ]; then
         echo "negative est-exclusive: cargo check --features $pair exit $status (101 required), the exclusivity compile_error!: $([ "$named" -eq 0 ] && echo yes || echo no)"
         { [ "$status" -eq 101 ] && [ "$named" -eq 0 ]; } || fail "negative control est-exclusive $pair compiled without the exclusivity error"
     done
+    echo "== negative control: lab-hil-only"
+    cargo check --release --bin "$bin" --features est-ekf1 >"$work/check-lab-hil-only.log" 2>&1
+    status=$?
+    grep -q '^error: lab estimators are HIL only: build a lab est-\* feature with hil$' "$work/check-lab-hil-only.log"
+    named=$?
+    grep '^error: lab estimators' "$work/check-lab-hil-only.log"
+    echo "negative lab-hil-only: cargo check --features est-ekf1 exit $status (101 required), the HIL-only compile_error!: $([ "$named" -eq 0 ] && echo yes || echo no)"
+    { [ "$status" -eq 101 ] && [ "$named" -eq 0 ]; } || fail "negative control lab-hil-only: a lab estimator compiled without hil"
     echo "== negative control: lint-contracts"
     cargo clippy --release --example lint_negative -- -D warnings >"$work/check-lint-contracts.log" 2>&1
     status=$?
@@ -525,10 +541,17 @@ if [ -z "$selector" ]; then
     build hil || fail "hil: build"
     tools/gates.sh "$elf" "$work/check-hil.log" hil || fail "hil: gates"
     echo "== step 10: est"
-    for features in est-mahony hil,est-mahony est-eskf1 hil,est-eskf1 est-eskf2 hil,est-eskf2; do
+    for features in est-mahony hil,est-mahony est-eskf1 hil,est-eskf1 est-eskf2 hil,est-eskf2 hil,est-ekf1; do
         cargo clippy --release --bin "$bin" --features "$features" -- -D warnings || fail "est $features: firmware-clippy"
         build "$features" || fail "est $features: build"
         tools/gates.sh "$elf" "$work/check-est-$features.log" "$features" || fail "est $features: gates"
+        if [ "$negative" -eq 1 ] && [ "$features" = hil,est-ekf1 ]; then
+            echo "== negative control: lab-variant"
+            sed '/^\[est\.ekf1\]$/,/^\[/ s/^lab = true$/lab = false/' tools/cores.toml >"$work/cores-lab-variant.toml"
+            cmp -s tools/cores.toml "$work/cores-lab-variant.toml" && fail "negative lab-variant: [est.ekf1] lab not turned false in the copy"
+            negative_arch lab-variant '^FAIL check-ram-code lab: .*fw_flight::lab::.* | ' "lab FAIL line naming fw_flight::lab" \
+                --hil --est ekf1 --cores "$work/cores-lab-variant.toml"
+        fi
     done
 fi
 restore_default || fail "restore build"

@@ -25,8 +25,10 @@ The same check, with no terminals, over two more closures:
 --hil applies tools/cores.toml [hil] (the build of the feature hil has no DShot driver: PIO2_IRQ_0 is no core 1 interrupt and
 the DShot critical-section callers are gone, so a vector for PIO2_IRQ_0 fails the ownership check) and fails on any symbol
 matching [hil] forbidden_symbols, or on no symbol of [hil] code_symbol; without --hil a symbol of code_symbol fails.
-Any symbol of tools/cores.toml [lab] code_symbol (fw-flight's controls lab, its feature lab) fails, in every build (I1: no
-image carries lab code yet; the negative control lab-negative links it).
+Controls-lab code (I1): tools/cores.toml [lab] code_symbol, fw-flight's lab module (its feature lab), by the estimator variant's
+[est.<NAME>] lab: with lab = false any such symbol fails (the default image and every non-lab variant; the negative control
+lab-negative links it into the default image); with lab = true (a lab estimator, flown in HIL only) the image must hold at least
+one, and no build of another variant may.
 Software double precision (I5): a function of the core-1 closure that calls a routine of [core1.double] routines
 (compiler_builtins' __aeabi_d*, __adddf3 and kin) must match one of [core1.double.callers], at most as many callers per entry
 as declared (a ratchet, every build); with --panic-ratchet (the default build) also exactly as many.
@@ -128,6 +130,8 @@ try:
     EST_VARIANTS = {_n: _v for _n, _v in _est.items() if isinstance(_v, dict)}
     for _n, _v in EST_VARIANTS.items():
         _typed(_v, f"est.{_n}", "data_roots", "strs")
+        if not isinstance(_v.get("lab"), bool):
+            raise TypeError(f"[est.{_n}] lab must be true or false, got {_v.get('lab')!r}")
         if not _v["data_roots"]:
             raise TypeError(f"[est.{_n}] data_roots is empty")
     if _est["default"] not in EST_VARIANTS:
@@ -716,12 +720,19 @@ def lab_verdict(elf):
     where = f"{CORES_SHOWN} [lab] code_symbol"
     names = [v[2] for v in elf.funcs.values()] + list(elf.onames)
     code = sorted({n for n in names if LAB_CODE.search(n)})
+    if EST_VARIANTS[EST]["lab"]:
+        if not code:
+            print("  FAIL: no controls-lab code in a lab variant's image")
+            print(f"FAIL check-ram-code lab: {LAB_CODE.pattern} | {where}, [est.{EST}] lab = true | no symbol of the ELF: --est {EST} on a build without its lab estimator")
+            return True
+        print(f"  PASS: {len(code)} controls-lab symbols, allowed by [est.{EST}] lab = true (/{LAB_CODE.pattern}/, {where}): a lab image, HIL only")
+        return False
     if code:
         print(f"  FAIL: controls-lab code in the image: {len(code)} symbols")
         for n in code[:10]:
-            print(f"FAIL check-ram-code lab: {n[:120]} | {where} | lab code in an image: no build carries fw-flight's lab module")
+            print(f"FAIL check-ram-code lab: {n[:120]} | {where}, [est.{EST}] lab = false | lab code in an image of a variant that is no lab estimator")
         return True
-    print(f"  PASS: no symbol of this ELF is controls-lab code (/{LAB_CODE.pattern}/, {where})")
+    print(f"  PASS: no symbol of this ELF is controls-lab code (/{LAB_CODE.pattern}/, {where}, [est.{EST}] lab = false)")
     return False
 
 
