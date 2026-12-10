@@ -121,7 +121,17 @@ compile_error!("lab estimators are HIL only: build a lab est-* feature with hil"
     all(feature = "ctl-geol1", feature = "ctl-lmpc"),
     all(feature = "ctl-stsmc", feature = "ctl-empc"),
     all(feature = "ctl-stsmc", feature = "ctl-lmpc"),
-    all(feature = "ctl-empc", feature = "ctl-lmpc")
+    all(feature = "ctl-empc", feature = "ctl-lmpc"),
+    all(feature = "ctl-lqr", feature = "ctl-plantest"),
+    all(feature = "ctl-lqi", feature = "ctl-plantest"),
+    all(feature = "ctl-so3", feature = "ctl-plantest"),
+    all(feature = "ctl-ladrc", feature = "ctl-plantest"),
+    all(feature = "ctl-indi", feature = "ctl-plantest"),
+    all(feature = "ctl-aindi", feature = "ctl-plantest"),
+    all(feature = "ctl-geol1", feature = "ctl-plantest"),
+    all(feature = "ctl-stsmc", feature = "ctl-plantest"),
+    all(feature = "ctl-empc", feature = "ctl-plantest"),
+    all(feature = "ctl-lmpc", feature = "ctl-plantest")
 ))]
 compile_error!("the ctl-* features are exclusive: one controller per image");
 
@@ -185,6 +195,8 @@ pub type BoardLaw = fw_flight::lab::stsmc::Stsmc;
 pub type BoardLaw = fw_flight::lab::empc::Empc;
 #[cfg(feature = "ctl-lmpc")]
 pub type BoardLaw = fw_flight::lab::lmpc::Lmpc;
+#[cfg(feature = "ctl-plantest")]
+pub type BoardLaw = fw_flight::lab::plan_echo::PlanEcho;
 
 #[cfg(not(feature = "lab-ctl"))]
 pub const CONTROLLER_NAME: &str = "CascadedPid";
@@ -208,6 +220,8 @@ pub const CONTROLLER_NAME: &str = "STSMC";
 pub const CONTROLLER_NAME: &str = "EMPC";
 #[cfg(feature = "ctl-lmpc")]
 pub const CONTROLLER_NAME: &str = "LMPC";
+#[cfg(feature = "ctl-plantest")]
+pub const CONTROLLER_NAME: &str = "PlanEcho";
 
 #[cfg(feature = "lab-ctl")]
 static CTL_FALLBACKS: AtomicU32 = AtomicU32::new(0);
@@ -237,11 +251,18 @@ static CTL_UNCONVERGED: [AtomicU32; 3] = [AtomicU32::new(0), AtomicU32::new(0), 
 static CTL_RESIDUAL: [AtomicU32; 3] = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
 
 #[cfg(feature = "lab-ctl")]
-pub struct LabController(CtlContract<BoardLaw>);
+pub struct LabController(
+    CtlContract<BoardLaw>,
+    #[cfg(feature = "ctl-plantest")] fw_flight::lab::link::Core1Link<'static>,
+);
 
 #[cfg(feature = "lab-ctl")]
 impl Controller for LabController {
     fn update(&mut self, nav: &NavState, sp: &Setpoint, limited: &Saturation) -> Result<ThrustTorque, Refused> {
+        #[cfg(feature = "ctl-plantest")]
+        if let Some((plan, age_us)) = self.1.take_plan(nav.t_us) {
+            self.0.set_plan(&plan, age_us);
+        }
         let out = self.0.update(nav, sp, limited);
         CTL_FALLBACKS.store(self.0.fallbacks(), Ordering::Relaxed);
         #[cfg(any(feature = "ctl-indi", feature = "ctl-aindi"))]
@@ -270,6 +291,11 @@ impl Controller for LabController {
             for (slot, residual) in CTL_RESIDUAL.iter().zip(law.residual_nm()) {
                 slot.store(residual.to_bits(), Ordering::Relaxed);
             }
+        }
+        #[cfg(feature = "ctl-plantest")]
+        {
+            let law = self.0.law();
+            self.1.end_step(nav, self.0.attitude_setpoint_quat(), law.lqi().integral_state_rad(), law.gate());
         }
         out
     }
@@ -1342,7 +1368,9 @@ impl Stepper {
                 1_000_000.0 / period_us.max(1) as f32,
                 HoverSettings::DEFAULT.ref_n,
                 BoardLaw::new(),
-            )),
+            ),
+            #[cfg(feature = "ctl-plantest")]
+            crate::lab_link::core1()?),
             CardAllocator::new(),
             &Tuning::DEFAULT,
             &crate::settings::HANDSHAKE,

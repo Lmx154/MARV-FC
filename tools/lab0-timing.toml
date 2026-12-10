@@ -1,0 +1,16 @@
+# The policy tools/lab0-timing.py judges a ctl-plantest HIL run's [STAT] LAB0 lines against (src/lab_link.rs, the core-0 lab
+# link of Phase 4 M0). PROPOSED, NOT YET APPROVED: these caps are the owner's to approve or change, like a budget; raising one
+# is a decision, say why in the commit.
+# core0.slice_cap_us: the longest time a lab solver task may hold core 0's thread-mode executor between two yields (USB, the HIL
+# link, the sensors and the SD card share that executor; fw_flight::lab::link::SLICE_CAP_US is the same figure).
+# plan.age_max_us: the oldest plan core 1 may fly on, 2 solve periods of 20 000 us (fw_flight::lab::link::PLAN_AGE_MAX_US;
+# PlanEcho falls back beyond it).
+# run.min_solves: the fewest solves a judged run must hold (50 Hz, so 10 s of the solver).
+[core0]
+slice_cap_us = 200
+
+[plan]
+age_max_us = 40000
+
+[run]
+min_solves = 500

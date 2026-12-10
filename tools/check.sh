@@ -50,13 +50,13 @@ Every gate that needs no hardware, stopping at the first failing step:
                   tools/arch.sh give tools/check-ram-code.py --hil (tools/cores.toml [hil]: no DShot driver, no PIO2_IRQ_0 on
                   core 1, a HIL symbol present)
  10. est          full run only, last: for each of est-mahony, est-eskf1, est-eskf2, est-mahony-baro and each with hil, hil,est-ekf1,
-                  hil,est-ekf2, hil,est-ukf2, hil,ctl-lqr, hil,ctl-lqi, hil,ctl-so3, hil,ctl-ladrc, hil,ctl-indi, hil,ctl-aindi, hil,ctl-geol1, hil,ctl-stsmc, hil,ctl-empc and hil,ctl-lmpc (the estimator variants Mahony, ESKF1, ESKF2 and MahonyBaro alone and in the HIL build; the
-                  controls lab's EKF1, EKF2 and UKF2 in the HIL build only, lab estimators being HIL only; the controls lab's LQR, LQI, SO3, LADRC, INDI, AINDI, GEOL1, STSMC, EMPC and LMPC with the
+                  hil,est-ekf2, hil,est-ukf2, hil,ctl-lqr, hil,ctl-lqi, hil,ctl-so3, hil,ctl-ladrc, hil,ctl-indi, hil,ctl-aindi, hil,ctl-geol1, hil,ctl-stsmc, hil,ctl-empc, hil,ctl-lmpc and hil,ctl-plantest (the estimator variants Mahony, ESKF1, ESKF2 and MahonyBaro alone and in the HIL build; the
+                  controls lab's EKF1, EKF2 and UKF2 in the HIL build only, lab estimators being HIL only; the controls lab's LQR, LQI, SO3, LADRC, INDI, AINDI, GEOL1, STSMC, EMPC, LMPC and PlanEcho (with the core-0 lab link) with the
                   default estimator in the HIL build only, lab controllers being HIL only, no est-* with ctl-* build), cargo clippy --release --bin marv-v2-firmware --features <it> -- -D warnings, cargo build
                   --release --features <it> and tools/gates.sh on that ELF with <it>: check-ram-code.py, place.py --check and
                   mem-ledger.py get --est <variant> (tools/cores.toml [est.<variant>] data roots; its lab, true for ekf1, ekf2 and ukf2,
                   lets check-ram-code.py accept fw_flight::lab symbols and requires one), check-ram-code.py also --ctl <variant>
-                  (tools/cores.toml [ctl.<variant>] lab, true for lqr, lqi, so3, ladrc, indi, aindi, geol1, stsmc, empc and lmpc, the same for a lab controller), mem-ledger.py checks
+                  (tools/cores.toml [ctl.<variant>] lab, true for lqr, lqi, so3, ladrc, indi, aindi, geol1, stsmc, empc, lmpc and plantest, the same for a lab controller), mem-ledger.py checks
                   tools/mem-budget.toml for an est-* feature alone (no budget with hil), no panic ratchet; the release ELF is
                   built again without features after it
 fast: only steps 0 to 3 and 5 (no test, no ELF, no gate), not with --negative, and its last line says so.
@@ -126,7 +126,7 @@ double-precision (I5) checks, place --check, the S4 interrupt-save gate).
                      est-eskf1, est-eskf2, est-ekf1, est-ekf2, est-ukf2 and est-mahony-baro: exits 101 with the compile_error! of src/flight.rs (`the est-* features are
                      exclusive`)
   ctl-exclusive      cargo check --release --bin marv-v2-firmware --features <two ctl-* features>, for each pair of ctl-lqr,
-                     ctl-lqi, ctl-so3, ctl-ladrc, ctl-indi, ctl-aindi, ctl-geol1, ctl-stsmc, ctl-empc and ctl-lmpc: exits 101 with the compile_error! of src/flight.rs (`the ctl-* features are exclusive`)
+                     ctl-lqi, ctl-so3, ctl-ladrc, ctl-indi, ctl-aindi, ctl-geol1, ctl-stsmc, ctl-empc, ctl-lmpc and ctl-plantest: exits 101 with the compile_error! of src/flight.rs (`the ctl-* features are exclusive`)
   lab-hil-only       cargo check --release --bin marv-v2-firmware --features est-ekf1 (a lab estimator without hil): exits 101 with
                      the compile_error! of src/flight.rs (`lab estimators are HIL only`)
   ctl-hil-only       cargo check --release --bin marv-v2-firmware --features ctl-lqr (a lab controller without hil): exits 101 with
@@ -524,7 +524,7 @@ if [ "$negative" -eq 1 ] && [ -z "$selector" ]; then
         { [ "$status" -eq 101 ] && [ "$named" -eq 0 ]; } || fail "negative control est-exclusive $pair compiled without the exclusivity error"
     done
     echo "== negative control: ctl-exclusive"
-    for pair in ctl-lqr,ctl-lqi ctl-lqr,ctl-so3 ctl-lqr,ctl-ladrc ctl-lqr,ctl-indi ctl-lqr,ctl-aindi ctl-lqr,ctl-geol1 ctl-lqr,ctl-stsmc ctl-lqr,ctl-empc ctl-lqr,ctl-lmpc ctl-lqi,ctl-so3 ctl-lqi,ctl-ladrc ctl-lqi,ctl-indi ctl-lqi,ctl-aindi ctl-lqi,ctl-geol1 ctl-lqi,ctl-stsmc ctl-lqi,ctl-empc ctl-lqi,ctl-lmpc ctl-so3,ctl-ladrc ctl-so3,ctl-indi ctl-so3,ctl-aindi ctl-so3,ctl-geol1 ctl-so3,ctl-stsmc ctl-so3,ctl-empc ctl-so3,ctl-lmpc ctl-ladrc,ctl-indi ctl-ladrc,ctl-aindi ctl-ladrc,ctl-geol1 ctl-ladrc,ctl-stsmc ctl-ladrc,ctl-empc ctl-ladrc,ctl-lmpc ctl-indi,ctl-aindi ctl-indi,ctl-geol1 ctl-indi,ctl-stsmc ctl-indi,ctl-empc ctl-indi,ctl-lmpc ctl-aindi,ctl-geol1 ctl-aindi,ctl-stsmc ctl-aindi,ctl-empc ctl-aindi,ctl-lmpc ctl-geol1,ctl-stsmc ctl-geol1,ctl-empc ctl-geol1,ctl-lmpc ctl-stsmc,ctl-empc ctl-stsmc,ctl-lmpc ctl-empc,ctl-lmpc; do
+    for pair in ctl-lqr,ctl-lqi ctl-lqr,ctl-so3 ctl-lqr,ctl-ladrc ctl-lqr,ctl-indi ctl-lqr,ctl-aindi ctl-lqr,ctl-geol1 ctl-lqr,ctl-stsmc ctl-lqr,ctl-empc ctl-lqr,ctl-lmpc ctl-lqi,ctl-so3 ctl-lqi,ctl-ladrc ctl-lqi,ctl-indi ctl-lqi,ctl-aindi ctl-lqi,ctl-geol1 ctl-lqi,ctl-stsmc ctl-lqi,ctl-empc ctl-lqi,ctl-lmpc ctl-so3,ctl-ladrc ctl-so3,ctl-indi ctl-so3,ctl-aindi ctl-so3,ctl-geol1 ctl-so3,ctl-stsmc ctl-so3,ctl-empc ctl-so3,ctl-lmpc ctl-ladrc,ctl-indi ctl-ladrc,ctl-aindi ctl-ladrc,ctl-geol1 ctl-ladrc,ctl-stsmc ctl-ladrc,ctl-empc ctl-ladrc,ctl-lmpc ctl-indi,ctl-aindi ctl-indi,ctl-geol1 ctl-indi,ctl-stsmc ctl-indi,ctl-empc ctl-indi,ctl-lmpc ctl-aindi,ctl-geol1 ctl-aindi,ctl-stsmc ctl-aindi,ctl-empc ctl-aindi,ctl-lmpc ctl-geol1,ctl-stsmc ctl-geol1,ctl-empc ctl-geol1,ctl-lmpc ctl-stsmc,ctl-empc ctl-stsmc,ctl-lmpc ctl-empc,ctl-lmpc ctl-lqr,ctl-plantest ctl-lqi,ctl-plantest ctl-so3,ctl-plantest ctl-ladrc,ctl-plantest ctl-indi,ctl-plantest ctl-aindi,ctl-plantest ctl-geol1,ctl-plantest ctl-stsmc,ctl-plantest ctl-empc,ctl-plantest ctl-lmpc,ctl-plantest; do
         cargo check --release --bin "$bin" --features "$pair" >"$work/check-ctl-exclusive-$pair.log" 2>&1
         status=$?
         grep -q '^error: the ctl-\* features are exclusive: one controller per image$' "$work/check-ctl-exclusive-$pair.log"
@@ -569,7 +569,7 @@ if [ -z "$selector" ]; then
     build hil || fail "hil: build"
     tools/gates.sh "$elf" "$work/check-hil.log" hil || fail "hil: gates"
     echo "== step 10: est"
-    for features in est-mahony hil,est-mahony est-eskf1 hil,est-eskf1 est-eskf2 hil,est-eskf2 est-mahony-baro hil,est-mahony-baro hil,est-ekf1 hil,est-ekf2 hil,est-ukf2 hil,ctl-lqr hil,ctl-lqi hil,ctl-so3 hil,ctl-ladrc hil,ctl-indi hil,ctl-aindi hil,ctl-geol1 hil,ctl-stsmc hil,ctl-empc hil,ctl-lmpc; do
+    for features in est-mahony hil,est-mahony est-eskf1 hil,est-eskf1 est-eskf2 hil,est-eskf2 est-mahony-baro hil,est-mahony-baro hil,est-ekf1 hil,est-ekf2 hil,est-ukf2 hil,ctl-lqr hil,ctl-lqi hil,ctl-so3 hil,ctl-ladrc hil,ctl-indi hil,ctl-aindi hil,ctl-geol1 hil,ctl-stsmc hil,ctl-empc hil,ctl-lmpc hil,ctl-plantest; do
         cargo clippy --release --bin "$bin" --features "$features" -- -D warnings || fail "est $features: firmware-clippy"
         build "$features" || fail "est $features: build"
         tools/gates.sh "$elf" "$work/check-est-$features.log" "$features" || fail "est $features: gates"

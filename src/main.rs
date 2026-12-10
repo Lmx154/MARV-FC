@@ -27,6 +27,8 @@ mod hil;
 mod i2cbus;
 mod imu1;
 mod imu2;
+#[cfg(feature = "ctl-plantest")]
+mod lab_link;
 mod led;
 mod logdl;
 mod logger;
@@ -1036,6 +1038,8 @@ async fn supervise() -> ! {
             #[cfg(feature = "hil")]
             hil::stat();
             flight::stat();
+            #[cfg(feature = "ctl-plantest")]
+            lab_link::stat();
             flight::hover_retry();
             calibration::stat();
             watchdog::stat();
@@ -1253,6 +1257,8 @@ async fn main(spawner: Spawner) {
     spawner.spawn(defmt::unwrap!(usb_link(tx, rx, link)));
     #[cfg(feature = "hil")]
     hil::spawn(spawner, hil_cdc);
+    #[cfg(feature = "ctl-plantest")]
+    spawner.spawn(defmt::unwrap!(lab_link::solver()));
     spawner.spawn(defmt::unwrap!(supervisor()));
     spawner.spawn(defmt::unwrap!(actions::flash_saver()));
     spawner.spawn(defmt::unwrap!(beat0()));
