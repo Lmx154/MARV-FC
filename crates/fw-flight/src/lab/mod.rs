@@ -2,6 +2,7 @@ pub mod contract;
 pub mod ctl;
 pub mod ekf1;
 pub mod ekf2;
+pub mod lqi;
 pub mod lqr;
 
 pub use contract::{Contract, QUAT_NORM_TOL_FRAC, admissible};
