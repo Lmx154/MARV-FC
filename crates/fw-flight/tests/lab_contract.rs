@@ -5,7 +5,7 @@ use fw_core::sample::{BaroReading, BaroSample};
 use fw_flight::eskf::{Aiding, Eskf};
 use fw_flight::gnc::{Estimator, NavSigma, NavState, Sensors, Valid};
 use fw_flight::imu::{ImuReading, ImuSample};
-use fw_flight::lab::{Contract, Ekf1, QUAT_NORM_TOL_FRAC, admissible};
+use fw_flight::lab::{Contract, Ekf1, Ekf2, QUAT_NORM_TOL_FRAC, admissible};
 use fw_flight::mahony::Mahony;
 use fw_flight::tuning::Tuning;
 
@@ -250,6 +250,22 @@ fn contract_never_passes_an_unsound_ekf1_output_as_valid() {
         assert!(o.refused as usize >= o.raw_unsound_valid, "{name}");
         assert!(o.valid_steps > 0, "{name}: EKF1 never valid, the scenario tests nothing");
         assert!(raw.tilt_aligned(), "{name}: EKF1 lost its tilt and did not realign on the clean tail");
+    }
+}
+
+#[test]
+fn contract_never_passes_an_unsound_ekf2_output_as_valid() {
+    for name in SCENARIOS {
+        let mut raw = Ekf2::new(&Tuning::DEFAULT);
+        let mut wrapped = Contract::new(Ekf2::new(&Tuning::DEFAULT));
+        let o = run(name, &mut raw, &mut wrapped);
+        assert_eq!(o.raw_unsound_valid, 0, "{name}: EKF2 gave an unsound NavState as valid");
+        assert!(o.refused as usize >= o.raw_unsound_valid, "{name}");
+        assert!(o.valid_steps > 0, "{name}: EKF2 never valid, the scenario tests nothing");
+        assert!(raw.tilt_aligned() && raw.vertical_initialised(), "{name}: EKF2 did not realign on the clean tail");
+        let mut replay = Ekf2::new(&Tuning::DEFAULT);
+        let last = scenario(name).iter().map(|i| replay.update(&sensors(i))).last();
+        assert!(last.is_some_and(|n| n.valid.position_d && n.valid.velocity_d), "{name}: EKF2 vertical not valid after the clean tail: {last:?}");
     }
 }
 
