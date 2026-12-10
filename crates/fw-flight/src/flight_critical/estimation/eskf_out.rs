@@ -108,6 +108,7 @@ struct Predictor {
     ip: [f32; 3],
     since_push_us: u64,
     t_corr_prev: Option<u64>,
+    corr_us: u64,
     rates_lpf: [f32; 3],
     rates_prev_us: Option<u64>,
     skipped: u32,
@@ -161,6 +162,7 @@ impl Predictor {
             ip: [0.0; 3],
             since_push_us: 0,
             t_corr_prev: None,
+            corr_us: 0,
             rates_lpf: [0.0; 3],
             rates_prev_us: None,
             skipped: 0,
@@ -191,6 +193,7 @@ impl Predictor {
         self.t_us = now;
         self.since_push_us = 0;
         self.t_corr_prev = None;
+        self.corr_us = now;
         self.track = Tracking::default();
         self.live = true;
     }
@@ -209,6 +212,19 @@ impl Predictor {
         None
     }
 
+    fn drop_passed(&mut self, horizon_us: Option<u64>) {
+        let Some(h) = horizon_us else {
+            return;
+        };
+        while let Some(f) = self.buf.front() {
+            if f.t_us > h {
+                break;
+            }
+            self.buf.pop();
+            self.skipped = self.skipped.wrapping_add(1);
+        }
+    }
+
     fn correct(&mut self, core: &Eskf, now: u64, dt: f32) {
         let snap = core.snapshot();
         #[cfg(test)]
@@ -221,6 +237,7 @@ impl Predictor {
             snap
         };
         let Some(Snapshot { t_us: t_e, q_quat: q_h, v_mps: v_h, p_m: p_h }) = snap else {
+            self.drop_passed(core.horizon_us());
             return;
         };
         let Some(e) = self.take(t_e) else {
@@ -273,6 +290,7 @@ impl Predictor {
             self.nom.p_m[i] += dp[i];
         }
         self.track = Tracking { att_rad: norm3(&e_th), vel_mps: norm3(&e_v), pos_m: norm3(&e_p), t_d_s: t_d };
+        self.corr_us = now;
         self.corrected = self.corrected.wrapping_add(1);
     }
 
@@ -345,6 +363,9 @@ impl Predictor {
         n0::nominal_step(&mut self.nom, &r.gyro_rads, &r.accel_mps2, dt);
         self.nom.dvel_mps = [0.0; 3];
         self.nom.dt_sum_s = 0.0;
+        if now_minus(now, self.corr_us) > DT_CORR_MAX_S {
+            self.rate_corr = [0.0; 3];
+        }
         let c = self.rate_corr;
         let slew = [1.0, 0.5 * c[0] * dt, 0.5 * c[1] * dt, 0.5 * c[2] * dt];
         #[cfg(test)]
@@ -1238,6 +1259,110 @@ mod tests {
         let (cskipped, ccorrected, _, _, _) = jitter_run(&t, true);
         println!("t12 control (match on the horizon time): skipped {cskipped}, corrected {ccorrected}");
         assert!(cskipped > 100);
+    }
+
+    const STALL_AT_US: u64 = 20_000_000;
+    const STALL_INJECT_US: u64 = 100_000;
+    const STALL_REARM_US: u64 = 25_000_000;
+    const STALL_JUDGE_US: u64 = 27_000_000;
+    const STALL_END_US: u64 = 45_000_000;
+
+    struct StallRun {
+        corrected_after: u32,
+        skipped: u32,
+        ring_dropped: u32,
+        longest_wait_us: u64,
+        slewed_stale: usize,
+        expired_steps: usize,
+        gap_slew_rads: f32,
+        errs: Errs,
+        track: Tracking,
+    }
+
+    fn stall_run(t: &Tuning, moving: bool, stall_us: u64, rearm: bool) -> StallRun {
+        let mut core = Eskf::new(t).unwrap();
+        let mut steer = EskfSteer::new(&mut core, t).unwrap();
+        let mut w = World::new(t);
+        w.gps_vel = true;
+        if moving {
+            w.yaw = 0.4;
+            w.v = [2.0, 0.5, 0.0];
+        }
+        let mut errs = Errs::default();
+        let (mut corrected_at_stall, mut last_corr_us, mut longest_wait_us) = (0u32, 0u64, 0u64);
+        let (mut slewed_stale, mut expired_steps) = (0usize, 0usize);
+        let mut gap_slew_rads = None;
+        while w.t_us() < STALL_END_US {
+            let s = w.step();
+            let now = s.imu1.t_us;
+            if (STALL_AT_US..STALL_AT_US + stall_us).contains(&now) {
+                continue;
+            }
+            if now < STALL_AT_US {
+                corrected_at_stall = steer.corrected();
+                if now + STALL_INJECT_US == STALL_AT_US {
+                    steer.inject_tilt(0.02);
+                }
+            }
+            steer.set_armed(now >= 5_000_000 && !(rearm && (STALL_AT_US - STALL_INJECT_US..STALL_REARM_US).contains(&now)));
+            let c0 = steer.corrected();
+            let nav = steer.update(&s);
+            if steer.corrected() != c0 || last_corr_us == 0 {
+                last_corr_us = now;
+            }
+            if now >= STALL_AT_US {
+                gap_slew_rads.get_or_insert(norm3(&steer.out.rate_corr));
+                let wait_us = now - last_corr_us;
+                longest_wait_us = longest_wait_us.max(wait_us);
+                if wait_us as f32 * 1e-6 > DT_CORR_MAX_S {
+                    expired_steps += 1;
+                    slewed_stale += usize::from(steer.out.rate_corr != [0.0; 3]);
+                }
+            }
+            if now >= STALL_JUDGE_US {
+                let qt = yaw_q(w.yaw);
+                let pt = truth_p(&steer, &w);
+                add_errs(&mut errs, &steer, &nav, qt, w.v, pt);
+            }
+        }
+        StallRun {
+            corrected_after: steer.corrected() - corrected_at_stall,
+            skipped: steer.skipped(),
+            ring_dropped: steer.ring_dropped(),
+            longest_wait_us,
+            slewed_stale,
+            expired_steps,
+            gap_slew_rads: gap_slew_rads.unwrap_or(0.0),
+            errs,
+            track: steer.tracking(),
+        }
+    }
+
+    #[test]
+    fn t13_after_a_stall_of_the_stream_the_corrections_resume_and_the_output_tracks_the_truth_as_without_one() {
+        let t = Tuning::DEFAULT;
+        let wanted = ((STALL_END_US - STALL_AT_US) / t.nav_predict_us) as u32;
+        for (moving, rearm) in [(true, false), (false, true)] {
+            let ctrl = stall_run(&t, moving, 0, rearm);
+            assert_eq!((ctrl.skipped, ctrl.ring_dropped, ctrl.expired_steps), (0, 0, 0));
+            for stall_us in [12_000u64, 50_000, 200_000] {
+                let r = stall_run(&t, moving, stall_us, rearm);
+                println!(
+                    "t13 moving {moving} rearm {rearm} stall {stall_us} us: corrected after {} (no stall {}), skipped {}, ring dropped {}, longest wait {} us, slew at the gap {:.5} rad/s, steps past the hold {} of which slewing {}, tilt max {:.4} deg (no stall {:.4}), v max {:.4} m/s ({:.4}), p max {:.4} m ({:.4}), tracking att {:.5} rad vel {:.4} m/s pos {:.4} m",
+                    r.corrected_after, ctrl.corrected_after, r.skipped, r.ring_dropped, r.longest_wait_us, r.gap_slew_rads, r.expired_steps, r.slewed_stale,
+                    r.errs.tilt.m.to_degrees(), ctrl.errs.tilt.m.to_degrees(), r.errs.v.m, ctrl.errs.v.m, r.errs.p.m, ctrl.errs.p.m, r.track.att_rad, r.track.vel_mps, r.track.pos_m
+                );
+                assert!(r.corrected_after + (stall_us / t.nav_predict_us) as u32 + 12 >= ctrl.corrected_after && ctrl.corrected_after + 12 >= wanted, "corrections after the stall: {} against {}", r.corrected_after, ctrl.corrected_after);
+                assert!(r.longest_wait_us <= stall_us + t.nav_gps_delay_us + 2 * t.nav_predict_us, "longest wait {}", r.longest_wait_us);
+                assert!(r.skipped + 2 >= (stall_us.min(t.nav_gps_delay_us) / t.nav_predict_us) as u32 && r.skipped > 0 && r.ring_dropped == 0, "skipped {} ring dropped {}", r.skipped, r.ring_dropped);
+                assert!(r.gap_slew_rads > 1e-3, "the stall must begin with a rate correction in force: {}", r.gap_slew_rads);
+                assert_eq!(r.slewed_stale, 0, "a rate correction older than DT_CORR_MAX_S was applied");
+                assert!(r.errs.tilt.m < 0.1_f64.to_radians() && r.errs.v.m < 0.05 && r.errs.p.m < 0.1, "tilt {} v {} p {}", r.errs.tilt.m, r.errs.v.m, r.errs.p.m);
+                assert!(r.track.att_rad < 1e-3 && r.track.vel_mps < 0.01 && r.track.pos_m < 0.01, "tracking {:?}", r.track);
+            }
+            let long = stall_run(&t, moving, 200_000, rearm);
+            assert!(long.expired_steps > 10, "the 200 ms stall must leave steps past the hold: {}", long.expired_steps);
+        }
     }
 
 
