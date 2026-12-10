@@ -9,6 +9,7 @@ pub mod ladrc;
 pub mod lqi;
 pub mod lqr;
 pub mod so3;
+pub mod stsmc;
 pub mod ukf2;
 
 pub use contract::{Contract, QUAT_NORM_TOL_FRAC, admissible};
