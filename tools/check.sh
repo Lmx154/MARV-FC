@@ -49,8 +49,8 @@ Every gate that needs no hardware, stopping at the first failing step:
                   cargo build --release --features hil and tools/gates.sh on that ELF with the feature hil, which makes
                   tools/arch.sh give tools/check-ram-code.py --hil (tools/cores.toml [hil]: no DShot driver, no PIO2_IRQ_0 on
                   core 1, a HIL symbol present)
- 10. est          full run only, last: for each of est-mahony, est-eskf1, est-eskf2 and each with hil, hil,est-ekf1,
-                  hil,est-ekf2, hil,est-ukf2, hil,ctl-lqr, hil,ctl-lqi, hil,ctl-so3, hil,ctl-ladrc and hil,ctl-indi (the estimator variants Mahony, ESKF1 and ESKF2 alone and in the HIL build; the
+ 10. est          full run only, last: for each of est-mahony, est-eskf1, est-eskf2, est-mahony-baro and each with hil, hil,est-ekf1,
+                  hil,est-ekf2, hil,est-ukf2, hil,ctl-lqr, hil,ctl-lqi, hil,ctl-so3, hil,ctl-ladrc and hil,ctl-indi (the estimator variants Mahony, ESKF1, ESKF2 and MahonyBaro alone and in the HIL build; the
                   controls lab's EKF1, EKF2 and UKF2 in the HIL build only, lab estimators being HIL only; the controls lab's LQR, LQI, SO3, LADRC and INDI with the
                   default estimator in the HIL build only, lab controllers being HIL only, no est-* with ctl-* build), cargo clippy --release --bin marv-v2-firmware --features <it> -- -D warnings, cargo build
                   --release --features <it> and tools/gates.sh on that ELF with <it>: check-ram-code.py, place.py --check and
@@ -123,7 +123,7 @@ double-precision (I5) checks, place --check, the S4 interrupt-save gate).
   sim                a copy of the suite's table with the first ` PASS ` of the hover row turned into ` FAIL `: the step's comparison
                      with tools/sim-table.txt fails, the unaltered table still passes it (only when step 8 ran; no second suite run)
   est-exclusive      cargo check --release --bin marv-v2-firmware --features <two est-* features>, for each pair of est-mahony,
-                     est-eskf1, est-eskf2, est-ekf1, est-ekf2 and est-ukf2: exits 101 with the compile_error! of src/flight.rs (`the est-* features are
+                     est-eskf1, est-eskf2, est-ekf1, est-ekf2, est-ukf2 and est-mahony-baro: exits 101 with the compile_error! of src/flight.rs (`the est-* features are
                      exclusive`)
   ctl-exclusive      cargo check --release --bin marv-v2-firmware --features <two ctl-* features>, for each pair of ctl-lqr,
                      ctl-lqi, ctl-so3, ctl-ladrc and ctl-indi: exits 101 with the compile_error! of src/flight.rs (`the ctl-* features are exclusive`)
@@ -513,7 +513,7 @@ if [ "$negative" -eq 1 ] && [ -z "$selector" ]; then
         { [ "$clean" -eq 0 ] && [ "$altered" -eq 1 ]; } || fail "negative control sim"
     fi
     echo "== negative control: est-exclusive"
-    for pair in est-mahony,est-eskf1 est-mahony,est-eskf2 est-mahony,est-ekf1 est-mahony,est-ekf2 est-mahony,est-ukf2 est-eskf1,est-eskf2 est-eskf1,est-ekf1 est-eskf1,est-ekf2 est-eskf1,est-ukf2 est-eskf2,est-ekf1 est-eskf2,est-ekf2 est-eskf2,est-ukf2 est-ekf1,est-ekf2 est-ekf1,est-ukf2 est-ekf2,est-ukf2; do
+    for pair in est-mahony,est-eskf1 est-mahony,est-eskf2 est-mahony,est-ekf1 est-mahony,est-ekf2 est-mahony,est-ukf2 est-eskf1,est-eskf2 est-eskf1,est-ekf1 est-eskf1,est-ekf2 est-eskf1,est-ukf2 est-eskf2,est-ekf1 est-eskf2,est-ekf2 est-eskf2,est-ukf2 est-ekf1,est-ekf2 est-ekf1,est-ukf2 est-ekf2,est-ukf2 est-mahony,est-mahony-baro est-eskf1,est-mahony-baro est-eskf2,est-mahony-baro est-ekf1,est-mahony-baro est-ekf2,est-mahony-baro est-ukf2,est-mahony-baro; do
         cargo check --release --bin "$bin" --features "$pair" >"$work/check-est-exclusive-$pair.log" 2>&1
         status=$?
         grep -q '^error: the est-\* features are exclusive: one estimator per image$' "$work/check-est-exclusive-$pair.log"
@@ -568,7 +568,7 @@ if [ -z "$selector" ]; then
     build hil || fail "hil: build"
     tools/gates.sh "$elf" "$work/check-hil.log" hil || fail "hil: gates"
     echo "== step 10: est"
-    for features in est-mahony hil,est-mahony est-eskf1 hil,est-eskf1 est-eskf2 hil,est-eskf2 hil,est-ekf1 hil,est-ekf2 hil,est-ukf2 hil,ctl-lqr hil,ctl-lqi hil,ctl-so3 hil,ctl-ladrc hil,ctl-indi; do
+    for features in est-mahony hil,est-mahony est-eskf1 hil,est-eskf1 est-eskf2 hil,est-eskf2 est-mahony-baro hil,est-mahony-baro hil,est-ekf1 hil,est-ekf2 hil,est-ukf2 hil,ctl-lqr hil,ctl-lqi hil,ctl-so3 hil,ctl-ladrc hil,ctl-indi; do
         cargo clippy --release --bin "$bin" --features "$features" -- -D warnings || fail "est $features: firmware-clippy"
         build "$features" || fail "est $features: build"
         tools/gates.sh "$elf" "$work/check-est-$features.log" "$features" || fail "est $features: gates"

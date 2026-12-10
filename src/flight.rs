@@ -13,12 +13,12 @@ use fw_core::xcore::{
 };
 use fw_flight::alloc::CardAllocator;
 use fw_flight::esc::log_fields;
-#[cfg(not(any(feature = "est-mahony", feature = "est-eskf1", feature = "est-eskf2", feature = "est-ekf1", feature = "est-ekf2", feature = "est-ukf2")))]
+#[cfg(not(any(feature = "est-mahony", feature = "est-eskf1", feature = "est-eskf2", feature = "est-ekf1", feature = "est-ekf2", feature = "est-ukf2", feature = "est-mahony-baro")))]
 use fw_flight::eskf::{Biases, Eskf, EskfError, NominalState, RING};
 #[cfg(any(feature = "est-eskf1", feature = "est-eskf2"))]
 use fw_flight::eskf::{Aiding, Biases, Eskf, EskfError};
 use fw_flight::eskf::EskfStats;
-#[cfg(not(any(feature = "est-mahony", feature = "est-eskf1", feature = "est-eskf2", feature = "est-ekf1", feature = "est-ekf2", feature = "est-ukf2")))]
+#[cfg(not(any(feature = "est-mahony", feature = "est-eskf1", feature = "est-eskf2", feature = "est-ekf1", feature = "est-ekf2", feature = "est-ukf2", feature = "est-mahony-baro")))]
 use fw_flight::eskf_out::{EskfSteer, SteerMix};
 use fw_flight::gate::MotorCommand;
 use fw_flight::gnc::{NavState, Sensors, Setpoint};
@@ -28,6 +28,10 @@ use fw_flight::hover_ref::{Adoption, Settings as HoverSettings};
 use fw_flight::imu::{ImuSample, SampleSink};
 #[cfg(feature = "est-mahony")]
 use fw_flight::mahony::Mahony;
+#[cfg(feature = "est-mahony-baro")]
+use fw_flight::eskf::code;
+#[cfg(feature = "est-mahony-baro")]
+use fw_flight::mahony_baro::MahonyBaro;
 #[cfg(feature = "est-ekf1")]
 use fw_flight::lab::{Contract, Ekf1};
 #[cfg(feature = "est-ekf2")]
@@ -59,7 +63,13 @@ use static_cell::StaticCell;
     all(feature = "est-eskf1", feature = "est-ukf2"),
     all(feature = "est-eskf2", feature = "est-ukf2"),
     all(feature = "est-ekf1", feature = "est-ukf2"),
-    all(feature = "est-ekf2", feature = "est-ukf2")
+    all(feature = "est-ekf2", feature = "est-ukf2"),
+    all(feature = "est-mahony", feature = "est-mahony-baro"),
+    all(feature = "est-eskf1", feature = "est-mahony-baro"),
+    all(feature = "est-eskf2", feature = "est-mahony-baro"),
+    all(feature = "est-ekf1", feature = "est-mahony-baro"),
+    all(feature = "est-ekf2", feature = "est-mahony-baro"),
+    all(feature = "est-ukf2", feature = "est-mahony-baro")
 ))]
 compile_error!("the est-* features are exclusive: one estimator per image");
 
@@ -83,7 +93,7 @@ compile_error!("the ctl-* features are exclusive: one controller per image");
 #[cfg(all(feature = "lab-ctl", not(feature = "hil")))]
 compile_error!("lab controllers are HIL only: build a ctl-* feature with hil");
 
-#[cfg(not(any(feature = "est-mahony", feature = "est-eskf1", feature = "est-eskf2", feature = "est-ekf1", feature = "est-ekf2", feature = "est-ukf2")))]
+#[cfg(not(any(feature = "est-mahony", feature = "est-eskf1", feature = "est-eskf2", feature = "est-ekf1", feature = "est-ekf2", feature = "est-ukf2", feature = "est-mahony-baro")))]
 pub type BoardEst = SteerMix<'static, RING>;
 #[cfg(feature = "est-mahony")]
 pub type BoardEst = Mahony;
@@ -95,8 +105,10 @@ pub type BoardEst = Contract<Ekf1>;
 pub type BoardEst = Contract<Ekf2>;
 #[cfg(feature = "est-ukf2")]
 pub type BoardEst = Contract<Ukf2>;
+#[cfg(feature = "est-mahony-baro")]
+pub type BoardEst = MahonyBaro;
 
-#[cfg(not(any(feature = "est-mahony", feature = "est-eskf1", feature = "est-eskf2", feature = "est-ekf1", feature = "est-ekf2", feature = "est-ukf2")))]
+#[cfg(not(any(feature = "est-mahony", feature = "est-eskf1", feature = "est-eskf2", feature = "est-ekf1", feature = "est-ekf2", feature = "est-ukf2", feature = "est-mahony-baro")))]
 pub const EST_NAME: &str = "ESKF3";
 #[cfg(feature = "est-mahony")]
 pub const EST_NAME: &str = "Mahony";
@@ -110,6 +122,8 @@ pub const EST_NAME: &str = "EKF1";
 pub const EST_NAME: &str = "EKF2";
 #[cfg(feature = "est-ukf2")]
 pub const EST_NAME: &str = "UKF2";
+#[cfg(feature = "est-mahony-baro")]
+pub const EST_NAME: &str = "MahonyBaro";
 
 #[cfg(not(feature = "lab-ctl"))]
 pub type BoardController = CascadedPid;
@@ -208,7 +222,7 @@ pub fn identity() -> crate::device::TextLine {
 
 pub type BoardFlight = Flight<&'static mut BoardEst, BoardController, CardAllocator>;
 
-#[cfg(not(any(feature = "est-mahony", feature = "est-eskf1", feature = "est-eskf2", feature = "est-ekf1", feature = "est-ekf2", feature = "est-ukf2")))]
+#[cfg(not(any(feature = "est-mahony", feature = "est-eskf1", feature = "est-eskf2", feature = "est-ekf1", feature = "est-ekf2", feature = "est-ukf2", feature = "est-mahony-baro")))]
 const _: () = assert!(
     core::mem::size_of::<BoardFlight>() < core::mem::size_of::<Eskf>(),
     "BoardFlight holds an estimator by value: it must hold the &'static mut into STEER"
@@ -224,28 +238,28 @@ const _: () = assert!(
     "EskfSteer::new(&Tuning::DEFAULT) would refuse the compiled tuning"
 );
 
-#[cfg(not(any(feature = "est-mahony", feature = "est-eskf1", feature = "est-eskf2", feature = "est-ekf1", feature = "est-ekf2", feature = "est-ukf2")))]
+#[cfg(not(any(feature = "est-mahony", feature = "est-eskf1", feature = "est-eskf2", feature = "est-ekf1", feature = "est-ekf2", feature = "est-ukf2", feature = "est-mahony-baro")))]
 static STEER_CORE: StaticCell<Result<Eskf, EskfError>> = StaticCell::new();
 
-#[cfg(not(any(feature = "est-mahony", feature = "est-eskf1", feature = "est-eskf2", feature = "est-ekf1", feature = "est-ekf2", feature = "est-ukf2")))]
+#[cfg(not(any(feature = "est-mahony", feature = "est-eskf1", feature = "est-eskf2", feature = "est-ekf1", feature = "est-ekf2", feature = "est-ukf2", feature = "est-mahony-baro")))]
 #[inline(never)]
 pub fn steer_core() -> Option<&'static mut Eskf> {
     STEER_CORE.try_init_with(|| Eskf::new(&Tuning::DEFAULT))?.as_mut().ok()
 }
 
-#[cfg(not(any(feature = "est-mahony", feature = "est-eskf1", feature = "est-eskf2", feature = "est-ekf1", feature = "est-ekf2", feature = "est-ukf2")))]
+#[cfg(not(any(feature = "est-mahony", feature = "est-eskf1", feature = "est-eskf2", feature = "est-ekf1", feature = "est-ekf2", feature = "est-ukf2", feature = "est-mahony-baro")))]
 static VERT: StaticCell<Result<Eskf, EskfError>> = StaticCell::new();
 
-#[cfg(not(any(feature = "est-mahony", feature = "est-eskf1", feature = "est-eskf2", feature = "est-ekf1", feature = "est-ekf2", feature = "est-ukf2")))]
+#[cfg(not(any(feature = "est-mahony", feature = "est-eskf1", feature = "est-eskf2", feature = "est-ekf1", feature = "est-ekf2", feature = "est-ukf2", feature = "est-mahony-baro")))]
 #[inline(never)]
 pub fn vert() -> Option<&'static mut Eskf> {
     VERT.try_init_with(|| Eskf::with_gps_vd(&Tuning::DEFAULT))?.as_mut().ok()
 }
 
-#[cfg(not(any(feature = "est-mahony", feature = "est-eskf1", feature = "est-eskf2", feature = "est-ekf1", feature = "est-ekf2", feature = "est-ukf2")))]
+#[cfg(not(any(feature = "est-mahony", feature = "est-eskf1", feature = "est-eskf2", feature = "est-ekf1", feature = "est-ekf2", feature = "est-ukf2", feature = "est-mahony-baro")))]
 static STEER: StaticCell<BoardEst> = StaticCell::new();
 
-#[cfg(not(any(feature = "est-mahony", feature = "est-eskf1", feature = "est-eskf2", feature = "est-ekf1", feature = "est-ekf2", feature = "est-ukf2")))]
+#[cfg(not(any(feature = "est-mahony", feature = "est-eskf1", feature = "est-eskf2", feature = "est-ekf1", feature = "est-ekf2", feature = "est-ukf2", feature = "est-mahony-baro")))]
 #[inline(never)]
 pub fn steer(
     core: Option<&'static mut Eskf>,
@@ -255,7 +269,7 @@ pub fn steer(
     STEER.try_init(SteerMix::new(h, vert?))
 }
 
-#[cfg(not(any(feature = "est-mahony", feature = "est-eskf1", feature = "est-eskf2", feature = "est-ekf1", feature = "est-ekf2", feature = "est-ukf2")))]
+#[cfg(not(any(feature = "est-mahony", feature = "est-eskf1", feature = "est-eskf2", feature = "est-ekf1", feature = "est-ekf2", feature = "est-ukf2", feature = "est-mahony-baro")))]
 pub fn board_est() -> Option<&'static mut BoardEst> {
     steer(steer_core(), vert())
 }
@@ -314,7 +328,16 @@ pub fn board_est() -> Option<&'static mut BoardEst> {
     UKF2.try_init(Contract::new(Ukf2::new(&Tuning::DEFAULT)))
 }
 
-#[cfg(not(any(feature = "est-mahony", feature = "est-eskf1", feature = "est-eskf2", feature = "est-ekf1", feature = "est-ekf2", feature = "est-ukf2")))]
+#[cfg(feature = "est-mahony-baro")]
+static MAHONY_BARO: StaticCell<MahonyBaro> = StaticCell::new();
+
+#[cfg(feature = "est-mahony-baro")]
+#[inline(never)]
+pub fn board_est() -> Option<&'static mut BoardEst> {
+    MAHONY_BARO.try_init(MahonyBaro::new(&Tuning::DEFAULT))
+}
+
+#[cfg(not(any(feature = "est-mahony", feature = "est-eskf1", feature = "est-eskf2", feature = "est-ekf1", feature = "est-ekf2", feature = "est-ukf2", feature = "est-mahony-baro")))]
 fn core_valid(core: &Eskf) -> u8 {
     u8::from(core.tilt_aligned()) | u8::from(core.yaw_aligned()) << 1
 }
@@ -329,7 +352,7 @@ pub struct EstStat {
 }
 
 impl EstStat {
-    #[cfg(not(any(feature = "est-mahony", feature = "est-eskf1", feature = "est-eskf2", feature = "est-ekf1", feature = "est-ekf2", feature = "est-ukf2")))]
+    #[cfg(not(any(feature = "est-mahony", feature = "est-eskf1", feature = "est-eskf2", feature = "est-ekf1", feature = "est-ekf2", feature = "est-ukf2", feature = "est-mahony-baro")))]
     fn of_core(core: &Eskf) -> Self {
         let NominalState { v_mps: v, p_m: p, .. } = core.nominal();
         let sig = core.sigmas();
@@ -392,6 +415,10 @@ pub struct NavPose {
 #[cfg_attr(
     feature = "est-ukf2",
     expect(dead_code, reason = "the ESKF fields stay zero in a UKF2 image, which has no ESKF")
+)]
+#[cfg_attr(
+    feature = "est-mahony-baro",
+    expect(dead_code, reason = "the ESKF fields stay zero in a MahonyBaro image, which has no ESKF")
 )]
 pub struct NavStat {
     pub steps: u32,
@@ -555,6 +582,19 @@ pub fn stat() {
         s.mb_baro[2],
         s.tilt_aligned
     );
+    #[cfg(feature = "est-mahony-baro")]
+    defmt::info!(
+        "[STAT] NAV: steps {=u32}; steering (MahonyBaro) valid {=u8:#x}, D {=f32} m (sigma {=f32}), vD {=f32} m/s (sigma {=f32}), baro fused {=u32} gated {=u32} height resets {=u32}; no ESKF in this image",
+        s.steps,
+        s.mb.valid,
+        s.mb.d_m,
+        s.mb.sigma_d_m,
+        s.mb.vd_mps,
+        s.mb.sigma_vd_mps,
+        s.mb_baro[0],
+        s.mb_baro[1],
+        s.mb_baro[2]
+    );
     #[cfg(any(feature = "est-eskf1", feature = "est-eskf2"))]
     defmt::info!(
         "[STAT] NAV: steps {=u32}; steering ({=str}, one filter) valid {=u8:#x}, D {=f32} m (sigma {=f32}), vD {=f32} m/s (sigma {=f32}), baro fused {=u32} gated {=u32} height resets {=u32}, tilt aligned {=bool}, yaw aligned {=bool}, predicts {=u32}, reinits {=u32}, most jobs in a step {=u32}, replaced {=u32}, dropped {=u32}",
@@ -576,9 +616,9 @@ pub fn stat() {
         s.ek_stats.replaced,
         s.ek_stats.dropped
     );
-    #[cfg(not(any(feature = "est-mahony", feature = "est-eskf1", feature = "est-eskf2", feature = "est-ekf1", feature = "est-ekf2", feature = "est-ukf2")))]
+    #[cfg(not(any(feature = "est-mahony", feature = "est-eskf1", feature = "est-eskf2", feature = "est-ekf1", feature = "est-ekf2", feature = "est-ukf2", feature = "est-mahony-baro")))]
     let (m, e, k) = (&s.mb, &s.ek, &s.ek_stats);
-    #[cfg(not(any(feature = "est-mahony", feature = "est-eskf1", feature = "est-eskf2", feature = "est-ekf1", feature = "est-ekf2", feature = "est-ukf2")))]
+    #[cfg(not(any(feature = "est-mahony", feature = "est-eskf1", feature = "est-eskf2", feature = "est-ekf1", feature = "est-ekf2", feature = "est-ukf2", feature = "est-mahony-baro")))]
     defmt::info!(
         "[STAT] NAV: steps {=u32}; steering (ESKF3 output + ESKF2 vertical) valid {=u8:#x}, D {=f32} m (sigma {=f32}), vD {=f32} m/s (sigma {=f32}), ESKF2 baro fused {=u32} gated {=u32} height resets {=u32}; ESKF3 core present {=bool}, tilt aligned {=bool}, yaw aligned {=bool}, align bits {=u8:#x}, horizon D {=f32} m (sigma {=f32}), vD {=f32} m/s (sigma {=f32}), predicts {=u32}, baro fused {=u32} gated {=u32}, compass refused {=u32} fused {=u32} gated {=u32}, GPS epochs {=u32} unaccepted {=u32} before yaw {=u32} disarmed {=u32} screened {=u32} scalars fused {=u32} gated {=u32}, resets height {=u32} yaw align {=u32} yaw {=u32} GPS {=u32}, reinits {=u32}, most jobs in a step {=u32}, replaced {=u32}, dropped {=u32}",
         s.steps,
@@ -1151,8 +1191,10 @@ pub struct Stepper {
     step: u32,
     esc_since_us: u64,
     predicts: [u32; 2],
-    #[cfg(not(any(feature = "est-mahony", feature = "est-eskf1", feature = "est-eskf2", feature = "est-ekf1", feature = "est-ekf2", feature = "est-ukf2")))]
+    #[cfg(not(any(feature = "est-mahony", feature = "est-eskf1", feature = "est-eskf2", feature = "est-ekf1", feature = "est-ekf2", feature = "est-ukf2", feature = "est-mahony-baro")))]
     corrected: u32,
+    #[cfg(feature = "est-mahony-baro")]
+    baro_seen: [u32; 3],
     stat: SeqlockWriter<'static, NavStat>,
     mode_log: ModeLog,
     ho_logged: Option<fw_flight::hands_off::State>,
@@ -1211,8 +1253,10 @@ impl Stepper {
             step: 0,
             esc_since_us: 0,
             predicts: [0; 2],
-            #[cfg(not(any(feature = "est-mahony", feature = "est-eskf1", feature = "est-eskf2", feature = "est-ekf1", feature = "est-ekf2", feature = "est-ukf2")))]
+            #[cfg(not(any(feature = "est-mahony", feature = "est-eskf1", feature = "est-eskf2", feature = "est-ekf1", feature = "est-ekf2", feature = "est-ukf2", feature = "est-mahony-baro")))]
             corrected: 0,
+            #[cfg(feature = "est-mahony-baro")]
+            baro_seen: [0; 3],
             stat: NAV_STAT.take_writer()?,
             mode_log: ModeLog::new(),
             ho_logged: None,
@@ -1319,6 +1363,40 @@ impl Stepper {
         }
     }
 
+    #[cfg(feature = "est-mahony-baro")]
+    fn log_nav(&mut self, out: &StepOut) {
+        const NKF: usize = dflog::NKF1.length as usize + dflog::NKF2.length as usize;
+        let vert = self.flight.estimator().vert();
+        let p0 = (out.nav.t_us / Tuning::DEFAULT.nav_predict_us) as u32;
+        if p0 != self.predicts[0] {
+            self.predicts[0] = p0;
+            if out.armed || p0.is_multiple_of(8) {
+                let ba = [0.0, 0.0, vert.bias_d_mps2()];
+                self.log.push_with(NKF, |b| encode_nkf(b, 0, &out.nav, [0.0; 3], ba));
+            }
+        }
+        let seen = [vert.fused(), vert.rejected(), vert.resets()];
+        if seen[0] != self.baro_seen[0] || seen[1] != self.baro_seen[1] {
+            let src = if seen[2] != self.baro_seen[2] { code::HEIGHT_RESET } else { code::BARO };
+            let ok = if seen[1] != self.baro_seen[1] && seen[2] == self.baro_seen[2] { code::GATED } else { code::FUSED };
+            self.baro_seen = seen;
+            let inn = vert.last_baro();
+            let t_us = out.nav.t_us;
+            self.log.push_with(dflog::NKI.length.into(), |b| {
+                dflog::encode_nki(b, t_us, 0, src, inn.inn_meas, inn.var_meas2, ok)
+            });
+        }
+        if self.step.is_multiple_of(64) {
+            self.stat.write(NavStat {
+                steps: self.step,
+                mb: EstStat::of(&out.nav),
+                pose: NavPose::of(&out.nav),
+                mb_baro: seen,
+                ..NavStat::default()
+            });
+        }
+    }
+
     #[cfg(any(feature = "est-eskf1", feature = "est-eskf2"))]
     fn log_nav(&mut self, out: &StepOut) {
         const NKF: usize = dflog::NKF1.length as usize + dflog::NKF2.length as usize;
@@ -1351,7 +1429,7 @@ impl Stepper {
         }
     }
 
-    #[cfg(not(any(feature = "est-mahony", feature = "est-eskf1", feature = "est-eskf2", feature = "est-ekf1", feature = "est-ekf2", feature = "est-ukf2")))]
+    #[cfg(not(any(feature = "est-mahony", feature = "est-eskf1", feature = "est-eskf2", feature = "est-ekf1", feature = "est-ekf2", feature = "est-ukf2", feature = "est-mahony-baro")))]
     fn log_nav(&mut self, out: &StepOut) {
         const NKF: usize = dflog::NKF1.length as usize + dflog::NKF2.length as usize;
         let armed = out.armed;

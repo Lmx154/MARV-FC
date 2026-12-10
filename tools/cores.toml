@@ -96,6 +96,10 @@ lab = false
 data_roots = ["ESKF2"]
 lab = false
 
+[est.mahony-baro]
+data_roots = ["MAHONY_BARO"]
+lab = false
+
 [est.ekf1]
 data_roots = ["EKF1"]
 lab = true

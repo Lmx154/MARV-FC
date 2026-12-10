@@ -135,6 +135,8 @@ est-mahony = []
 # est-eskf1 flies one ESKF on the IMU alone (Angle only); est-eskf2 one ESKF on the IMU and the barometer (Angle and Altitude).
 est-eskf1 = []
 est-eskf2 = []
+# est-mahony-baro flies MahonyBaro (Mahony attitude and a barometer vertical channel): Angle and Altitude.
+est-mahony-baro = []
 # lab-est: an estimator of the controls lab flies (fw-flight's lab module); every lab est-* feature enables it. Lab estimators fly
 # in HIL only: lab-est without hil is a compile_error! (src/flight.rs), and tools/cores.toml [est.<name>] lab = true lets
 # fw_flight::lab symbols into that variant's image.
