@@ -81,12 +81,30 @@ compile_error!("lab estimators are HIL only: build a lab est-* feature with hil"
     all(feature = "ctl-lqr", feature = "ctl-so3"),
     all(feature = "ctl-lqr", feature = "ctl-ladrc"),
     all(feature = "ctl-lqr", feature = "ctl-indi"),
+    all(feature = "ctl-lqr", feature = "ctl-aindi"),
+    all(feature = "ctl-lqr", feature = "ctl-geol1"),
+    all(feature = "ctl-lqr", feature = "ctl-stsmc"),
     all(feature = "ctl-lqi", feature = "ctl-so3"),
     all(feature = "ctl-lqi", feature = "ctl-ladrc"),
     all(feature = "ctl-lqi", feature = "ctl-indi"),
+    all(feature = "ctl-lqi", feature = "ctl-aindi"),
+    all(feature = "ctl-lqi", feature = "ctl-geol1"),
+    all(feature = "ctl-lqi", feature = "ctl-stsmc"),
     all(feature = "ctl-so3", feature = "ctl-ladrc"),
     all(feature = "ctl-so3", feature = "ctl-indi"),
-    all(feature = "ctl-ladrc", feature = "ctl-indi")
+    all(feature = "ctl-so3", feature = "ctl-aindi"),
+    all(feature = "ctl-so3", feature = "ctl-geol1"),
+    all(feature = "ctl-so3", feature = "ctl-stsmc"),
+    all(feature = "ctl-ladrc", feature = "ctl-indi"),
+    all(feature = "ctl-ladrc", feature = "ctl-aindi"),
+    all(feature = "ctl-ladrc", feature = "ctl-geol1"),
+    all(feature = "ctl-ladrc", feature = "ctl-stsmc"),
+    all(feature = "ctl-indi", feature = "ctl-aindi"),
+    all(feature = "ctl-indi", feature = "ctl-geol1"),
+    all(feature = "ctl-indi", feature = "ctl-stsmc"),
+    all(feature = "ctl-aindi", feature = "ctl-geol1"),
+    all(feature = "ctl-aindi", feature = "ctl-stsmc"),
+    all(feature = "ctl-geol1", feature = "ctl-stsmc")
 ))]
 compile_error!("the ctl-* features are exclusive: one controller per image");
 
@@ -140,6 +158,12 @@ pub type BoardLaw = fw_flight::lab::so3::So3;
 pub type BoardLaw = fw_flight::lab::ladrc::Ladrc;
 #[cfg(feature = "ctl-indi")]
 pub type BoardLaw = fw_flight::lab::indi::Indi;
+#[cfg(feature = "ctl-aindi")]
+pub type BoardLaw = fw_flight::lab::adaptive_indi::AdaptiveIndi;
+#[cfg(feature = "ctl-geol1")]
+pub type BoardLaw = fw_flight::lab::geo_l1::GeoL1;
+#[cfg(feature = "ctl-stsmc")]
+pub type BoardLaw = fw_flight::lab::stsmc::Stsmc;
 
 #[cfg(not(feature = "lab-ctl"))]
 pub const CONTROLLER_NAME: &str = "CascadedPid";
@@ -153,6 +177,12 @@ pub const CONTROLLER_NAME: &str = "SO3";
 pub const CONTROLLER_NAME: &str = "LADRC";
 #[cfg(feature = "ctl-indi")]
 pub const CONTROLLER_NAME: &str = "INDI";
+#[cfg(feature = "ctl-aindi")]
+pub const CONTROLLER_NAME: &str = "AINDI";
+#[cfg(feature = "ctl-geol1")]
+pub const CONTROLLER_NAME: &str = "GEOL1";
+#[cfg(feature = "ctl-stsmc")]
+pub const CONTROLLER_NAME: &str = "STSMC";
 
 #[cfg(feature = "lab-ctl")]
 static CTL_FALLBACKS: AtomicU32 = AtomicU32::new(0);
@@ -160,14 +190,20 @@ static CTL_FALLBACKS: AtomicU32 = AtomicU32::new(0);
 #[cfg(feature = "lab-ctl")]
 static CTL_FALLBACKS_SEEN: AtomicU32 = AtomicU32::new(0);
 
-#[cfg(feature = "ctl-indi")]
+#[cfg(any(feature = "ctl-indi", feature = "ctl-aindi"))]
 static CTL_ON_MODEL: AtomicBool = AtomicBool::new(false);
 
-#[cfg(feature = "ctl-indi")]
+#[cfg(any(feature = "ctl-indi", feature = "ctl-aindi"))]
 static CTL_MODEL_ENTRIES: AtomicU32 = AtomicU32::new(0);
 
-#[cfg(feature = "ctl-indi")]
+#[cfg(any(feature = "ctl-indi", feature = "ctl-aindi"))]
 static CTL_MODEL_STEPS: AtomicU32 = AtomicU32::new(0);
+
+#[cfg(feature = "ctl-aindi")]
+static CTL_GAIN_RATIO: [AtomicU32; 3] = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
+
+#[cfg(feature = "ctl-aindi")]
+static CTL_ADAPT_STEPS: [AtomicU32; 3] = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
 
 #[cfg(feature = "lab-ctl")]
 pub struct LabController(CtlContract<BoardLaw>);
@@ -177,12 +213,22 @@ impl Controller for LabController {
     fn update(&mut self, nav: &NavState, sp: &Setpoint, limited: &Saturation) -> Result<ThrustTorque, Refused> {
         let out = self.0.update(nav, sp, limited);
         CTL_FALLBACKS.store(self.0.fallbacks(), Ordering::Relaxed);
-        #[cfg(feature = "ctl-indi")]
+        #[cfg(any(feature = "ctl-indi", feature = "ctl-aindi"))]
         {
             let law = self.0.law();
             CTL_ON_MODEL.store(law.on_model(), Ordering::Relaxed);
             CTL_MODEL_ENTRIES.store(law.model_entries(), Ordering::Relaxed);
             CTL_MODEL_STEPS.store(law.model_steps(), Ordering::Relaxed);
+        }
+        #[cfg(feature = "ctl-aindi")]
+        {
+            let law = self.0.law();
+            for (slot, ratio) in CTL_GAIN_RATIO.iter().zip(law.gain_ratio()) {
+                slot.store(ratio.to_bits(), Ordering::Relaxed);
+            }
+            for (slot, steps) in CTL_ADAPT_STEPS.iter().zip(law.adapt_steps()) {
+                slot.store(steps, Ordering::Relaxed);
+            }
         }
         out
     }
@@ -506,7 +552,7 @@ pub fn stat() {
     #[cfg(feature = "lab-ctl")]
     {
         let fallbacks = CTL_FALLBACKS.load(Ordering::Relaxed);
-        #[cfg(not(feature = "ctl-indi"))]
+        #[cfg(not(any(feature = "ctl-indi", feature = "ctl-aindi")))]
         defmt::info!(
             "[STAT] CTL: {=str} (controls lab) in its contract around CascadedPid: fallbacks to the PID torque {=u32}",
             CONTROLLER_NAME,
@@ -520,6 +566,21 @@ pub fn stat() {
             CTL_ON_MODEL.load(Ordering::Relaxed),
             CTL_MODEL_ENTRIES.load(Ordering::Relaxed),
             CTL_MODEL_STEPS.load(Ordering::Relaxed)
+        );
+        #[cfg(feature = "ctl-aindi")]
+        defmt::info!(
+            "[STAT] CTL: {=str} (controls lab) in its contract around CascadedPid: fallbacks to the PID torque {=u32}; on the rotor model {=bool}, model entries {=u32}, model steps {=u32}; effectiveness ratio estimate (x, y, z) {=f32}, {=f32}, {=f32}, its updates {=u32}, {=u32}, {=u32}",
+            CONTROLLER_NAME,
+            fallbacks,
+            CTL_ON_MODEL.load(Ordering::Relaxed),
+            CTL_MODEL_ENTRIES.load(Ordering::Relaxed),
+            CTL_MODEL_STEPS.load(Ordering::Relaxed),
+            f32::from_bits(CTL_GAIN_RATIO[0].load(Ordering::Relaxed)),
+            f32::from_bits(CTL_GAIN_RATIO[1].load(Ordering::Relaxed)),
+            f32::from_bits(CTL_GAIN_RATIO[2].load(Ordering::Relaxed)),
+            CTL_ADAPT_STEPS[0].load(Ordering::Relaxed),
+            CTL_ADAPT_STEPS[1].load(Ordering::Relaxed),
+            CTL_ADAPT_STEPS[2].load(Ordering::Relaxed)
         );
         if fallbacks != CTL_FALLBACKS_SEEN.swap(fallbacks, Ordering::Relaxed) {
             defmt::warn!("[WARN] {=str} torque refused by its contract: the PID torque flies until the next reset", CONTROLLER_NAME);

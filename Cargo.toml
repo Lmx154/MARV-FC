@@ -172,6 +172,15 @@ ctl-ladrc = ["lab-ctl"]
 # ctl-indi flies the controls lab's INDI rate law (crates/fw-flight/src/lab/indi.rs, on the rotor speeds, or on its rotor model
 # while they are missing); build it with hil (--features hil,ctl-indi).
 ctl-indi = ["lab-ctl"]
+# ctl-aindi flies the controls lab's adaptive INDI (crates/fw-flight/src/lab/adaptive_indi.rs, INDI with a per-axis RLS estimate of
+# the control effectiveness, on the rotor speeds or its rotor model); build it with hil (--features hil,ctl-aindi).
+ctl-aindi = ["lab-ctl"]
+# ctl-geol1 flies the controls lab's geometric L1 adaptive attitude law (crates/fw-flight/src/lab/geo_l1.rs, the SO(3) law plus an
+# L1 element on the rate dynamics); build it with hil (--features hil,ctl-geol1).
+ctl-geol1 = ["lab-ctl"]
+# ctl-stsmc flies the controls lab's super-twisting sliding-mode attitude law (crates/fw-flight/src/lab/stsmc.rs); build it with
+# hil (--features hil,ctl-stsmc).
+ctl-stsmc = ["lab-ctl"]
 
 [profile.release]
 debug = true

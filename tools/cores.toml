@@ -138,3 +138,15 @@ lab = true
 [ctl.indi]
 data_roots = []
 lab = true
+
+[ctl.aindi]
+data_roots = []
+lab = true
+
+[ctl.geol1]
+data_roots = []
+lab = true
+
+[ctl.stsmc]
+data_roots = []
+lab = true
