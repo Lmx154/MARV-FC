@@ -13,10 +13,12 @@ use fw_core::xcore::{
 };
 use fw_flight::alloc::CardAllocator;
 use fw_flight::esc::log_fields;
-#[cfg(not(feature = "est-mahony"))]
+#[cfg(not(any(feature = "est-mahony", feature = "est-eskf1", feature = "est-eskf2")))]
 use fw_flight::eskf::{Biases, Eskf, EskfError, NominalState, RING};
+#[cfg(any(feature = "est-eskf1", feature = "est-eskf2"))]
+use fw_flight::eskf::{Aiding, Biases, Eskf, EskfError};
 use fw_flight::eskf::EskfStats;
-#[cfg(not(feature = "est-mahony"))]
+#[cfg(not(any(feature = "est-mahony", feature = "est-eskf1", feature = "est-eskf2")))]
 use fw_flight::eskf_out::{EskfSteer, SteerMix};
 use fw_flight::gate::MotorCommand;
 use fw_flight::gnc::{NavState, Sensors, Setpoint};
@@ -31,20 +33,28 @@ use fw_flight::step::{
 use fw_flight::tuning::{GAIN_COUNT, GAIN_NAMES, Gains, Tuning};
 use static_cell::StaticCell;
 
-const _: () = assert!(
-    cfg!(feature = "est-mahony") as u8 <= 1,
-    "the est-* features are exclusive: one estimator per image"
-);
+#[cfg(any(
+    all(feature = "est-mahony", feature = "est-eskf1"),
+    all(feature = "est-mahony", feature = "est-eskf2"),
+    all(feature = "est-eskf1", feature = "est-eskf2")
+))]
+compile_error!("the est-* features are exclusive: one estimator per image");
 
-#[cfg(not(feature = "est-mahony"))]
+#[cfg(not(any(feature = "est-mahony", feature = "est-eskf1", feature = "est-eskf2")))]
 pub type BoardEst = SteerMix<'static, RING>;
 #[cfg(feature = "est-mahony")]
 pub type BoardEst = Mahony;
+#[cfg(any(feature = "est-eskf1", feature = "est-eskf2"))]
+pub type BoardEst = Eskf;
 
-#[cfg(not(feature = "est-mahony"))]
+#[cfg(not(any(feature = "est-mahony", feature = "est-eskf1", feature = "est-eskf2")))]
 pub const EST_NAME: &str = "ESKF3";
 #[cfg(feature = "est-mahony")]
 pub const EST_NAME: &str = "Mahony";
+#[cfg(feature = "est-eskf1")]
+pub const EST_NAME: &str = "ESKF1";
+#[cfg(feature = "est-eskf2")]
+pub const EST_NAME: &str = "ESKF2";
 
 pub type BoardController = CascadedPid;
 
@@ -56,7 +66,7 @@ pub fn identity() -> crate::device::TextLine {
 
 pub type BoardFlight = Flight<&'static mut BoardEst, BoardController, CardAllocator>;
 
-#[cfg(not(feature = "est-mahony"))]
+#[cfg(not(any(feature = "est-mahony", feature = "est-eskf1", feature = "est-eskf2")))]
 const _: () = assert!(
     core::mem::size_of::<BoardFlight>() < core::mem::size_of::<Eskf>(),
     "BoardFlight holds an estimator by value: it must hold the &'static mut into STEER"
@@ -72,28 +82,28 @@ const _: () = assert!(
     "EskfSteer::new(&Tuning::DEFAULT) would refuse the compiled tuning"
 );
 
-#[cfg(not(feature = "est-mahony"))]
+#[cfg(not(any(feature = "est-mahony", feature = "est-eskf1", feature = "est-eskf2")))]
 static STEER_CORE: StaticCell<Result<Eskf, EskfError>> = StaticCell::new();
 
-#[cfg(not(feature = "est-mahony"))]
+#[cfg(not(any(feature = "est-mahony", feature = "est-eskf1", feature = "est-eskf2")))]
 #[inline(never)]
 pub fn steer_core() -> Option<&'static mut Eskf> {
     STEER_CORE.try_init_with(|| Eskf::new(&Tuning::DEFAULT))?.as_mut().ok()
 }
 
-#[cfg(not(feature = "est-mahony"))]
+#[cfg(not(any(feature = "est-mahony", feature = "est-eskf1", feature = "est-eskf2")))]
 static VERT: StaticCell<Result<Eskf, EskfError>> = StaticCell::new();
 
-#[cfg(not(feature = "est-mahony"))]
+#[cfg(not(any(feature = "est-mahony", feature = "est-eskf1", feature = "est-eskf2")))]
 #[inline(never)]
 pub fn vert() -> Option<&'static mut Eskf> {
     VERT.try_init_with(|| Eskf::with_gps_vd(&Tuning::DEFAULT))?.as_mut().ok()
 }
 
-#[cfg(not(feature = "est-mahony"))]
+#[cfg(not(any(feature = "est-mahony", feature = "est-eskf1", feature = "est-eskf2")))]
 static STEER: StaticCell<BoardEst> = StaticCell::new();
 
-#[cfg(not(feature = "est-mahony"))]
+#[cfg(not(any(feature = "est-mahony", feature = "est-eskf1", feature = "est-eskf2")))]
 #[inline(never)]
 pub fn steer(
     core: Option<&'static mut Eskf>,
@@ -103,7 +113,7 @@ pub fn steer(
     STEER.try_init(SteerMix::new(h, vert?))
 }
 
-#[cfg(not(feature = "est-mahony"))]
+#[cfg(not(any(feature = "est-mahony", feature = "est-eskf1", feature = "est-eskf2")))]
 pub fn board_est() -> Option<&'static mut BoardEst> {
     steer(steer_core(), vert())
 }
@@ -117,7 +127,25 @@ pub fn board_est() -> Option<&'static mut BoardEst> {
     MAHONY.try_init(Mahony::new(&Tuning::DEFAULT))
 }
 
-#[cfg(not(feature = "est-mahony"))]
+#[cfg(feature = "est-eskf1")]
+static ESKF1: StaticCell<Result<Eskf, EskfError>> = StaticCell::new();
+
+#[cfg(feature = "est-eskf1")]
+#[inline(never)]
+pub fn board_est() -> Option<&'static mut BoardEst> {
+    ESKF1.try_init_with(|| Eskf::with_aiding(&Tuning::DEFAULT, Aiding::Imu))?.as_mut().ok()
+}
+
+#[cfg(feature = "est-eskf2")]
+static ESKF2: StaticCell<Result<Eskf, EskfError>> = StaticCell::new();
+
+#[cfg(feature = "est-eskf2")]
+#[inline(never)]
+pub fn board_est() -> Option<&'static mut BoardEst> {
+    ESKF2.try_init_with(|| Eskf::with_aiding(&Tuning::DEFAULT, Aiding::ImuBaro))?.as_mut().ok()
+}
+
+#[cfg(not(any(feature = "est-mahony", feature = "est-eskf1", feature = "est-eskf2")))]
 fn core_valid(core: &Eskf) -> u8 {
     u8::from(core.tilt_aligned()) | u8::from(core.yaw_aligned()) << 1
 }
@@ -132,7 +160,7 @@ pub struct EstStat {
 }
 
 impl EstStat {
-    #[cfg(not(feature = "est-mahony"))]
+    #[cfg(not(any(feature = "est-mahony", feature = "est-eskf1", feature = "est-eskf2")))]
     fn of_core(core: &Eskf) -> Self {
         let NominalState { v_mps: v, p_m: p, .. } = core.nominal();
         let sig = core.sigmas();
@@ -169,6 +197,10 @@ impl EstStat {
 #[cfg_attr(
     feature = "est-mahony",
     expect(dead_code, reason = "the ESKF fields stay zero in a Mahony image, which has no ESKF")
+)]
+#[cfg_attr(
+    any(feature = "est-eskf1", feature = "est-eskf2"),
+    expect(dead_code, reason = "the ESKF3 core fields stay zero in an ESKF1 or ESKF2 image, which has one filter")
 )]
 pub struct NavStat {
     pub steps: u32,
@@ -258,9 +290,30 @@ pub fn stat() {
         s.mb.vd_mps,
         s.mb.sigma_vd_mps
     );
-    #[cfg(not(feature = "est-mahony"))]
+    #[cfg(any(feature = "est-eskf1", feature = "est-eskf2"))]
+    defmt::info!(
+        "[STAT] NAV: steps {=u32}; steering ({=str}, one filter) valid {=u8:#x}, D {=f32} m (sigma {=f32}), vD {=f32} m/s (sigma {=f32}), baro fused {=u32} gated {=u32} height resets {=u32}, tilt aligned {=bool}, yaw aligned {=bool}, predicts {=u32}, reinits {=u32}, most jobs in a step {=u32}, replaced {=u32}, dropped {=u32}",
+        s.steps,
+        EST_NAME,
+        s.mb.valid,
+        s.mb.d_m,
+        s.mb.sigma_d_m,
+        s.mb.vd_mps,
+        s.mb.sigma_vd_mps,
+        s.mb_baro[0],
+        s.mb_baro[1],
+        s.mb_baro[2],
+        s.tilt_aligned,
+        s.yaw_aligned,
+        s.ek_stats.predicts,
+        s.ek_stats.reinits,
+        s.ek_stats.max_jobs_per_step,
+        s.ek_stats.replaced,
+        s.ek_stats.dropped
+    );
+    #[cfg(not(any(feature = "est-mahony", feature = "est-eskf1", feature = "est-eskf2")))]
     let (m, e, k) = (&s.mb, &s.ek, &s.ek_stats);
-    #[cfg(not(feature = "est-mahony"))]
+    #[cfg(not(any(feature = "est-mahony", feature = "est-eskf1", feature = "est-eskf2")))]
     defmt::info!(
         "[STAT] NAV: steps {=u32}; steering (ESKF3 output + ESKF2 vertical) valid {=u8:#x}, D {=f32} m (sigma {=f32}), vD {=f32} m/s (sigma {=f32}), ESKF2 baro fused {=u32} gated {=u32} height resets {=u32}; ESKF3 core present {=bool}, tilt aligned {=bool}, yaw aligned {=bool}, align bits {=u8:#x}, horizon D {=f32} m (sigma {=f32}), vD {=f32} m/s (sigma {=f32}), predicts {=u32}, baro fused {=u32} gated {=u32}, compass refused {=u32} fused {=u32} gated {=u32}, GPS epochs {=u32} unaccepted {=u32} before yaw {=u32} disarmed {=u32} screened {=u32} scalars fused {=u32} gated {=u32}, resets height {=u32} yaw align {=u32} yaw {=u32} GPS {=u32}, reinits {=u32}, most jobs in a step {=u32}, replaced {=u32}, dropped {=u32}",
         s.steps,
@@ -737,7 +790,7 @@ pub struct Stepper {
     step: u32,
     esc_since_us: u64,
     predicts: [u32; 2],
-    #[cfg(not(feature = "est-mahony"))]
+    #[cfg(not(any(feature = "est-mahony", feature = "est-eskf1", feature = "est-eskf2")))]
     corrected: u32,
     stat: SeqlockWriter<'static, NavStat>,
     mode_log: ModeLog,
@@ -782,7 +835,7 @@ impl Stepper {
             step: 0,
             esc_since_us: 0,
             predicts: [0; 2],
-            #[cfg(not(feature = "est-mahony"))]
+            #[cfg(not(any(feature = "est-mahony", feature = "est-eskf1", feature = "est-eskf2")))]
             corrected: 0,
             stat: NAV_STAT.take_writer()?,
             mode_log: ModeLog::new(),
@@ -814,7 +867,38 @@ impl Stepper {
         }
     }
 
-    #[cfg(not(feature = "est-mahony"))]
+    #[cfg(any(feature = "est-eskf1", feature = "est-eskf2"))]
+    fn log_nav(&mut self, out: &StepOut) {
+        const NKF: usize = dflog::NKF1.length as usize + dflog::NKF2.length as usize;
+        let eskf: &BoardEst = self.flight.estimator();
+        let p0 = eskf.stats().predicts;
+        if p0 != self.predicts[0] {
+            self.predicts[0] = p0;
+            if out.armed || p0.is_multiple_of(8) {
+                let Biases { bg_rads: bg, ba_mps2: ba } = eskf.biases();
+                self.log.push_with(NKF, |b| encode_nkf(b, 0, &out.nav, bg, ba));
+            }
+        }
+        for ev in eskf.events() {
+            self.log.push_with(dflog::NKI.length.into(), |b| {
+                dflog::encode_nki(b, ev.t_us, 0, ev.src, ev.inn_meas, ev.var_meas2, ev.ok)
+            });
+        }
+        if self.step.is_multiple_of(64) {
+            let k = eskf.stats();
+            self.stat.write(NavStat {
+                steps: self.step,
+                mb: EstStat::of(&out.nav),
+                mb_baro: [k.baro_fused, k.baro_gated, k.height_resets],
+                tilt_aligned: eskf.tilt_aligned(),
+                yaw_aligned: eskf.yaw_aligned(),
+                ek_stats: *k,
+                ..NavStat::default()
+            });
+        }
+    }
+
+    #[cfg(not(any(feature = "est-mahony", feature = "est-eskf1", feature = "est-eskf2")))]
     fn log_nav(&mut self, out: &StepOut) {
         const NKF: usize = dflog::NKF1.length as usize + dflog::NKF2.length as usize;
         let armed = out.armed;

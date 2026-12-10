@@ -71,3 +71,9 @@ data_roots = ["STEER_CORE", "VERT", "STEER"]
 
 [est.mahony]
 data_roots = ["MAHONY"]
+
+[est.eskf1]
+data_roots = ["ESKF1"]
+
+[est.eskf2]
+data_roots = ["ESKF2"]

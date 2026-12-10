@@ -126,8 +126,11 @@ hil-motor-negative = ["hil"]
 
 # The estimator the flight core flies (src/flight.rs): without an est-* feature ESKF3 (ESKF2 vertical), the default image;
 # est-mahony flies the Mahony attitude filter alone, so only Angle is covered (Altitude and Position fall back to Angle).
-# At most one est-* feature per build.
+# At most one est-* feature per build (src/flight.rs: compile_error! otherwise).
 est-mahony = []
+# est-eskf1 flies one ESKF on the IMU alone (Angle only); est-eskf2 one ESKF on the IMU and the barometer (Angle and Altitude).
+est-eskf1 = []
+est-eskf2 = []
 
 [profile.release]
 debug = true

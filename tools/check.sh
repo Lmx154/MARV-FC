@@ -47,12 +47,12 @@ Every gate that needs no hardware, stopping at the first failing step:
                   cargo build --release --features hil and tools/gates.sh on that ELF with the feature hil, which makes
                   tools/arch.sh give tools/check-ram-code.py --hil (tools/cores.toml [hil]: no DShot driver, no PIO2_IRQ_0 on
                   core 1, a HIL symbol present)
- 10. est          full run only, last: for each of est-mahony and hil,est-mahony (the estimator variant Mahony, alone and in
-                  the HIL build), cargo clippy --release --bin marv-v2-firmware --features <it> -- -D warnings, cargo build
+ 10. est          full run only, last: for each of est-mahony, est-eskf1, est-eskf2 and each with hil (the estimator variants
+                  Mahony, ESKF1 and ESKF2, alone and in the HIL build), cargo clippy --release --bin marv-v2-firmware --features <it> -- -D warnings, cargo build
                   --release --features <it> and tools/gates.sh on that ELF with <it>: check-ram-code.py, place.py --check and
-                  mem-ledger.py get --est mahony (tools/cores.toml [est.mahony] data roots), mem-ledger.py checks
-                  tools/mem-budget.toml for est-mahony (no budget with hil), no panic ratchet; the release ELF is built again
-                  without features after it. No negative control of the est-* exclusivity: est-mahony is the only est-* feature
+                  mem-ledger.py get --est <variant> (tools/cores.toml [est.<variant>] data roots), mem-ledger.py checks
+                  tools/mem-budget.toml for an est-* feature alone (no budget with hil), no panic ratchet; the release ELF is
+                  built again without features after it
 fast: only steps 0 to 3 and 5 (no test, no ELF, no gate), not with --negative, and its last line says so.
 res: only steps 6 and 7, step 7 tools/res.sh (stack fit, SRAM budget); arch: only steps 5 to 7, step 7 tools/arch.sh
 (check-ram-code with its timer-queue, interrupt-ownership, logging, critical-section and panic-path checks, place --check, the S4
@@ -113,6 +113,8 @@ interrupt-save gate).
                      defmt::panic! and defmt::unwrap! are not in clippy.toml, and the control fails when it changes
   sim                a copy of the suite's table with the first ` PASS ` of the hover row turned into ` FAIL `: the step's comparison
                      with tools/sim-table.txt fails, the unaltered table still passes it (only when step 8 ran; no second suite run)
+  est-exclusive      cargo check --release --bin marv-v2-firmware --features <two est-* features>, for each pair of est-mahony,
+                     est-eskf1 and est-eskf2: exits 101 with the compile_error! of src/flight.rs (`the est-* features are exclusive`)
   then (also on failure) the default ELF is built again, so the release ELF is never left a negative-control build
 Nothing is flashed. Exit 0 only if every step gave the required result.
 USAGE
@@ -470,6 +472,16 @@ if [ "$negative" -eq 1 ] && [ -z "$selector" ]; then
         echo "negative sim: the unaltered table against tools/sim-table.txt exit $clean (0 required); the table with the first PASS of the hover row turned into FAIL exit $altered (1 required)"
         { [ "$clean" -eq 0 ] && [ "$altered" -eq 1 ]; } || fail "negative control sim"
     fi
+    echo "== negative control: est-exclusive"
+    for pair in est-mahony,est-eskf1 est-mahony,est-eskf2 est-eskf1,est-eskf2; do
+        cargo check --release --bin "$bin" --features "$pair" >"$work/check-est-exclusive-$pair.log" 2>&1
+        status=$?
+        grep -q '^error: the est-\* features are exclusive: one estimator per image$' "$work/check-est-exclusive-$pair.log"
+        named=$?
+        grep '^error: the est-' "$work/check-est-exclusive-$pair.log"
+        echo "negative est-exclusive: cargo check --features $pair exit $status (101 required), the exclusivity compile_error!: $([ "$named" -eq 0 ] && echo yes || echo no)"
+        { [ "$status" -eq 101 ] && [ "$named" -eq 0 ]; } || fail "negative control est-exclusive $pair compiled without the exclusivity error"
+    done
     echo "== negative control: lint-contracts"
     cargo clippy --release --example lint_negative -- -D warnings >"$work/check-lint-contracts.log" 2>&1
     status=$?
@@ -490,7 +502,7 @@ if [ -z "$selector" ]; then
     build hil || fail "hil: build"
     tools/gates.sh "$elf" "$work/check-hil.log" hil || fail "hil: gates"
     echo "== step 10: est"
-    for features in est-mahony hil,est-mahony; do
+    for features in est-mahony hil,est-mahony est-eskf1 hil,est-eskf1 est-eskf2 hil,est-eskf2; do
         cargo clippy --release --bin "$bin" --features "$features" -- -D warnings || fail "est $features: firmware-clippy"
         build "$features" || fail "est $features: build"
         tools/gates.sh "$elf" "$work/check-est-$features.log" "$features" || fail "est $features: gates"
