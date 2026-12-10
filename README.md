@@ -30,6 +30,7 @@ The drivers the firmware uses are pinned by commit in `Cargo.toml`.
 tools/check.sh fast
 tools/check.sh --negative
 tools/check.sh --help
+git config core.hooksPath tools/hooks
 ```
 
 `fast` takes about 15 s and runs no test, builds no ELF and applies no gate. `--negative` is the whole check, the HIL

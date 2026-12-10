@@ -13,16 +13,26 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+        with:
+          path: MARV-V2-firmware
+      - uses: actions/checkout@v4
+        with:
+          repository: Lmx154/MARV-sim
+          ref: dev
+          path: MARV-sim
       - name: binutils
         run: sudo apt-get update -q && sudo apt-get install -y -q binutils-arm-none-eabi
       - name: toolchain
+        working-directory: MARV-V2-firmware
         run: |
           rustup toolchain install
           rustc -V
           cargo clippy -V
           python3 --version
           arm-none-eabi-objdump --version | head -1
+          echo "MARV-sim: $(git -C ../MARV-sim rev-parse --short HEAD)"
       - name: tools/check.sh --negative
+        working-directory: MARV-V2-firmware
         run: |
           set -o pipefail
           if ! tools/check.sh --negative 2>&1 | tee check.log; then
