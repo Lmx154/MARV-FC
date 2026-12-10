@@ -519,10 +519,41 @@ pub fn substitute_imu<T>(real: T, fed: Option<Fed<T>>, now_us: u64) -> Result<T,
     }
 }
 
-pub fn substitute_slow<T>(real: T, fed: Option<Fed<T>>, now_us: u64) -> T {
+pub fn substitute_slow<T>(fed: Option<Fed<T>>, now_us: u64) -> Option<T> {
     match fed {
-        Some(f) if fresh(&f, now_us) => f.value,
-        _ => real,
+        Some(f) if fresh(&f, now_us) => Some(f.value),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Staleness {
+    pub muted_unfed: u32,
+    pub muted_stale: u32,
+    pub age_max_us: u64,
+    pub stale: bool,
+}
+
+impl Staleness {
+    pub const NEW: Self = Self {
+        muted_unfed: 0,
+        muted_stale: 0,
+        age_max_us: 0,
+        stale: false,
+    };
+
+    pub fn note<T>(&mut self, fed: Option<&Fed<T>>, now_us: u64) -> bool {
+        let Some(f) = fed else {
+            self.muted_unfed = self.muted_unfed.saturating_add(1);
+            return false;
+        };
+        self.age_max_us = self.age_max_us.max(now_us.saturating_sub(f.at_us));
+        let was = self.stale;
+        self.stale = !fresh(f, now_us);
+        if self.stale {
+            self.muted_stale = self.muted_stale.saturating_add(1);
+        }
+        self.stale && !was
     }
 }
 
@@ -802,9 +833,9 @@ mod tests {
     }
 
     #[test]
-    fn never_fed_gives_the_real_reading() {
+    fn never_fed_gives_the_real_imu_reading_and_no_slow_reading() {
         assert_eq!(substitute_imu(7, None, 1_000_000), Ok(7));
-        assert_eq!(substitute_slow(7, None, 1_000_000), 7);
+        assert_eq!(substitute_slow(None::<Fed<i32>>, 1_000_000), None);
     }
 
     #[test]
@@ -815,19 +846,132 @@ mod tests {
         });
         for now_us in [1_000_000, 1_100_000, 1_249_999, 999_000] {
             assert_eq!(substitute_imu(7, fed, now_us), Ok(9));
-            assert_eq!(substitute_slow(7, fed, now_us), 9);
+            assert_eq!(substitute_slow(fed, now_us), Some(9));
         }
     }
 
     #[test]
-    fn fed_and_stale_is_a_timeout_for_the_imu_and_the_real_reading_for_the_slow_devices() {
+    fn fed_and_stale_is_a_timeout_for_the_imu_and_no_reading_for_the_slow_devices() {
         let fed = Some(Fed {
             value: 9,
             at_us: 1_000_000,
         });
         for now_us in [1_250_000, 2_000_000, u64::MAX] {
             assert_eq!(substitute_imu(7, fed, now_us), Err(ErrorKind::Timeout));
-            assert_eq!(substitute_slow(7, fed, now_us), 7);
+            assert_eq!(substitute_slow(fed, now_us), None);
         }
+    }
+
+    fn muted_unless_fresh<T: Copy + PartialEq + core::fmt::Debug>(fed: T) {
+        let at_us = 1_000_000;
+        let f = Some(Fed { value: fed, at_us });
+        assert_eq!(substitute_slow(None::<Fed<T>>, at_us), None);
+        assert_eq!(substitute_slow(f, at_us), Some(fed));
+        assert_eq!(substitute_slow(f, at_us + HOLD_US - 1), Some(fed));
+        assert_eq!(substitute_slow(f, at_us + HOLD_US), None);
+        assert_eq!(substitute_slow(f, u64::MAX), None);
+    }
+
+    #[test]
+    fn every_slow_sensor_is_muted_while_never_fed_or_stale() {
+        let Message::Baro(baro) = BARO_MSG else { unreachable!() };
+        let Message::Mag(mag) = MAG_MSG else { unreachable!() };
+        let Message::Gnss(gnss) = GNSS_FULL else { unreachable!() };
+        let Message::Batt(batt) = BATT_MSG else { unreachable!() };
+        muted_unless_fresh(baro);
+        muted_unless_fresh((mag.reading, mag.reading.field_ut));
+        muted_unless_fresh(mag.expected);
+        muted_unless_fresh(gnss);
+        muted_unless_fresh(batt);
+    }
+
+    #[test]
+    fn staleness_counts_each_muted_reading_and_flags_only_the_entry_into_stale() {
+        let fed = Fed {
+            value: 9,
+            at_us: 1_000_000,
+        };
+        let mut s = Staleness::NEW;
+        assert!(!s.note(None::<&Fed<i32>>, 5_000_000));
+        assert!(!s.note(None::<&Fed<i32>>, 5_000_001));
+        assert_eq!(
+            s,
+            Staleness {
+                muted_unfed: 2,
+                ..Staleness::NEW
+            }
+        );
+        assert!(!s.note(Some(&fed), 1_249_999));
+        assert_eq!(
+            s,
+            Staleness {
+                muted_unfed: 2,
+                muted_stale: 0,
+                age_max_us: 249_999,
+                stale: false
+            }
+        );
+        assert!(s.note(Some(&fed), 1_250_000));
+        assert!(!s.note(Some(&fed), 1_400_000));
+        assert!(!s.note(Some(&fed), 1_300_000));
+        assert_eq!(
+            s,
+            Staleness {
+                muted_unfed: 2,
+                muted_stale: 3,
+                age_max_us: 400_000,
+                stale: true
+            }
+        );
+        let again = Fed {
+            value: 9,
+            at_us: 2_000_000,
+        };
+        assert!(!s.note(Some(&again), 2_100_000));
+        assert!(!s.stale);
+        assert!(s.note(Some(&again), 2_300_000));
+        assert_eq!(
+            s,
+            Staleness {
+                muted_unfed: 2,
+                muted_stale: 4,
+                age_max_us: 400_000,
+                stale: true
+            }
+        );
+    }
+
+    #[test]
+    fn staleness_counts_exactly_the_readings_substitute_slow_mutes() {
+        let fed = Fed {
+            value: 9,
+            at_us: 1_000_000,
+        };
+        let mut s = Staleness::NEW;
+        let mut muted = 0;
+        for now_us in (0..40).map(|k| 900_000 + k * 25_000) {
+            s.note(Some(&fed), now_us);
+            if substitute_slow(Some(fed), now_us).is_none() {
+                muted += 1;
+            }
+        }
+        assert_eq!(s.muted_stale, muted);
+        assert_eq!(muted, 26);
+        assert_eq!(s.muted_unfed, 0);
+        assert_eq!(s.age_max_us, 875_000);
+    }
+
+    #[test]
+    fn staleness_counts_saturate() {
+        let fed = Fed { value: 9, at_us: 0 };
+        let mut s = Staleness {
+            muted_unfed: u32::MAX,
+            muted_stale: u32::MAX,
+            age_max_us: 0,
+            stale: true,
+        };
+        assert!(!s.note(Some(&fed), HOLD_US));
+        assert!(!s.note(None::<&Fed<i32>>, HOLD_US));
+        assert_eq!((s.muted_unfed, s.muted_stale), (u32::MAX, u32::MAX));
     }
 }

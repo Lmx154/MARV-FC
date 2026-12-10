@@ -1,6 +1,9 @@
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
+use cortex_m::peripheral::scb::VectActive;
+use cortex_m::peripheral::{DWT, SCB};
 use embassy_futures::yield_now;
+use embassy_rp::pac;
 use embassy_time::{Duration, Ticker};
 use fw_core::watchdog::task;
 use fw_core::xcore::{Seqlock, TripleBuffer};
@@ -28,6 +31,105 @@ static OVER_CAP: AtomicU32 = AtomicU32::new(0);
 static WALL_LAST_US: AtomicU32 = AtomicU32::new(0);
 static WALL_MAX_US: AtomicU32 = AtomicU32::new(0);
 static OVERRUNS: AtomicU32 = AtomicU32::new(0);
+static COUNTING: AtomicBool = AtomicBool::new(false);
+static POLL_BEGAN: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
+static POLLS: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
+static BUSY: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
+static LONGEST_WINDOW: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
+static LONGEST: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
+static ISR_AT_POLL: AtomicU32 = AtomicU32::new(0);
+static ISR_AT_IDLE: AtomicU32 = AtomicU32::new(0);
+static IDLE_BEGAN: AtomicU32 = AtomicU32::new(0);
+static BETWEEN: AtomicU32 = AtomicU32::new(0);
+static LAST: [AtomicU32; 9] = [const { AtomicU32::new(0) }; 9];
+
+const THREAD: usize = 0;
+const SWI_IRQ_0: u8 = 47;
+const SWI_IRQ_1: u8 = 48;
+
+fn slot() -> Option<usize> {
+    if pac::SIO.cpuid().read() != 0 {
+        return None;
+    }
+    match SCB::vect_active() {
+        VectActive::ThreadMode => Some(THREAD),
+        VectActive::Interrupt { irqn: SWI_IRQ_0 } => Some(1),
+        VectActive::Interrupt { irqn: SWI_IRQ_1 } => Some(2),
+        _ => None,
+    }
+}
+
+fn isr_busy() -> u32 {
+    BUSY[1].load(Ordering::Relaxed).wrapping_add(BUSY[2].load(Ordering::Relaxed))
+}
+
+fn add(counter: &AtomicU32, cycles: u32) {
+    counter.store(counter.load(Ordering::Relaxed).wrapping_add(cycles), Ordering::Relaxed);
+}
+
+#[unsafe(no_mangle)]
+fn _embassy_trace_poll_start(_executor_id: u32) {
+    let Some(i) = slot() else {
+        return;
+    };
+    let now = DWT::cycle_count();
+    if i == THREAD {
+        let isr = isr_busy();
+        let between = now.wrapping_sub(IDLE_BEGAN.load(Ordering::Relaxed));
+        add(&BETWEEN, between.wrapping_sub(isr.wrapping_sub(ISR_AT_IDLE.load(Ordering::Relaxed))));
+        ISR_AT_POLL.store(isr, Ordering::Relaxed);
+    }
+    if let Some(began) = POLL_BEGAN.get(i) {
+        began.store(now, Ordering::Relaxed);
+    }
+}
+
+#[unsafe(no_mangle)]
+fn _embassy_trace_executor_idle(_executor_id: u32) {
+    let Some(i) = slot() else {
+        return;
+    };
+    let now = DWT::cycle_count();
+    let (Some(began), Some(polls), Some(busy), Some(window), Some(longest)) =
+        (POLL_BEGAN.get(i), POLLS.get(i), BUSY.get(i), LONGEST_WINDOW.get(i), LONGEST.get(i))
+    else {
+        return;
+    };
+    let mut spent = now.wrapping_sub(began.load(Ordering::Relaxed));
+    if i == THREAD {
+        let isr = isr_busy();
+        spent = spent.wrapping_sub(isr.wrapping_sub(ISR_AT_POLL.load(Ordering::Relaxed)));
+        ISR_AT_IDLE.store(isr, Ordering::Relaxed);
+        IDLE_BEGAN.store(now, Ordering::Relaxed);
+    }
+    bump(polls);
+    add(busy, spent);
+    raise(window, spent);
+    raise(longest, spent);
+}
+
+#[unsafe(no_mangle)]
+fn _embassy_trace_task_new(_executor_id: u32, _task_id: u32) {}
+
+#[unsafe(no_mangle)]
+fn _embassy_trace_task_end(_executor_id: u32, _task_id: u32) {}
+
+#[unsafe(no_mangle)]
+fn _embassy_trace_task_exec_begin(_executor_id: u32, _task_id: u32) {}
+
+#[unsafe(no_mangle)]
+fn _embassy_trace_task_exec_end(_executor_id: u32, _task_id: u32) {}
+
+#[unsafe(no_mangle)]
+fn _embassy_trace_task_ready_begin(_executor_id: u32, _task_id: u32) {}
+
+fn start_counting() {
+    // SAFETY: MARV-S-044
+    let mut p = unsafe { cortex_m::Peripherals::steal() };
+    p.DCB.enable_trace();
+    p.DWT.enable_cycle_counter();
+    COUNTING.store(DWT::has_cycle_counter() && DWT::cycle_counter_enabled(), Ordering::Relaxed);
+}
 
 pub fn core1() -> Option<Core1Link<'static>> {
     Some(Core1Link::new(STATE.take_writer()?, PLAN.take_reader()?, &PLAN_SEQ, &STATS))
@@ -69,6 +171,7 @@ pub async fn solver() -> ! {
 }
 
 async fn run() -> ! {
+    start_counting();
     let Some(mut writer) = PLAN.take_writer() else {
         defmt::warn!("[WARN] LAB0: the plan buffer's writer was taken already: no plans");
         loop {
@@ -138,5 +241,54 @@ pub fn stat() {
         STATS.fresh(),
         STATS.refused(),
         STATS.fallbacks()
+    );
+    cpu_stat();
+}
+
+fn delta(i: usize, now: u32) -> u32 {
+    let Some(last) = LAST.get(i) else {
+        return 0;
+    };
+    now.wrapping_sub(last.swap(now, Ordering::Relaxed))
+}
+
+fn cpu_stat() {
+    let mhz = (embassy_rp::clocks::clk_sys_freq() / 1_000_000).max(1);
+    let window = delta(0, DWT::cycle_count()).max(1);
+    let idle = delta(1, BETWEEN.load(Ordering::Relaxed));
+    let busy = [0, 1, 2].map(|i| delta(2 + i, BUSY.get(i).map_or(0, |b| b.load(Ordering::Relaxed))));
+    let polls = [0, 1, 2].map(|i| delta(5 + i, POLLS.get(i).map_or(0, |p| p.load(Ordering::Relaxed))));
+    let longest = [0, 1, 2].map(|i| {
+        (
+            LONGEST_WINDOW.get(i).map_or(0, |l| l.swap(0, Ordering::Relaxed)),
+            LONGEST.get(i).map_or(0, |l| l.load(Ordering::Relaxed)),
+        )
+    });
+    let permille = |part: u32| u32::try_from(u64::from(part) * 1000 / u64::from(window)).unwrap_or(u32::MAX);
+    let [thread, rc, wdg] = busy;
+    let [thread_n, rc_n, wdg_n] = polls;
+    let [(thread_w, thread_l), (rc_w, rc_l), (wdg_w, wdg_l)] = longest;
+    defmt::info!(
+        "[STAT] LAB0 CPU: cycle counter {=bool}, clk_sys {=u32} MHz, window {=u32} us; core 0 thread-mode executor busy {=u32} us ({=u32} permille) in {=u32} polls, longest poll {=u32} cycles this window, {=u32} since boot; idle between polls {=u32} us ({=u32} permille); SWI_IRQ_0 executor busy {=u32} us ({=u32} permille) in {=u32} polls, longest {=u32} cycles this window, {=u32} since boot; SWI_IRQ_1 executor busy {=u32} us ({=u32} permille) in {=u32} polls, longest {=u32} cycles this window, {=u32} since boot",
+        COUNTING.load(Ordering::Relaxed),
+        mhz,
+        window / mhz,
+        thread / mhz,
+        permille(thread),
+        thread_n,
+        thread_w,
+        thread_l,
+        idle / mhz,
+        permille(idle),
+        rc / mhz,
+        permille(rc),
+        rc_n,
+        rc_w,
+        rc_l,
+        wdg / mhz,
+        permille(wdg),
+        wdg_n,
+        wdg_w,
+        wdg_l
     );
 }

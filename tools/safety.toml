@@ -117,3 +117,6 @@ claim = "The pointer is the bound buffer's first byte, with N bytes behind it, a
 
 [MARV-S-043]
 claim = "The slot is owned by this reader, because slots change owner only through the swap of the middle word and the reader handle is unique; the writer never writes it while the reader holds it, and the reader's read follows its own swap, which acquires everything the writer stored before its releasing swap; the pointer is valid and aligned."
+
+[MARV-S-044]
+claim = "Only the trace-enable bit of this core's DEMCR and the cycle-counter enable of its DWT are set, by core 0's lab solver task, once; nothing else in this image owns the DCB or the DWT, and setting them changes no other register."

@@ -191,8 +191,9 @@ ctl-lmpc = ["lab-ctl"]
 # gate of crates/fw-flight/src/lab/link.rs counting fresh, refused and fallen-back plans) fed by the core-0 lab link
 # (src/lab_link.rs): core 1 writes a LabState seqlock every 8 steps and reads the plans of a triple buffer, never waiting on
 # core 0; core 0 solves a synthetic 5 ms load in slices of at most 200 us at 50 Hz and prints [STAT] LAB0 (tools/lab0-timing.py
-# judges it). Build it with hil (--features hil,ctl-plantest).
-ctl-plantest = ["lab-ctl"]
+# judges it) and [STAT] LAB0 CPU (core 0's executor busy and idle from embassy-executor's trace hooks and the DWT cycle counter).
+# Build it with hil (--features hil,ctl-plantest).
+ctl-plantest = ["lab-ctl", "embassy-executor/trace"]
 # lab-core0-stall: the HIL fault check of the lab link: once, 10 s after an arm, core 0's synthetic solver holds core 0's
 # thread-mode executor 100 ms without a yield, so the plans age past 2 solve periods, PlanEcho falls back (counted) and resumes
 # after 3 fresh plans. HIL only (--features hil,ctl-plantest,lab-core0-stall); never for flight.

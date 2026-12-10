@@ -779,7 +779,7 @@ async fn read<A: DeviceAdapter>(
                 status.max_gap_us = status.max_gap_us.max(t_us.saturating_sub(last));
             }
             status.last_sample_us = Some(t_us);
-            let sample = Sample {
+            #[cfg(feature = "hil")] let Some(reading) = reading else { status.samples = status.samples.wrapping_add(1); return Event::Good; }; let sample = Sample {
                 reading,
                 t_us,
                 seq: *seq,

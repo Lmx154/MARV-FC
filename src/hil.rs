@@ -15,7 +15,7 @@ use embassy_usb::Builder;
 use embedded_io_async::{Read, Write};
 use fw_core::health::ErrorKind;
 use fw_core::hil::{
-    Batt, Deframer, Fed, MAX_FRAME, Mag, Message, Motors, REPLY_SILENT, Rc, Sense, encode, substitute_imu,
+    Batt, Deframer, Fed, MAX_FRAME, Mag, Message, Motors, REPLY_SILENT, Rc, Sense, Staleness, encode, substitute_imu,
     substitute_slow,
 };
 use fw_core::sample::{BaroReading, GnssReading, MagExpected};
@@ -34,6 +34,17 @@ const MOTOR_GPIOS: [usize; 4] = [36, 37, 38, 39];
 const CAPTURE_MAX_US: u64 = 20_000;
 const TX_PERIOD_US: u64 = 500;
 const READ_ATTEMPTS: u32 = 8;
+const SUB_BARO: usize = 0;
+const SUB_MAG: usize = 1;
+const SUB_GNSS: usize = 2;
+const SUB_BATT: usize = 3;
+const SUB_NAMES: [&str; 4] = ["baro", "mag", "GNSS", "battery"];
+const SUB_TEXTS: [&str; 4] = [
+    "HIL: baro muted (fed data stale)",
+    "HIL: mag muted (fed data stale)",
+    "HIL: GNSS muted (fed data stale)",
+    "HIL: battery muted (fed data stale)",
+];
 
 #[derive(Clone, Copy)]
 struct Out {
@@ -76,6 +87,7 @@ static SLOW: Mutex<CriticalSectionRawMutex, Cell<Slow>> = Mutex::new(Cell::new(S
     gnss: None,
     batt: None,
 }));
+static STALE: Mutex<CriticalSectionRawMutex, Cell<[Staleness; 4]>> = Mutex::new(Cell::new([Staleness::NEW; 4]));
 static ECHO: Mutex<CriticalSectionRawMutex, Cell<Option<(u16, u64)>>> = Mutex::new(Cell::new(None));
 static RC_FED: AtomicBool = AtomicBool::new(false);
 static RESET_TAKEN: AtomicBool = AtomicBool::new(false);
@@ -145,46 +157,58 @@ impl ImuFeed {
     }
 }
 
-pub fn slow(reading: Reading, now_us: u64) -> Reading {
-    let s = SLOW.lock(Cell::get);
-    match reading {
-        Reading::Baro(r) => Reading::Baro(substitute_slow(r, s.baro, now_us)),
-        Reading::Mag { reading, raw_ut } => {
-            let fed = s.mag.map(|f| Fed {
-                value: (f.value.reading, f.value.reading.field_ut),
-                at_us: f.at_us,
-            });
-            let (reading, raw_ut) = substitute_slow((reading, raw_ut), fed, now_us);
-            Reading::Mag { reading, raw_ut }
-        }
-        Reading::Batt {
-            voltage_v,
-            current_a,
-        } => {
-            let b = substitute_slow(
-                Batt {
-                    voltage_v,
-                    current_a,
-                },
-                s.batt,
-                now_us,
-            );
-            Reading::Batt {
-                voltage_v: b.voltage_v,
-                current_a: b.current_a,
-            }
-        }
-        Reading::Gnss(g) => Reading::Gnss(substitute_slow(g, s.gnss, now_us)),
-        Reading::Imu { .. } => reading,
+fn note<T>(sensor: usize, fed: Option<&Fed<T>>, now_us: u64) {
+    let entered = STALE.lock(|c| {
+        let mut all = c.get();
+        let entered = all.get_mut(sensor).is_some_and(|s| s.note(fed, now_us));
+        c.set(all);
+        entered
+    });
+    if entered {
+        let (Some(&name), Some(&text)) = (SUB_NAMES.get(sensor), SUB_TEXTS.get(sensor)) else {
+            return;
+        };
+        defmt::warn!(
+            "[WARN] HIL: {=str} muted from {=u64} us: the fed reading is older than {=u64} us, the real one is not used",
+            name,
+            now_us,
+            fw_core::hil::HOLD_US
+        );
+        crate::text(MavSeverity::MAV_SEVERITY_WARNING, text);
     }
 }
 
-pub fn mag_expected(real: Option<MagExpected>) -> Option<MagExpected> {
-    let fed = SLOW.lock(Cell::get).mag.map(|f| Fed {
-        value: f.value.expected,
-        at_us: f.at_us,
-    });
-    substitute_slow(real, fed, crate::now_us())
+pub fn slow(reading: Reading, now_us: u64) -> Option<Reading> {
+    let s = SLOW.lock(Cell::get);
+    match reading {
+        Reading::Baro(_) => {
+            note(SUB_BARO, s.baro.as_ref(), now_us);
+            substitute_slow(s.baro, now_us).map(Reading::Baro)
+        }
+        Reading::Mag { .. } => {
+            note(SUB_MAG, s.mag.as_ref(), now_us);
+            substitute_slow(s.mag, now_us).map(|m| Reading::Mag {
+                reading: m.reading,
+                raw_ut: m.reading.field_ut,
+            })
+        }
+        Reading::Batt { .. } => {
+            note(SUB_BATT, s.batt.as_ref(), now_us);
+            substitute_slow(s.batt, now_us).map(|b| Reading::Batt {
+                voltage_v: b.voltage_v,
+                current_a: b.current_a,
+            })
+        }
+        Reading::Gnss(_) => {
+            note(SUB_GNSS, s.gnss.as_ref(), now_us);
+            substitute_slow(s.gnss, now_us).map(Reading::Gnss)
+        }
+        Reading::Imu { .. } => Some(reading),
+    }
+}
+
+pub fn mag_expected(t_us: u64) -> Option<MagExpected> {
+    substitute_slow(SLOW.lock(Cell::get).mag, t_us).and_then(|m| m.expected)
 }
 
 pub fn rc_fed() -> bool {
@@ -248,6 +272,27 @@ pub fn stat() {
         s.gnss.is_some(),
         s.batt.is_some(),
         rc_fed()
+    );
+    let [baro, mag, gnss, batt] = STALE.lock(Cell::get);
+    defmt::info!(
+        "[STAT] HILSUB: readings muted, never fed: baro {=u32}, mag {=u32}, GNSS {=u32}, battery {=u32}; stale (older than {=u64} us): baro {=u32}, mag {=u32}, GNSS {=u32}, battery {=u32}; longest fed age baro {=u64} us, mag {=u64} us, GNSS {=u64} us, battery {=u64} us; stale now baro {=bool}, mag {=bool}, GNSS {=bool}, battery {=bool}",
+        baro.muted_unfed,
+        mag.muted_unfed,
+        gnss.muted_unfed,
+        batt.muted_unfed,
+        fw_core::hil::HOLD_US,
+        baro.muted_stale,
+        mag.muted_stale,
+        gnss.muted_stale,
+        batt.muted_stale,
+        baro.age_max_us,
+        mag.age_max_us,
+        gnss.age_max_us,
+        batt.age_max_us,
+        baro.stale,
+        mag.stale,
+        gnss.stale,
+        batt.stale
     );
 }
 

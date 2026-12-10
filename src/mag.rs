@@ -278,7 +278,7 @@ impl DeviceAdapter for Bmm350Adapter {
                 #[cfg(not(feature = "hil"))]
                 expected: self.expected,
                 #[cfg(feature = "hil")]
-                expected: crate::hil::mag_expected(self.expected),
+                expected: crate::hil::mag_expected(sample.t_us),
                 ..r.sample(sample.t_us, sample.seq)
             });
         }
