@@ -242,6 +242,7 @@ if [ -z "$selector" ] || [ "$selector" = fast ]; then
     python3 tools/comments.py || fail "comments"
     python3 tools/units.py || fail "comments: units"
     python3 tools/locked.py || fail "comments: locked"
+    python3 -I tools/empc-gen.py --check || fail "comments: empc table"
     echo "== step 2: host-clippy"
     cargo host-clippy -p fw-core -p fw-flight -p fw-settings -- -D warnings || fail "host-clippy"
     cargo host-clippy -p fw-flight --features lab -- -D warnings || fail "host-clippy lab"
