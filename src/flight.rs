@@ -84,27 +84,44 @@ compile_error!("lab estimators are HIL only: build a lab est-* feature with hil"
     all(feature = "ctl-lqr", feature = "ctl-aindi"),
     all(feature = "ctl-lqr", feature = "ctl-geol1"),
     all(feature = "ctl-lqr", feature = "ctl-stsmc"),
+    all(feature = "ctl-lqr", feature = "ctl-empc"),
+    all(feature = "ctl-lqr", feature = "ctl-lmpc"),
     all(feature = "ctl-lqi", feature = "ctl-so3"),
     all(feature = "ctl-lqi", feature = "ctl-ladrc"),
     all(feature = "ctl-lqi", feature = "ctl-indi"),
     all(feature = "ctl-lqi", feature = "ctl-aindi"),
     all(feature = "ctl-lqi", feature = "ctl-geol1"),
     all(feature = "ctl-lqi", feature = "ctl-stsmc"),
+    all(feature = "ctl-lqi", feature = "ctl-empc"),
+    all(feature = "ctl-lqi", feature = "ctl-lmpc"),
     all(feature = "ctl-so3", feature = "ctl-ladrc"),
     all(feature = "ctl-so3", feature = "ctl-indi"),
     all(feature = "ctl-so3", feature = "ctl-aindi"),
     all(feature = "ctl-so3", feature = "ctl-geol1"),
     all(feature = "ctl-so3", feature = "ctl-stsmc"),
+    all(feature = "ctl-so3", feature = "ctl-empc"),
+    all(feature = "ctl-so3", feature = "ctl-lmpc"),
     all(feature = "ctl-ladrc", feature = "ctl-indi"),
     all(feature = "ctl-ladrc", feature = "ctl-aindi"),
     all(feature = "ctl-ladrc", feature = "ctl-geol1"),
     all(feature = "ctl-ladrc", feature = "ctl-stsmc"),
+    all(feature = "ctl-ladrc", feature = "ctl-empc"),
+    all(feature = "ctl-ladrc", feature = "ctl-lmpc"),
     all(feature = "ctl-indi", feature = "ctl-aindi"),
     all(feature = "ctl-indi", feature = "ctl-geol1"),
     all(feature = "ctl-indi", feature = "ctl-stsmc"),
+    all(feature = "ctl-indi", feature = "ctl-empc"),
+    all(feature = "ctl-indi", feature = "ctl-lmpc"),
     all(feature = "ctl-aindi", feature = "ctl-geol1"),
     all(feature = "ctl-aindi", feature = "ctl-stsmc"),
-    all(feature = "ctl-geol1", feature = "ctl-stsmc")
+    all(feature = "ctl-aindi", feature = "ctl-empc"),
+    all(feature = "ctl-aindi", feature = "ctl-lmpc"),
+    all(feature = "ctl-geol1", feature = "ctl-stsmc"),
+    all(feature = "ctl-geol1", feature = "ctl-empc"),
+    all(feature = "ctl-geol1", feature = "ctl-lmpc"),
+    all(feature = "ctl-stsmc", feature = "ctl-empc"),
+    all(feature = "ctl-stsmc", feature = "ctl-lmpc"),
+    all(feature = "ctl-empc", feature = "ctl-lmpc")
 ))]
 compile_error!("the ctl-* features are exclusive: one controller per image");
 
@@ -164,6 +181,10 @@ pub type BoardLaw = fw_flight::lab::adaptive_indi::AdaptiveIndi;
 pub type BoardLaw = fw_flight::lab::geo_l1::GeoL1;
 #[cfg(feature = "ctl-stsmc")]
 pub type BoardLaw = fw_flight::lab::stsmc::Stsmc;
+#[cfg(feature = "ctl-empc")]
+pub type BoardLaw = fw_flight::lab::empc::Empc;
+#[cfg(feature = "ctl-lmpc")]
+pub type BoardLaw = fw_flight::lab::lmpc::Lmpc;
 
 #[cfg(not(feature = "lab-ctl"))]
 pub const CONTROLLER_NAME: &str = "CascadedPid";
@@ -183,6 +204,10 @@ pub const CONTROLLER_NAME: &str = "AINDI";
 pub const CONTROLLER_NAME: &str = "GEOL1";
 #[cfg(feature = "ctl-stsmc")]
 pub const CONTROLLER_NAME: &str = "STSMC";
+#[cfg(feature = "ctl-empc")]
+pub const CONTROLLER_NAME: &str = "EMPC";
+#[cfg(feature = "ctl-lmpc")]
+pub const CONTROLLER_NAME: &str = "LMPC";
 
 #[cfg(feature = "lab-ctl")]
 static CTL_FALLBACKS: AtomicU32 = AtomicU32::new(0);
@@ -204,6 +229,12 @@ static CTL_GAIN_RATIO: [AtomicU32; 3] = [AtomicU32::new(0), AtomicU32::new(0), A
 
 #[cfg(feature = "ctl-aindi")]
 static CTL_ADAPT_STEPS: [AtomicU32; 3] = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
+
+#[cfg(feature = "ctl-lmpc")]
+static CTL_UNCONVERGED: [AtomicU32; 3] = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
+
+#[cfg(feature = "ctl-lmpc")]
+static CTL_RESIDUAL: [AtomicU32; 3] = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
 
 #[cfg(feature = "lab-ctl")]
 pub struct LabController(CtlContract<BoardLaw>);
@@ -228,6 +259,16 @@ impl Controller for LabController {
             }
             for (slot, steps) in CTL_ADAPT_STEPS.iter().zip(law.adapt_steps()) {
                 slot.store(steps, Ordering::Relaxed);
+            }
+        }
+        #[cfg(feature = "ctl-lmpc")]
+        {
+            let law = self.0.law();
+            for (slot, count) in CTL_UNCONVERGED.iter().zip(law.unconverged()) {
+                slot.store(count, Ordering::Relaxed);
+            }
+            for (slot, residual) in CTL_RESIDUAL.iter().zip(law.residual_nm()) {
+                slot.store(residual.to_bits(), Ordering::Relaxed);
             }
         }
         out
@@ -552,7 +593,7 @@ pub fn stat() {
     #[cfg(feature = "lab-ctl")]
     {
         let fallbacks = CTL_FALLBACKS.load(Ordering::Relaxed);
-        #[cfg(not(any(feature = "ctl-indi", feature = "ctl-aindi")))]
+        #[cfg(not(any(feature = "ctl-indi", feature = "ctl-aindi", feature = "ctl-lmpc")))]
         defmt::info!(
             "[STAT] CTL: {=str} (controls lab) in its contract around CascadedPid: fallbacks to the PID torque {=u32}",
             CONTROLLER_NAME,
@@ -581,6 +622,18 @@ pub fn stat() {
             CTL_ADAPT_STEPS[0].load(Ordering::Relaxed),
             CTL_ADAPT_STEPS[1].load(Ordering::Relaxed),
             CTL_ADAPT_STEPS[2].load(Ordering::Relaxed)
+        );
+        #[cfg(feature = "ctl-lmpc")]
+        defmt::info!(
+            "[STAT] CTL: {=str} (controls lab) in its contract around CascadedPid: fallbacks to the PID torque {=u32}; unconverged solves (x, y, z) {=u32}, {=u32}, {=u32}; last residual (x, y, z) {=f32}, {=f32}, {=f32} N m",
+            CONTROLLER_NAME,
+            fallbacks,
+            CTL_UNCONVERGED[0].load(Ordering::Relaxed),
+            CTL_UNCONVERGED[1].load(Ordering::Relaxed),
+            CTL_UNCONVERGED[2].load(Ordering::Relaxed),
+            f32::from_bits(CTL_RESIDUAL[0].load(Ordering::Relaxed)),
+            f32::from_bits(CTL_RESIDUAL[1].load(Ordering::Relaxed)),
+            f32::from_bits(CTL_RESIDUAL[2].load(Ordering::Relaxed))
         );
         if fallbacks != CTL_FALLBACKS_SEEN.swap(fallbacks, Ordering::Relaxed) {
             defmt::warn!("[WARN] {=str} torque refused by its contract: the PID torque flies until the next reset", CONTROLLER_NAME);

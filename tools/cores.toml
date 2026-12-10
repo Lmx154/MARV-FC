@@ -150,3 +150,11 @@ lab = true
 [ctl.stsmc]
 data_roots = []
 lab = true
+
+[ctl.empc]
+data_roots = []
+lab = true
+
+[ctl.lmpc]
+data_roots = []
+lab = true
