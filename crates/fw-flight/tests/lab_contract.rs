@@ -377,3 +377,21 @@ fn contract_refuses_each_unsound_field_and_passes_the_rest() {
         assert_eq!(refused, 0, "{what}");
     }
 }
+
+#[test]
+fn contract_never_passes_an_unsound_ukf2_output_as_valid() {
+    use fw_flight::lab::Ukf2;
+    for name in SCENARIOS {
+        let mut raw = Ukf2::new(&Tuning::DEFAULT);
+        let mut wrapped = Contract::new(Ukf2::new(&Tuning::DEFAULT));
+        let o = run(name, &mut raw, &mut wrapped);
+        assert_eq!(o.raw_unsound_valid, 0, "{name}: UKF2 gave an unsound NavState as valid");
+        assert!(o.refused as usize >= o.raw_unsound_valid, "{name}");
+        assert!(o.valid_steps > 0, "{name}: UKF2 never valid, the scenario tests nothing");
+        assert!(raw.tilt_aligned() && raw.vertical_initialised(), "{name}: UKF2 did not realign on the clean tail");
+        let mut replay = Ukf2::new(&Tuning::DEFAULT);
+        let last = scenario(name).iter().map(|i| replay.update(&sensors(i))).last();
+        assert!(last.is_some_and(|n| n.valid.position_d && n.valid.velocity_d), "{name}: UKF2 vertical not valid after the clean tail: {last:?}");
+        println!("{name}: {} valid steps, {} refused, {:?}", o.valid_steps, o.refused, raw.stats());
+    }
+}
