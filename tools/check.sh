@@ -43,10 +43,16 @@ Every gate that needs no hardware, stopping at the first failing step:
                   this one, the simulator suite was not run` and goes on, and the last line says the suite was SKIPPED.
                   To refresh the table, from the MARV-sim root run the two commands above and write the suite's stdout to
                   tools/sim-table.txt; the table is the owner's to change, like a budget
-  9. hil          full run only, last: cargo clippy --release --bin marv-v2-firmware --features hil -- -D warnings; then
+  9. hil          full run only: cargo clippy --release --bin marv-v2-firmware --features hil -- -D warnings; then
                   cargo build --release --features hil and tools/gates.sh on that ELF with the feature hil, which makes
                   tools/arch.sh give tools/check-ram-code.py --hil (tools/cores.toml [hil]: no DShot driver, no PIO2_IRQ_0 on
-                  core 1, a HIL symbol present); the release ELF is built again without features after it
+                  core 1, a HIL symbol present)
+ 10. est          full run only, last: for each of est-mahony and hil,est-mahony (the estimator variant Mahony, alone and in
+                  the HIL build), cargo clippy --release --bin marv-v2-firmware --features <it> -- -D warnings, cargo build
+                  --release --features <it> and tools/gates.sh on that ELF with <it>: check-ram-code.py, place.py --check and
+                  mem-ledger.py get --est mahony (tools/cores.toml [est.mahony] data roots), mem-ledger.py checks
+                  tools/mem-budget.toml for est-mahony (no budget with hil), no panic ratchet; the release ELF is built again
+                  without features after it. No negative control of the est-* exclusivity: est-mahony is the only est-* feature
 fast: only steps 0 to 3 and 5 (no test, no ELF, no gate), not with --negative, and its last line says so.
 res: only steps 6 and 7, step 7 tools/res.sh (stack fit, SRAM budget); arch: only steps 5 to 7, step 7 tools/arch.sh
 (check-ram-code with its timer-queue, interrupt-ownership, logging, critical-section and panic-path checks, place --check, the S4
@@ -483,6 +489,12 @@ if [ -z "$selector" ]; then
     dirty=1
     build hil || fail "hil: build"
     tools/gates.sh "$elf" "$work/check-hil.log" hil || fail "hil: gates"
+    echo "== step 10: est"
+    for features in est-mahony hil,est-mahony; do
+        cargo clippy --release --bin "$bin" --features "$features" -- -D warnings || fail "est $features: firmware-clippy"
+        build "$features" || fail "est $features: build"
+        tools/gates.sh "$elf" "$work/check-est-$features.log" "$features" || fail "est $features: gates"
+    done
 fi
 restore_default || fail "restore build"
 if [ -z "$selector" ] && [ "$sim_ran" -eq 0 ]; then

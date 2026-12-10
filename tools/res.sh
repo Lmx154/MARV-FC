@@ -11,9 +11,16 @@ if [ "$gates" -ne 0 ]; then
     echo "stack-chain: exit $gates, 0 required: not flashed" | tee -a "$log"
     exit 3
 fi
-budget=()
-[ -z "$features" ] && budget=(--budget tools/mem-budget.toml)
-python3 tools/mem-ledger.py "$elf" "${budget[@]}" | tee -a "$log"
+est=()
+budget=(--budget tools/mem-budget.toml)
+for f in ${features//,/ }; do
+    if [[ "$f" == est-* ]]; then
+        est+=(--est "${f#est-}")
+    else
+        budget=()
+    fi
+done
+python3 tools/mem-ledger.py "$elf" "${budget[@]}" "${est[@]}" | tee -a "$log"
 ledger=${PIPESTATUS[0]}
 if [ "$ledger" -ne 0 ]; then
     echo "mem-ledger: exit $ledger, 0 required: not flashed" | tee -a "$log"

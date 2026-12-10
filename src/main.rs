@@ -207,7 +207,7 @@ fn core1_main(
     esc_parts: esc::Parts,
     esc_test: fw_core::xcore::TripleReader<'static, fw_core::esc::TestCmd>,
     flight_rc: Option<fw_core::xcore::TripleReader<'static, fw_core::rc::RcSample>>,
-    steer: Option<&'static mut crate::flight::BoardMix>,
+    steer: Option<&'static mut crate::flight::BoardEst>,
 ) -> ! {
     let table = CORE1_VECTOR_TABLE.0.get() as u32;
     // SAFETY: MARV-S-015
@@ -324,6 +324,7 @@ pub fn push_gps_raw_int(now_us: u64, out: &mut Outgoing<'_>) -> bool {
     gnss::raw_int(&sample.reading, sample.t_us).is_some_and(|message| out.push(&message).is_ok())
 }
 
+#[inline(never)]
 pub fn push_home_position(out: &mut Outgoing<'_>) -> bool {
     let Some((home, origin)) = station::home() else {
         return false;
@@ -782,6 +783,7 @@ async fn link_loop(
             continue;
         }
         LINK_STATE.store(LINK_RUN, Ordering::Relaxed);
+        flight::announce_identity();
         let end = match drive(&mut node, &mut rx, &mut tx, &mut params, &mut board).await {
             Ok(()) => {
                 board.raw = false;
@@ -938,6 +940,7 @@ async fn supervise() -> ! {
                     MavSeverity::MAV_SEVERITY_INFO,
                     format_args!("{}, reset: {}", TEXT_UP, watchdog::cause()),
                 );
+                flight::announce_identity();
             }
         }
         if answering && age > PONG_STALE {
@@ -1157,9 +1160,7 @@ async fn main(spawner: Spawner) {
     let esc_test = esc::test_reader();
     actions::init_motor_test();
     let flight_rc = rc::FLIGHT_RC.take_reader();
-    let steer_core = flight::steer_core();
-    let vert = flight::vert();
-    let steer = flight::steer(steer_core, vert);
+    let steer = flight::board_est();
     unsafe extern "C" {
         static __vector_table: u32;
         static __vector_table_end: u32;

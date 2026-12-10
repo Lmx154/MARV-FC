@@ -62,3 +62,12 @@ task = "rc::__task_task"
 [core0.executor.monitor]
 irq = "SWI_IRQ_1"
 task = "watchdog::__monitor_task"
+
+[est]
+default = "eskf3"
+
+[est.eskf3]
+data_roots = ["STEER_CORE", "VERT", "STEER"]
+
+[est.mahony]
+data_roots = ["MAHONY"]

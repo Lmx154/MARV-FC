@@ -3,7 +3,7 @@
 `core1_main` starts, the flight core makes no XIP access. Checked from core 1's entry, embassy-rp's `core1_startup`
 (it runs `spawn_core1`'s closure, which calls `core1_main`), so the code before `core1_main` is held to it too.
 
-Usage: tools/check-ram-code.py <elf> [--by-archive [--map <map>]] [--entry-task REGEX] [--cores FILE] [--hil] [--panic-ratchet]
+Usage: tools/check-ram-code.py <elf> [--by-archive [--map <map>]] [--entry-task REGEX] [--cores FILE] [--hil] [--est NAME] [--panic-ratchet]
 
 A static may-reach closure over the linked Thumb ELF, from the flight core's roots:
   roots      tools/cores.toml [core1]: `entry` (core1_startup), each of `interrupts`, and each of `optional` (the park
@@ -19,6 +19,9 @@ The same check, with no terminals, over two more closures:
              so nothing it reaches may be in the window, a panic included ("FAIL: XIP-off closure").
   data roots from the statics core 0 hands to core 1 by pointer (DATA_ROOTS, shared with
              tools/mem-ledger.py): they and what their contents reach must not be in the window.
+             They are the estimator variant's: tools/cores.toml [est.<NAME>] data_roots, NAME from --est (the build's
+             feature est-<NAME>; tools/mem-ledger.py and tools/place.py --check take it too) or [est] default; a data root
+             of another variant present in the ELF fails as well (a wrong --est).
 --hil applies tools/cores.toml [hil] (the build of the feature hil has no DShot driver: PIO2_IRQ_0 is no core 1 interrupt and
 the DShot critical-section callers are gone, so a vector for PIO2_IRQ_0 fails the ownership check) and fails on any symbol
 matching [hil] forbidden_symbols, or on no symbol of [hil] code_symbol; without --hil a symbol of code_symbol fails.
@@ -52,6 +55,7 @@ CORES_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cores.tom
 if __name__ == "__main__" and "--cores" in sys.argv[1:-1]:
     CORES_PATH = sys.argv[sys.argv.index("--cores") + 1]
 HIL = __name__ == "__main__" and "--hil" in sys.argv[1:]
+EST_ARG = sys.argv[sys.argv.index("--est") + 1] if "--est" in sys.argv[1:-1] else None
 CORES_SHOWN = os.path.relpath(CORES_PATH, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if CORES_SHOWN.startswith(".."):
     CORES_SHOWN = os.path.abspath(CORES_PATH)
@@ -112,6 +116,20 @@ try:
         CORES["core1"]["interrupts"] = [n for n in CORES["core1"]["interrupts"] if n not in _hil["remove_interrupts"]]
         CORES["core1"]["critical_section_callers"] = [
             p for p in CORES["core1"]["critical_section_callers"] if p not in _hil["remove_critical_section_callers"]]
+    _est = CORES["est"]
+    if not isinstance(_est, dict):
+        raise TypeError("[est] must be a table")
+    _typed(_est, "est", "default", "str")
+    EST_VARIANTS = {_n: _v for _n, _v in _est.items() if isinstance(_v, dict)}
+    for _n, _v in EST_VARIANTS.items():
+        _typed(_v, f"est.{_n}", "data_roots", "strs")
+        if not _v["data_roots"]:
+            raise TypeError(f"[est.{_n}] data_roots is empty")
+    if _est["default"] not in EST_VARIANTS:
+        raise TypeError(f"[est] default {_est['default']!r} has no [est.{_est['default']}] table")
+    EST = EST_ARG or _est["default"]
+    if EST not in EST_VARIANTS:
+        raise TypeError(f"--est {EST!r}: no [est.{EST}] table (variants: {', '.join(sorted(EST_VARIANTS))})")
     PANIC_HANDLERS = [re.compile(p) for p in _pt["handlers"]]
     PANIC_ENTRIES = {re.compile(k): v for k, v in _pt["callers"].items()}
     ROOTS = ([(CORES["core1"]["entry"], True)] + [("^" + re.escape(n) + "$", True) for n in CORES["core1"]["interrupts"]]
@@ -129,8 +147,20 @@ except (OSError, KeyError, TypeError, re.error, tomllib.TOMLDecodeError) as _e:
 
 # The data roots: the statics core 0 builds and hands to core 1 by pointer at run time (src/flight.rs), which
 # no static edge reaches; demangled `flight::<name>`, each must match exactly once. tools/mem-ledger.py uses this list.
-DATA_ROOTS = ["STEER_CORE", "VERT", "STEER"]
-DATA_ROOT_RE = r"(?<!\w)flight::(" + "|".join(DATA_ROOTS) + r")$"
+# They are the estimator variant's (tools/cores.toml [est.<EST>]); set_est() selects another (tools/place.py --write).
+DATA_ROOTS = []
+DATA_ROOT_RE = ""
+OTHER_ROOTS = []
+
+
+def set_est(name):
+    global EST, DATA_ROOTS, DATA_ROOT_RE, OTHER_ROOTS
+    if name not in EST_VARIANTS:
+        fail(f"estimator variant {name!r}: no [est.{name}] table in {CORES_SHOWN} (variants: {', '.join(sorted(EST_VARIANTS))})")
+    EST = name
+    DATA_ROOTS = list(EST_VARIANTS[name]["data_roots"])
+    DATA_ROOT_RE = r"(?<!\w)flight::(" + "|".join(DATA_ROOTS) + r")$"
+    OTHER_ROOTS = sorted({n for v in EST_VARIANTS.values() for n in v["data_roots"]} - set(DATA_ROOTS))
 
 TERMINAL = re.compile(
     r"4core9panicking|13unwrap_failed|13expect_failed|^rust_begin_unwind$|5defmt6export|^_defmt_"
@@ -142,6 +172,9 @@ TERMINAL = re.compile(
 def fail(msg):
     print(f"check-ram-code: ERROR: {msg}", file=sys.stderr)
     sys.exit(2)
+
+
+set_est(EST)
 
 
 def tool(*args):
@@ -382,14 +415,20 @@ def xip_off_roots(elf):
 
 
 def data_roots(elf):
-    """DATA_ROOTS' objects (start addresses), each matched exactly once."""
+    """DATA_ROOTS' objects (start addresses), each matched exactly once; no data root of another variant present."""
     out = []
     for n in DATA_ROOTS:
         pat = re.compile(r"(?<!\w)flight::" + n + "$")
         hits = sorted({a for name, starts in elf.onames.items() if pat.search(name) for a in starts})
         if len(hits) != 1:
-            fail(f"data root flight::{n} matched {len(hits)} objects (exactly one wanted)")
+            fail(f"data root flight::{n} of the estimator variant {EST} ({CORES_SHOWN} [est.{EST}]) matched {len(hits)} objects "
+                 f"(exactly one wanted)")
         out += hits
+    for n in OTHER_ROOTS:
+        pat = re.compile(r"(?<!\w)flight::" + n + "$")
+        if any(pat.search(name) for name in elf.onames):
+            fail(f"data root flight::{n} of another estimator variant is in the ELF checked as the variant {EST} "
+                 f"({CORES_SHOWN} [est.{EST}]): give --est the build's est-* feature")
     return out
 
 
@@ -812,6 +851,11 @@ def main():
     ratchet = "--panic-ratchet" in args
     args = [a for a in args if a != "--panic-ratchet"]
     args = [a for a in args if a != "--hil"]
+    if "--est" in args:
+        i = args.index("--est")
+        if i + 1 >= len(args):
+            fail("--est needs a variant name")
+        del args[i : i + 2]
     archives = "--by-archive" in args
     args = [a for a in args if a != "--by-archive"]
     map_path = None
@@ -834,7 +878,7 @@ def main():
             fail("--cores needs a file")
         del args[i : i + 2]
     if len(args) != 1:
-        fail("usage: tools/check-ram-code.py <elf> [--by-archive [--map <map>]] [--entry-task REGEX] [--cores FILE] [--hil] [--panic-ratchet]")
+        fail("usage: tools/check-ram-code.py <elf> [--by-archive [--map <map>]] [--entry-task REGEX] [--cores FILE] [--hil] [--est NAME] [--panic-ratchet]")
     path = args[0]
     elf = Elf(path)
     if entry_task:
@@ -876,7 +920,7 @@ def main():
     _, dparent2, ddparent, dseen, dterms = reach(elf, calls, drefs, roots=[], droots=droots)
     dreached = [f for f in dparent2 if f not in dterms]
     print(
-        f"  data roots {len(droots)}: {', '.join(f'flight::{n} ({elf.objs[a]} B)' for n, a in zip(DATA_ROOTS, droots))}\n"
+        f"  data roots {len(droots)} (estimator variant {EST}): {', '.join(f'flight::{n} ({elf.objs[a]} B)' for n, a in zip(DATA_ROOTS, droots))}\n"
         f"  data roots reached {len(dreached)} functions ({sum(elf.funcs[f][0] for f in dreached)} B), "
         f"{len(dseen)} data objects ({sum(dseen.values())} B), {len(dterms)} panic terminals"
     )

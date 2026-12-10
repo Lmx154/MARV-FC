@@ -13,12 +13,17 @@ use fw_core::xcore::{
 };
 use fw_flight::alloc::CardAllocator;
 use fw_flight::esc::log_fields;
-use fw_flight::eskf::{Biases, Eskf, EskfError, EskfStats, NominalState, RING};
+#[cfg(not(feature = "est-mahony"))]
+use fw_flight::eskf::{Biases, Eskf, EskfError, NominalState, RING};
+use fw_flight::eskf::EskfStats;
+#[cfg(not(feature = "est-mahony"))]
 use fw_flight::eskf_out::{EskfSteer, SteerMix};
 use fw_flight::gate::MotorCommand;
 use fw_flight::gnc::{NavState, Sensors, Setpoint};
 use fw_flight::hover_ref::{Adoption, Settings as HoverSettings};
 use fw_flight::imu::{ImuSample, SampleSink};
+#[cfg(feature = "est-mahony")]
+use fw_flight::mahony::Mahony;
 use fw_flight::pid::CascadedPid;
 use fw_flight::step::{
     Flight, FlightInputs, ModeLog, RefusalText, StepOut, encode_mode, encode_nkf, encode_spn, encode_step, log_due,
@@ -26,10 +31,32 @@ use fw_flight::step::{
 use fw_flight::tuning::{GAIN_COUNT, GAIN_NAMES, Gains, Tuning};
 use static_cell::StaticCell;
 
-pub type BoardMix = SteerMix<'static, RING>;
+const _: () = assert!(
+    cfg!(feature = "est-mahony") as u8 <= 1,
+    "the est-* features are exclusive: one estimator per image"
+);
 
-pub type BoardFlight = Flight<&'static mut BoardMix, CascadedPid, CardAllocator>;
+#[cfg(not(feature = "est-mahony"))]
+pub type BoardEst = SteerMix<'static, RING>;
+#[cfg(feature = "est-mahony")]
+pub type BoardEst = Mahony;
 
+#[cfg(not(feature = "est-mahony"))]
+pub const EST_NAME: &str = "ESKF3";
+#[cfg(feature = "est-mahony")]
+pub const EST_NAME: &str = "Mahony";
+
+pub type BoardController = CascadedPid;
+
+pub const CONTROLLER_NAME: &str = "CascadedPid";
+
+pub fn identity() -> crate::device::TextLine {
+    crate::device::TextLine::new(format_args!("estimator {}, controller {}", EST_NAME, CONTROLLER_NAME))
+}
+
+pub type BoardFlight = Flight<&'static mut BoardEst, BoardController, CardAllocator>;
+
+#[cfg(not(feature = "est-mahony"))]
 const _: () = assert!(
     core::mem::size_of::<BoardFlight>() < core::mem::size_of::<Eskf>(),
     "BoardFlight holds an estimator by value: it must hold the &'static mut into STEER"
@@ -45,31 +72,52 @@ const _: () = assert!(
     "EskfSteer::new(&Tuning::DEFAULT) would refuse the compiled tuning"
 );
 
+#[cfg(not(feature = "est-mahony"))]
 static STEER_CORE: StaticCell<Result<Eskf, EskfError>> = StaticCell::new();
 
+#[cfg(not(feature = "est-mahony"))]
 #[inline(never)]
 pub fn steer_core() -> Option<&'static mut Eskf> {
     STEER_CORE.try_init_with(|| Eskf::new(&Tuning::DEFAULT))?.as_mut().ok()
 }
 
+#[cfg(not(feature = "est-mahony"))]
 static VERT: StaticCell<Result<Eskf, EskfError>> = StaticCell::new();
 
+#[cfg(not(feature = "est-mahony"))]
 #[inline(never)]
 pub fn vert() -> Option<&'static mut Eskf> {
     VERT.try_init_with(|| Eskf::with_gps_vd(&Tuning::DEFAULT))?.as_mut().ok()
 }
 
-static STEER: StaticCell<BoardMix> = StaticCell::new();
+#[cfg(not(feature = "est-mahony"))]
+static STEER: StaticCell<BoardEst> = StaticCell::new();
 
+#[cfg(not(feature = "est-mahony"))]
 #[inline(never)]
 pub fn steer(
     core: Option<&'static mut Eskf>,
     vert: Option<&'static mut Eskf>,
-) -> Option<&'static mut BoardMix> {
+) -> Option<&'static mut BoardEst> {
     let h = EskfSteer::new(core?, &Tuning::DEFAULT).ok()?;
     STEER.try_init(SteerMix::new(h, vert?))
 }
 
+#[cfg(not(feature = "est-mahony"))]
+pub fn board_est() -> Option<&'static mut BoardEst> {
+    steer(steer_core(), vert())
+}
+
+#[cfg(feature = "est-mahony")]
+static MAHONY: StaticCell<Mahony> = StaticCell::new();
+
+#[cfg(feature = "est-mahony")]
+#[inline(never)]
+pub fn board_est() -> Option<&'static mut BoardEst> {
+    MAHONY.try_init(Mahony::new(&Tuning::DEFAULT))
+}
+
+#[cfg(not(feature = "est-mahony"))]
 fn core_valid(core: &Eskf) -> u8 {
     u8::from(core.tilt_aligned()) | u8::from(core.yaw_aligned()) << 1
 }
@@ -84,6 +132,7 @@ pub struct EstStat {
 }
 
 impl EstStat {
+    #[cfg(not(feature = "est-mahony"))]
     fn of_core(core: &Eskf) -> Self {
         let NominalState { v_mps: v, p_m: p, .. } = core.nominal();
         let sig = core.sigmas();
@@ -117,6 +166,10 @@ impl EstStat {
 }
 
 #[derive(Clone, Copy, Default)]
+#[cfg_attr(
+    feature = "est-mahony",
+    expect(dead_code, reason = "the ESKF fields stay zero in a Mahony image, which has no ESKF")
+)]
 pub struct NavStat {
     pub steps: u32,
     pub mb: EstStat,
@@ -195,7 +248,19 @@ pub fn stat() {
         defmt::info!("[STAT] NAV: not read");
         return;
     };
+    #[cfg(feature = "est-mahony")]
+    defmt::info!(
+        "[STAT] NAV: steps {=u32}; steering (Mahony) valid {=u8:#x}, D {=f32} m (sigma {=f32}), vD {=f32} m/s (sigma {=f32}); no ESKF in this image",
+        s.steps,
+        s.mb.valid,
+        s.mb.d_m,
+        s.mb.sigma_d_m,
+        s.mb.vd_mps,
+        s.mb.sigma_vd_mps
+    );
+    #[cfg(not(feature = "est-mahony"))]
     let (m, e, k) = (&s.mb, &s.ek, &s.ek_stats);
+    #[cfg(not(feature = "est-mahony"))]
     defmt::info!(
         "[STAT] NAV: steps {=u32}; steering (ESKF3 output + ESKF2 vertical) valid {=u8:#x}, D {=f32} m (sigma {=f32}), vD {=f32} m/s (sigma {=f32}), ESKF2 baro fused {=u32} gated {=u32} height resets {=u32}; ESKF3 core present {=bool}, tilt aligned {=bool}, yaw aligned {=bool}, align bits {=u8:#x}, horizon D {=f32} m (sigma {=f32}), vD {=f32} m/s (sigma {=f32}), predicts {=u32}, baro fused {=u32} gated {=u32}, compass refused {=u32} fused {=u32} gated {=u32}, GPS epochs {=u32} unaccepted {=u32} before yaw {=u32} disarmed {=u32} screened {=u32} scalars fused {=u32} gated {=u32}, resets height {=u32} yaw align {=u32} yaw {=u32} GPS {=u32}, reinits {=u32}, most jobs in a step {=u32}, replaced {=u32}, dropped {=u32}",
         s.steps,
@@ -531,6 +596,12 @@ fn armed_core0() -> bool {
     crate::esc::flight_spin() || crate::settings::HANDSHAKE.armed() || crate::actions::motor_spin()
 }
 
+pub fn announce_identity() {
+    if !armed_core0() {
+        crate::text(mavlink_device::dialect::MavSeverity::MAV_SEVERITY_INFO, identity().as_str());
+    }
+}
+
 pub fn hover_poll() {
     use mavlink_device::dialect::MavSeverity;
     let Some(Some((n, a))) = HOVER_ADOPTED.try_read(4) else {
@@ -666,6 +737,7 @@ pub struct Stepper {
     step: u32,
     esc_since_us: u64,
     predicts: [u32; 2],
+    #[cfg(not(feature = "est-mahony"))]
     corrected: u32,
     stat: SeqlockWriter<'static, NavStat>,
     mode_log: ModeLog,
@@ -680,7 +752,7 @@ pub struct Stepper {
 impl Stepper {
     pub fn new(
         rc: Option<TripleReader<'static, RcSample>>,
-        steer: Option<&'static mut BoardMix>,
+        steer: Option<&'static mut BoardEst>,
         period_us: u32,
     ) -> Option<Self> {
         let flight = Flight::new(
@@ -710,6 +782,7 @@ impl Stepper {
             step: 0,
             esc_since_us: 0,
             predicts: [0; 2],
+            #[cfg(not(feature = "est-mahony"))]
             corrected: 0,
             stat: NAV_STAT.take_writer()?,
             mode_log: ModeLog::new(),
@@ -722,10 +795,30 @@ impl Stepper {
         })
     }
 
+    #[cfg(feature = "est-mahony")]
+    fn log_nav(&mut self, out: &StepOut) {
+        const NKF: usize = dflog::NKF1.length as usize + dflog::NKF2.length as usize;
+        let p0 = (out.nav.t_us / Tuning::DEFAULT.nav_predict_us) as u32;
+        if p0 != self.predicts[0] {
+            self.predicts[0] = p0;
+            if out.armed || p0.is_multiple_of(8) {
+                self.log.push_with(NKF, |b| encode_nkf(b, 0, &out.nav, [0.0; 3], [0.0; 3]));
+            }
+        }
+        if self.step.is_multiple_of(64) {
+            self.stat.write(NavStat {
+                steps: self.step,
+                mb: EstStat::of(&out.nav),
+                ..NavStat::default()
+            });
+        }
+    }
+
+    #[cfg(not(feature = "est-mahony"))]
     fn log_nav(&mut self, out: &StepOut) {
         const NKF: usize = dflog::NKF1.length as usize + dflog::NKF2.length as usize;
         let armed = out.armed;
-        let mix: &BoardMix = self.flight.estimator();
+        let mix: &BoardEst = self.flight.estimator();
         let core = mix.steer().core();
         let vert = mix.vert();
         let p0 = core.stats().predicts;

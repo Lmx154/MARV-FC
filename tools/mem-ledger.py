@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The SRAM ledger of the release ELF: every byte of the 532 480 B (0x20000000 to _stack_start) in one class.
 
-Usage: tools/mem-ledger.py <elf> [--budget tools/mem-budget.toml] [--audit]
+Usage: tools/mem-ledger.py <elf> [--budget tools/mem-budget.toml] [--audit] [--est NAME]
 
   (no option)  prints the class table; exit 0.
   --budget F   also checks it against F (tools/mem-budget.toml): exit 1 when a class exceeds its `max` or the
@@ -10,6 +10,8 @@ Usage: tools/mem-ledger.py <elf> [--budget tools/mem-budget.toml] [--audit]
                of 256 B or more with its section, size, who reaches it and its placement class.
 It also prints "closure constants in XIP": the data extents of the core-1, data-root and XIP-off closures that lie in
 the XIP window (R3': 0; tools/check-ram-code.py fails on any); with --budget a figure above 0 fails (exit 1).
+--est NAME: the build's estimator variant (feature est-<NAME>), whose data roots tools/cores.toml [est.<NAME>] names (as
+tools/check-ram-code.py --est); without it [est] default.
 Exit 2: tool error, or the classes do not add up to the SRAM.
 
 Classes (see docs/resources.md R1 to R5 for the layout):
@@ -22,7 +24,7 @@ Classes (see docs/resources.md R1 to R5 for the layout):
   ram_text gaps        alignment bytes between the symbols of .ram_text's code
   .data                the whole section: the flash-operation routines and qmi-psram's, the flight log ring, the statics with a non-zero start value
   .bss pools           the task pools, `<task>::POOL` (the futures, with the executor's task header)
-  .bss estimators      flight::STEER_CORE, VERT, STEER
+  .bss estimators      the data roots of the estimator variant (tools/cores.toml [est.<NAME>]: flight::STEER_CORE, VERT, STEER for eskf3)
   .bss core 1 stack    CORE1_STACK
   .bss settings        settings::BUFS
   .bss other           the rest of .bss
@@ -455,8 +457,13 @@ def main():
         budget = args[i + 1]
         del args[i : i + 2]
     args = [a for a in args if a != "--audit"]
+    if "--est" in args:
+        i = args.index("--est")
+        if i + 1 >= len(args):
+            fail("--est needs a variant name")
+        del args[i : i + 2]
     if len(args) != 1:
-        fail("usage: tools/mem-ledger.py <elf> [--budget FILE] [--audit]")
+        fail("usage: tools/mem-ledger.py <elf> [--budget FILE] [--audit] [--est NAME]")
     c = load(args[0])
     L, total = ledger(c)
     if do_audit:

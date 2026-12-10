@@ -108,6 +108,8 @@ impl Collector {
             self.open = open;
             if open != 0 {
                 self.start(p);
+                let line = crate::flight::identity();
+                p.push_with(dflog::MSG.length.into(), |b| dflog::encode_msg(b, now, line.as_str().as_bytes()));
             }
         }
         if self.open == 0 {

@@ -4,7 +4,7 @@
 And its constants by archive (I3, R3'): the archives whose `.rodata` stays in .ram_text; memory.x INCLUDEs that after the code.
 
 Usage: tools/place.py --write (--build <name>:<elf>[:<map>])... [--manifest <file>] [--rodata <file>]
-       tools/place.py --check <elf> [--map <map>] [--manifest <file>] [--keep <file>] [--rodata <file>]
+       tools/place.py --check <elf> [--map <map>] [--manifest <file>] [--keep <file>] [--rodata <file>] [--est NAME]
 
   --write   writes the manifest (default memory-ram-code.x, next to memory.x): the union, over the builds given, of one
             `*(.text.<section>*)` line per function of the core-1 closure (without its panic terminals) and of the
@@ -12,6 +12,8 @@ Usage: tools/place.py --write (--build <name>:<elf>[:<map>])... [--manifest <fil
             writes it). Every crate disambiguator `Cs<hash>_` is written `Cs*_`: Cargo features change the hashes, so
             one line serves every feature build. Sorted, under a header that names each build (its features) and its
             ELF's sha256. Give it the positive builds only (docs/resources.md lists them), never a negative control.
+            A build named with a feature est-<NAME> takes the data roots of tools/cores.toml [est.<NAME>], another
+            [est] default; --check takes them from --est NAME (as tools/check-ram-code.py).
   --check   exit 1 when, for this build: a closure function's input section matches no line of the manifest or of
             sram-keep.x (it would be in flash); a sram-keep.x line matches no input section (stale); the over-capture
             exceeds 2 048 B; or the manifest is not sorted and unique.
@@ -284,10 +286,15 @@ def main():
                 fail(f"{k} needs a file")
             opts[k] = args[i + 1]
             del args[i : i + 2]
+    if "--est" in args:
+        i = args.index("--est")
+        if i + 1 >= len(args):
+            fail("--est needs a variant name")
+        del args[i : i + 2]
     modes = [a for a in args if a in ("--write", "--check")]
     args = [a for a in args if a not in ("--write", "--check")]
     usage = ("usage: tools/place.py --write (--build <name>:<elf>[:<map>])... [--manifest <file>] [--rodata <file>] | "
-             "--check <elf> [--map <map>] [--manifest <file>] [--keep <file>] [--rodata <file>]")
+             "--check <elf> [--map <map>] [--manifest <file>] [--keep <file>] [--rodata <file>] [--est NAME]")
     if len(modes) != 1 or (modes[0] == "--write" and (args or not builds)) or (modes[0] == "--check" and (builds or len(args) != 1)):
         fail(usage)
     manifest = opts["--manifest"]
@@ -296,6 +303,7 @@ def main():
         union, per, forms = set(), [], {}
         runion, rper = set(), []
         for name, path, map_path in builds:
+            crc.set_est(next((f[len("est-"):] for f in name.split(",") if f.startswith("est-")), crc.CORES["est"]["default"]))
             elf, core1, xoff, drefs, seen = closures(path)
             pats, st, ins = manifest_lines(elf, core1 | xoff, map_path)
             sha = hashlib.sha256(open(path, "rb").read()).hexdigest()

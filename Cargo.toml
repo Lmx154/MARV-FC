@@ -124,6 +124,11 @@ hil = ["fw-core/hil"]
 # PIO2_IRQ_0 (a static check, never flashed, never in the place.py union).
 hil-motor-negative = ["hil"]
 
+# The estimator the flight core flies (src/flight.rs): without an est-* feature ESKF3 (ESKF2 vertical), the default image;
+# est-mahony flies the Mahony attitude filter alone, so only Angle is covered (Altitude and Position fall back to Angle).
+# At most one est-* feature per build.
+est-mahony = []
+
 [profile.release]
 debug = true
 

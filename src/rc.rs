@@ -290,6 +290,7 @@ struct RcHooks {
     arm_on: bool,
     marks: MarkTracker,
     gcs_seen: SendersSeen,
+    gcs_hb_us: Option<u64>,
 }
 
 impl Hooks for RcHooks {
@@ -451,6 +452,14 @@ impl Hooks for RcHooks {
                 mavlink_device::dialect::MavSeverity::MAV_SEVERITY_INFO,
                 format_args!("GCS HB {},{}", sys, comp),
             );
+        }
+        if let Some(t) = stats.last_gcs_heartbeat_us
+            && self.gcs_hb_us != Some(t)
+        {
+            if self.gcs_hb_us.is_none_or(|prev| t.saturating_sub(prev) > crate::logdl::GCS_TIMEOUT_US) {
+                crate::flight::announce_identity();
+            }
+            self.gcs_hb_us = Some(t);
         }
         let before = SHARED.lock(|s| {
             let mut s = s.borrow_mut();
@@ -686,6 +695,7 @@ async fn rc_link(
         arm_on: false,
         marks: MarkTracker::new(),
         gcs_seen: SendersSeen::new(),
+        gcs_hb_us: None,
     };
     loop {
         #[cfg(not(feature = "hil"))]

@@ -8,10 +8,14 @@ cd "$(dirname "$0")/.." || exit 1
 ram_out="$(mktemp)"
 ratchet=()
 [ -z "$features" ] && ratchet=(--panic-ratchet)
+est=()
+for f in ${features//,/ }; do
+    [[ "$f" == est-* ]] && est+=(--est "${f#est-}")
+done
 hil=()
 [[ " ${features//,/ } " == *" hil "* ]] && hil=(--hil)
 [[ " ${features//,/ } " == *" hil-motor-negative "* ]] && hil=(--hil)
-python3 tools/check-ram-code.py "$elf" "${ratchet[@]}" "${hil[@]}" | tee -a "$log" "$ram_out"
+python3 tools/check-ram-code.py "$elf" "${ratchet[@]}" "${hil[@]}" "${est[@]}" | tee -a "$log" "$ram_out"
 check=${PIPESTATUS[0]}
 want=0
 [[ " ${features//,/ } " == *" ram-negative "* ]] && want=1
@@ -28,7 +32,7 @@ if [ "$want" -eq 1 ] && ! grep -q '^FAIL check-ram-code: core 1 closure | ' "$ra
 fi
 rm -f "$ram_out"
 if [ "$want" -eq 0 ]; then
-    python3 tools/place.py --check "$elf" --map "$elf.map" | tee -a "$log"
+    python3 tools/place.py --check "$elf" --map "$elf.map" "${est[@]}" | tee -a "$log"
     place=${PIPESTATUS[0]}
     if [ "$place" -ne 0 ]; then
         echo "place: exit $place, 0 required: not flashed" | tee -a "$log"

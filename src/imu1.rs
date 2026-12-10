@@ -271,7 +271,7 @@ pub async fn task(
     adapter: Icm45686Adapter,
     period_us: u32,
     rc: Option<TripleReader<'static, fw_core::rc::RcSample>>,
-    steer: Option<&'static mut crate::flight::BoardMix>,
+    steer: Option<&'static mut crate::flight::BoardEst>,
 ) -> ! {
     let task = crate::flight::Stepper::new(rc, steer, period_us).and_then(|stepper| {
         ImuTask::new(
