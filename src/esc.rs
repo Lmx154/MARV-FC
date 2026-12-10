@@ -24,6 +24,8 @@ bind_interrupts!(pub struct Irqs {
 
 pub static ESC: Seqlock<EscStatus> = Seqlock::new(EscStatus::INITIAL);
 
+static SPACING_WINDOW_US: AtomicU32 = AtomicU32::new(0);
+
 static TEST: TripleBuffer<TestCmd> = TripleBuffer::new(TestCmd::INITIAL);
 
 pub fn test_reader() -> TripleReader<'static, TestCmd> {
@@ -122,6 +124,13 @@ pub async fn task(mut drv: Driver, mut test: TripleReader<'static, TestCmd>) -> 
         let frames = esc.frames(t0, cmd, flight);
         let x = drv.exchange(frames).await;
         let t1 = crate::now_us();
+        if esc.status().exchanges > 0 {
+            let spacing_us =
+                u32::try_from(t0.saturating_sub(esc.status().last_exchange_us)).unwrap_or(u32::MAX);
+            if spacing_us > SPACING_WINDOW_US.load(Ordering::Relaxed) {
+                SPACING_WINDOW_US.store(spacing_us, Ordering::Relaxed);
+            }
+        }
         esc.record(
             t0,
             u32::try_from(t1.saturating_sub(t0)).unwrap_or(u32::MAX),
@@ -236,6 +245,7 @@ pub fn message(now_us: u64) -> MARV_DEVICE_STATUS_DATA {
 pub fn stat(now: Instant) {
     let now_us = now.as_micros();
     let s = snapshot();
+    let spacing_window_us = SPACING_WINDOW_US.swap(0, Ordering::Relaxed);
     let v = fw_core::esc::verdict(&s, now_us);
     let m = |e: usize| {
         let l = fw_core::esc::line_of_element(e)
@@ -255,12 +265,13 @@ pub fn stat(now: Instant) {
     };
     let (m1, m2, m3, m4) = (m(0), m(1), m(2), m(3));
     defmt::info!(
-        "[STAT] ESC: state {=str} error {=str}, {=u32} exchanges, {=u32} starts, longest spacing {=u32} us, longest exchange {=u32} us, shortest exchange {=u32} us; good/bad/dropouts/EDT bursts, V mV, T degC, I mA: M1 {=u32}/{=u32}/{=u32}/{=u32}, {=i64}, {=i64}, {=i64}; M2 {=u32}/{=u32}/{=u32}/{=u32}, {=i64}, {=i64}, {=i64}; M3 {=u32}/{=u32}/{=u32}/{=u32}, {=i64}, {=i64}, {=i64}; M4 {=u32}/{=u32}/{=u32}/{=u32}, {=i64}, {=i64}, {=i64}; throttle frames {=u32}",
+        "[STAT] ESC: state {=str} error {=str}, {=u32} exchanges, {=u32} starts, longest spacing {=u32} us (last 10 s window {=u32} us), longest exchange {=u32} us, shortest exchange {=u32} us; good/bad/dropouts/EDT bursts, V mV, T degC, I mA: M1 {=u32}/{=u32}/{=u32}/{=u32}, {=i64}, {=i64}, {=i64}; M2 {=u32}/{=u32}/{=u32}/{=u32}, {=i64}, {=i64}, {=i64}; M3 {=u32}/{=u32}/{=u32}/{=u32}, {=i64}, {=i64}, {=i64}; M4 {=u32}/{=u32}/{=u32}/{=u32}, {=i64}, {=i64}, {=i64}; throttle frames {=u32}",
         crate::device::state_name(v.state),
         crate::device::error_name(v.last_error),
         s.exchanges,
         s.starts,
         s.max_spacing_us,
+        spacing_window_us,
         s.max_exchange_us,
         if s.min_exchange_us == u32::MAX {
             0
