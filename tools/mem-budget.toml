@@ -82,11 +82,11 @@ max = 12393   # 12137 + 256 (I6; 12114 at I3)
 
 [class.rodata_core0]
 # constants only core 0 reads that stay in SRAM: those of the archives in memory-ram-rodata.x (fw_settings 9 355 B among them)
-max = 45207   # 44759 + 448 (A1; 43286 at I3, 51962 before, every .rodata in .ram_text)
+max = 46243   # 45207 + 1036 (S3: est-eskf1 measured 46243 B, default 46063 B; owner approved limit changes 2026-12-10)
 
 [class.data]
 # .data: flash routines, qmi-psram, flight::LOG (16 440 B), the statics with a non-zero start value
-max = 29824   # 29504 + 320
+max = 30016   # 29824 + 192 (S3: est-eskf1 and est-eskf2 measured 30016 B, default 30008 B; owner approved limit changes 2026-12-10)
 
 [class.bss_pools]
 # the task pools, `<task>::POOL` (99 816 B exactly; the reference ledger's ~97 000 leaves out those under 1 KB)
@@ -106,7 +106,7 @@ max = 12545   # 12289 + 256
 
 [class.bss_other]
 # the rest of .bss (statics, rings, buffers)
-max = 14771   # 14515 + 256 (S2a, est-eskf1); 13363 = 13355 + 8 (L1 wiring); 13355 = 13267 + 88 (T0 step profile; owner approved limit changes 2026-12-10)
+max = 15195   # 14939 + 256 (S3, est-mahony); 14771 = 14515 + 256 (S2a, est-eskf1); 13363 = 13355 + 8 (L1 wiring); 13355 = 13267 + 88 (T0 step profile; owner approved limit changes 2026-12-10)
 
 [class.uninit_defmt]
 # defmt-rtt's buffer
