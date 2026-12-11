@@ -45,7 +45,7 @@ pub const RATE_P_LPF_MAX_HZ: f32 = 400.0;
 
 pub const RATE_P_COUNT: usize = 1;
 
-pub const RATE_P_AT: usize = crate::COUNT - RATE_P_COUNT;
+pub const RATE_P_AT: usize = crate::gnss::CORE0_AT - RATE_P_COUNT;
 
 pub static RATE_P_TABLE: [ParamDef; RATE_P_COUNT] =
     [ParamDef::f32(RATE_P_LPF, 0, Tuning::DEFAULT.rate_p_lpf_hz, 0.0, RATE_P_LPF_MAX_HZ, Apply::Reboot)];
@@ -161,9 +161,9 @@ mod tests {
     }
 
     #[test]
-    fn the_rate_p_filter_is_the_last_parameter_reboot_class_off_by_default_and_on_only_from_30_to_400_hz() {
+    fn the_rate_p_filter_is_last_before_the_core0_edge_stamp_reboot_class_off_by_default_and_on_only_from_30_to_400_hz() {
         let def = &crate::TABLE[RATE_P_AT];
-        assert_eq!(RATE_P_AT, crate::COUNT - 1);
+        assert_eq!(RATE_P_AT, crate::COUNT - 2);
         assert_eq!((def.name, def.apply, def.device, def.calibration), (RATE_P_LPF, Apply::Reboot, 0, false));
         assert_eq!((def.default, def.min, def.max), (ParamValue::F32(0.0), ParamValue::F32(0.0), ParamValue::F32(400.0)));
         assert_eq!(rate_p_lpf_hz(None), 0.0);

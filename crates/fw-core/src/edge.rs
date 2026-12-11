@@ -209,6 +209,53 @@ impl<'a, P: Pad> Stamped<'a, P> {
     }
 }
 
+pub struct Observer<'a> {
+    slot: &'a EdgeSlot,
+    blackout: &'a Blackout,
+    seen: u32,
+}
+
+impl<'a> Observer<'a> {
+    pub fn new(slot: &'a EdgeSlot, blackout: &'a Blackout) -> Self {
+        Self {
+            slot,
+            blackout,
+            seen: blackout.read(),
+        }
+    }
+
+    pub fn begin(&mut self) {
+        if self.slot.armed() {
+            if let Some(edge) = self.slot.read() {
+                self.slot.consume(edge.seq);
+            }
+        } else {
+            self.slot.arm();
+        }
+        self.seen = self.blackout.read();
+    }
+
+    pub fn take(&mut self) -> Mark {
+        let edge = self
+            .slot
+            .read()
+            .filter(|edge| self.slot.armed() && edge.seq != self.slot.consumed());
+        let now = self.blackout.read();
+        let clear = now == self.seen && now & 1 == 0;
+        match edge {
+            None => Mark::Level,
+            Some(edge) => {
+                self.slot.consume(edge.seq);
+                if clear {
+                    Mark::Edge { t_us: edge.t_us }
+                } else {
+                    Mark::Blackout { t_us: edge.t_us }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -469,6 +516,70 @@ mod tests {
         assert_eq!(poll_once(&mut r.stamped), Poll::Ready(Mark::Blackout { t_us: 3_000 }));
         r.slot.stamp(4_000, true);
         assert_eq!(poll_once(&mut r.stamped), Poll::Ready(Mark::Edge { t_us: 4_000 }));
+    }
+
+    fn observer() -> (&'static EdgeSlot, &'static Blackout, Observer<'static>) {
+        let slot: &'static EdgeSlot = Box::leak(Box::new(EdgeSlot::new()));
+        let blackout: &'static Blackout = Box::leak(Box::new(Blackout::new()));
+        (slot, blackout, Observer::new(slot, blackout))
+    }
+
+    #[test]
+    fn an_observer_arms_at_its_first_wait_and_takes_the_stamp_of_the_edge_that_ended_it_once() {
+        let (slot, _, mut obs) = observer();
+        assert!(!slot.armed());
+        obs.begin();
+        assert!(slot.armed());
+        assert!(slot.stamp(1_000, true));
+        assert_eq!(obs.take(), Mark::Edge { t_us: 1_000 });
+        assert_eq!(obs.take(), Mark::Level);
+    }
+
+    #[test]
+    fn an_observer_wait_with_no_edge_takes_no_stamp_and_a_stamp_before_the_wait_is_stale() {
+        let (slot, _, mut obs) = observer();
+        obs.begin();
+        assert_eq!(obs.take(), Mark::Level);
+        slot.stamp(2_000, true);
+        obs.begin();
+        assert_eq!(obs.take(), Mark::Level);
+        slot.stamp(3_000, true);
+        assert_eq!(obs.take(), Mark::Edge { t_us: 3_000 });
+    }
+
+    #[test]
+    fn an_observer_marks_a_stamp_when_a_flash_blackout_began_or_was_open_during_its_wait() {
+        let (slot, blackout, mut obs) = observer();
+        obs.begin();
+        blackout.begin();
+        blackout.end();
+        slot.stamp(1_000, true);
+        assert_eq!(obs.take(), Mark::Blackout { t_us: 1_000 });
+        blackout.begin();
+        obs.begin();
+        slot.stamp(2_000, true);
+        assert_eq!(obs.take(), Mark::Blackout { t_us: 2_000 });
+        blackout.end();
+        obs.begin();
+        slot.stamp(3_000, true);
+        assert_eq!(obs.take(), Mark::Edge { t_us: 3_000 });
+    }
+
+    #[test]
+    fn an_observed_line_disarms_on_the_fifth_unconsumed_edge_takes_no_stamp_then_and_rearms_at_the_next_wait() {
+        let (slot, _, mut obs) = observer();
+        obs.begin();
+        for i in 1..=STORM_EDGES {
+            assert!(slot.stamp(u64::from(i), true));
+        }
+        assert!(!slot.stamp(5, true));
+        assert_eq!(slot.storms(), 1);
+        assert_eq!(obs.take(), Mark::Level);
+        obs.begin();
+        assert!(slot.armed());
+        assert!(slot.stamp(9_000, true));
+        assert_eq!(obs.take(), Mark::Edge { t_us: 9_000 });
+        assert_eq!(slot.storms(), 1);
     }
 
     #[test]

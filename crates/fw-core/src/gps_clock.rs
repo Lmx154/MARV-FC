@@ -54,6 +54,8 @@ pub struct ClockStatus {
     pub holdover_entries: u32,
     pub top_board_us: u64,
     pub top_tow_s: u32,
+    pub top_board_ns: i64,
+    pub rate_ppt: i64,
 }
 
 #[derive(Clone, Copy)]
@@ -342,6 +344,11 @@ impl GpsClock {
             holdover_entries: self.holdover_entries,
             top_board_us,
             top_tow_s: self.top_tow_s,
+            top_board_ns: match self.state {
+                ClockState::Unlocked => 0,
+                _ => self.top_board_ns,
+            },
+            rate_ppt: self.rate_ppt,
         }
     }
 }
@@ -501,6 +508,9 @@ mod tests {
         assert!(worst_us <= 2, "{worst_us}");
         assert!(worst_rate_ppb <= 100, "{worst_rate_ppb}");
         assert_eq!((st.rejected_window, st.rejected_label, st.lock_losses, st.holdover_entries), (0, 0, 0, 0));
+        assert_eq!(i64::from(st.rate_ppb), (st.rate_ppt + 500).div_euclid(1000));
+        assert_eq!(st.top_board_us, u64::try_from((st.top_board_ns + 500).div_euclid(1000)).unwrap());
+        assert_eq!((GpsClock::new().status().top_board_ns, GpsClock::new().status().rate_ppt), (0, 0));
     }
 
     #[test]

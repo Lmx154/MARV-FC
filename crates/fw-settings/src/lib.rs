@@ -51,7 +51,8 @@ pub const COUNT: usize = baro::COUNT
     + hover::COUNT
     + imu::STAMP_COUNT
     + esc::SYNC_COUNT
-    + flight::RATE_P_COUNT;
+    + flight::RATE_P_COUNT
+    + gnss::CORE0_COUNT;
 
 const _: () = assert!(COUNT <= fw_core::record::MAX_ENTRIES);
 
@@ -198,6 +199,12 @@ const fn concat() -> [ParamDef; COUNT] {
         n += 1;
         i += 1;
     }
+    i = 0;
+    while i < gnss::CORE0_COUNT {
+        out[n] = gnss::CORE0_TABLE[i];
+        n += 1;
+        i += 1;
+    }
     out
 }
 
@@ -263,7 +270,8 @@ mod tests {
             .chain(hover::TABLE.iter())
             .chain(imu::STAMP.iter())
             .chain(esc::SYNC_TABLE.iter())
-            .chain(flight::RATE_P_TABLE.iter());
+            .chain(flight::RATE_P_TABLE.iter())
+            .chain(gnss::CORE0_TABLE.iter());
         for def in &TABLE {
             assert_eq!(def.name, expected.next().unwrap().name);
         }

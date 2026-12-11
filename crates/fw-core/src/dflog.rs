@@ -89,6 +89,7 @@ pub const ID_BFS: u8 = 157;
 pub const ID_RCL: u8 = 158;
 pub const ID_HREF: u8 = 161;
 pub const ID_HADP: u8 = 162;
+pub const ID_CLK: u8 = 163;
 
 pub const FMT: RecordDef = def(ID_FMT, "FMT", "BBnNZ", "Type,Length,Name,Format,Columns");
 pub const PARM: RecordDef = def(ID_PARM, "PARM", "QNff", "TimeUS,Name,Value,Default");
@@ -174,6 +175,12 @@ pub const BFS: RecordDef = def(ID_BFS, "BFS", "QBBfB", "TimeUS,Level,Act,Volt,Ce
 pub const RCL: RecordDef = def(ID_RCL, "RCL", "QBIIIIIIII", "TimeUS,Mode,Stk,Lnk,Rad,Rx,Crc,Gar,Uer,Hb");
 pub const HREF: RecordDef = def(ID_HREF, "HREF", "QfBBfffH", "TimeUS,RefN,Src,Lrn,MinN,MaxN,ThrMaxG,Lvl");
 pub const HADP: RecordDef = def(ID_HADP, "HADP", "QffHff", "TimeUS,OldN,NewN,NewLvl,Secs,HgtM");
+pub const CLK: RecordDef = def(
+    ID_CLK,
+    "CLK",
+    "QBQiiIIIIIIIiB",
+    "TimeUS,St,Top,Rate,Res,Tow,Acc,RjW,RjL,RjA,RjT,TpTow,QErr,TpF",
+);
 
 pub const NKF1: RecordDef = def(
     ID_NKF1,
@@ -197,9 +204,9 @@ pub const SPN: RecordDef = def(
     "TimeUS,PN,PE,PD,VN,VE,VD,Hdg",
 );
 
-pub const TYPES: [RecordDef; 32] = [
+pub const TYPES: [RecordDef; 33] = [
     FMT, PARM, MSG, IMU, BARO, MAG, GPS, BAT, RCIN, DEV, DSF, NAV, SETP, DMD, MOT, ESC, RCS, FDS,
-    GPA, GPV, NKF1, NKF2, NKI, MODE, SPN, PPS, PIDT, NTCH, BFS, RCL, HREF, HADP,
+    GPA, GPV, NKF1, NKF2, NKI, MODE, SPN, PPS, PIDT, NTCH, BFS, RCL, HREF, HADP, CLK,
 ];
 
 pub const HEADER_SEQUENCE_LEN: usize = TYPES.len() * FMT.length as usize;
@@ -786,6 +793,48 @@ pub fn encode_hadp(out: &mut [u8], time_us: u64, f: &Hadp) -> usize {
     w.pos
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Clk {
+    pub state: u8,
+    pub top_board_ns: u64,
+    pub rate_ppt: i32,
+    pub residual_ns: i32,
+    pub top_tow_s: u32,
+    pub accepted: u32,
+    pub rejected_window: u32,
+    pub rejected_label: u32,
+    pub rejected_tacc: u32,
+    pub rejected_time: u32,
+    pub tp_tow_ms: u32,
+    pub q_err_ps: i32,
+    pub tp_flags: u8,
+}
+
+pub fn encode_clk(out: &mut [u8], time_us: u64, c: &Clk) -> usize {
+    let Some(mut w) = Writer::start(out, &CLK) else {
+        return 0;
+    };
+    w.u64(time_us);
+    w.u8(c.state);
+    w.u64(c.top_board_ns);
+    w.i32(c.rate_ppt);
+    w.i32(c.residual_ns);
+    for v in [
+        c.top_tow_s,
+        c.accepted,
+        c.rejected_window,
+        c.rejected_label,
+        c.rejected_tacc,
+        c.rejected_time,
+        c.tp_tow_ms,
+    ] {
+        w.u32(v);
+    }
+    w.i32(c.q_err_ps);
+    w.u8(c.tp_flags);
+    w.pos
+}
+
 pub fn encode_pps(out: &mut [u8], time_us: u64, edge_us: u64, latency_us: i32, pulses: u32, unpaired: u32) -> usize {
     let Some(mut w) = Writer::start(out, &PPS) else {
         return 0;
@@ -1042,7 +1091,44 @@ mod tests {
         out.push((ID_HREF, b[..n].to_vec()));
         let n = encode_hadp(&mut b, 1, &Hadp { old_n: 8.96, new_n: 9.73, new_level: 642, secs_s: 12.0, height_m: 4.0 });
         out.push((ID_HADP, b[..n].to_vec()));
+        let n = encode_clk(&mut b, 1, &Clk { state: 2, ..Clk::default() });
+        out.push((ID_CLK, b[..n].to_vec()));
         out
+    }
+
+    #[test]
+    fn golden_clk() {
+        let mut b = [0u8; 64];
+        let c = Clk {
+            state: 2,
+            top_board_ns: 0x0102_0304_0506_0708,
+            rate_ppt: -3_000_123,
+            residual_ns: 450,
+            top_tow_s: 345_601,
+            accepted: 11,
+            rejected_window: 1,
+            rejected_label: 2,
+            rejected_tacc: 3,
+            rejected_time: 4,
+            tp_tow_ms: 345_602_000,
+            q_err_ps: -1_234,
+            tp_flags: 0x11,
+        };
+        assert_eq!(encode_clk(&mut b, 9, &c), 61);
+        assert_eq!(b[..3], [0xA3, 0x95, 163]);
+        assert_eq!(b[3..11], 9u64.to_le_bytes());
+        assert_eq!(b[11], 2);
+        assert_eq!(b[12..20], 0x0102_0304_0506_0708u64.to_le_bytes());
+        assert_eq!(b[20..24], (-3_000_123i32).to_le_bytes());
+        assert_eq!(b[24..28], 450i32.to_le_bytes());
+        assert_eq!(b[28..32], 345_601u32.to_le_bytes());
+        assert_eq!(b[32..36], 11u32.to_le_bytes());
+        assert_eq!(b[36..52], *cat(&[&1u32.to_le_bytes(), &2u32.to_le_bytes(), &3u32.to_le_bytes(), &4u32.to_le_bytes()]));
+        assert_eq!(b[52..56], 345_602_000u32.to_le_bytes());
+        assert_eq!(b[56..60], (-1_234i32).to_le_bytes());
+        assert_eq!(b[60], 0x11);
+        assert_eq!(encode_clk(&mut [0x55u8; 60], 9, &c), 0);
+        assert!(!FLIGHT_TYPES.iter().any(|d| d.type_id == ID_CLK), "not part of the per-step block");
     }
 
     #[test]
@@ -1102,12 +1188,12 @@ mod tests {
     }
 
     #[test]
-    fn header_sequence_is_32_fmt_records() {
-        assert_eq!(TYPES.len(), 32);
-        assert_eq!(HEADER_SEQUENCE_LEN, 2848);
-        let mut buf = [0u8; 2858];
-        assert_eq!(write_header(&mut buf), 2848);
-        assert_eq!(write_header(&mut [0u8; 2847]), 0);
+    fn header_sequence_is_33_fmt_records() {
+        assert_eq!(TYPES.len(), 33);
+        assert_eq!(HEADER_SEQUENCE_LEN, 2937);
+        let mut buf = [0u8; 2947];
+        assert_eq!(write_header(&mut buf), 2937);
+        assert_eq!(write_header(&mut [0u8; 2936]), 0);
         for (i, def) in TYPES.iter().enumerate() {
             let rec = &buf[i * 89..(i + 1) * 89];
             assert_eq!(rec[..3], [0xA3, 0x95, 0x80]);
@@ -1196,7 +1282,8 @@ mod tests {
                 ("BFS", 18),
                 ("RCL", 44),
                 ("HREF", 31),
-                ("HADP", 29)
+                ("HADP", 29),
+                ("CLK", 61)
             ]
         );
     }

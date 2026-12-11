@@ -1,7 +1,7 @@
 use fw_core::params::{Apply, Candidate, ParamDef};
 use fw_core::sample::{GnssReading, UtcDate, UtcTime};
 use mavlink_device::marv::MarvDevice;
-use sam_m10q::{Config, Constellations, Pvt};
+use sam_m10q::{Config, Constellations, Pvt, ValSet};
 
 const DEVICE: u8 = MarvDevice::MARV_DEVICE_GNSS as u8;
 
@@ -88,6 +88,60 @@ pub fn config(ms: u16, set: Constellations) -> Config {
         candidate_bauds: [115_200, 9_600, 38_400],
         ..Config::default()
     }
+}
+
+pub const CORE0_EDGE_STAMP: &str = "CORE0_EDGE_STAMP";
+
+pub const CORE0_COUNT: usize = 1;
+
+pub const CORE0_AT: usize = crate::COUNT - CORE0_COUNT;
+
+pub static CORE0_TABLE: [ParamDef; CORE0_COUNT] = [ParamDef::i32(CORE0_EDGE_STAMP, 0, 1, 0, 1, Apply::Reboot)];
+
+pub fn core0_edge_stamp(value: Option<i32>) -> bool {
+    value != Some(0)
+}
+
+pub const KEY_RATE_TIMEREF: u32 = 0x2021_0003;
+pub const KEY_TP_PULSE_DEF: u32 = 0x2005_0023;
+pub const KEY_TP_PULSE_LENGTH_DEF: u32 = 0x2005_0030;
+pub const KEY_TP_PERIOD_TP1: u32 = 0x4005_0002;
+pub const KEY_TP_PERIOD_LOCK_TP1: u32 = 0x4005_0003;
+pub const KEY_TP_LEN_TP1: u32 = 0x4005_0004;
+pub const KEY_TP_LEN_LOCK_TP1: u32 = 0x4005_0005;
+pub const KEY_TP_TP1_ENA: u32 = 0x1005_0007;
+pub const KEY_TP_SYNC_GNSS_TP1: u32 = 0x1005_0008;
+pub const KEY_TP_USE_LOCKED_TP1: u32 = 0x1005_0009;
+pub const KEY_TP_ALIGN_TO_TOW_TP1: u32 = 0x1005_000a;
+pub const KEY_TP_POL_TP1: u32 = 0x1005_000b;
+pub const KEY_TP_TIMEGRID_TP1: u32 = 0x2005_000c;
+pub const KEY_MSGOUT_UBX_TIM_TP_UART1: u32 = 0x2091_017e;
+
+pub const TIME_GPS: u32 = 1;
+pub const PULSE_DEF_PERIOD: u32 = 0;
+pub const PULSE_LENGTH_DEF_LENGTH: u32 = 1;
+pub const TP_PERIOD_US: u32 = 1_000_000;
+pub const TP_LEN_UNLOCKED_US: u32 = 0;
+pub const TP_LEN_LOCKED_US: u32 = 100_000;
+pub const TIM_TP_PER_EPOCH: u32 = 1;
+
+pub fn timing() -> Option<ValSet> {
+    let mut set = ValSet::new();
+    set.push(KEY_RATE_TIMEREF, TIME_GPS)?;
+    set.push(KEY_TP_PULSE_DEF, PULSE_DEF_PERIOD)?;
+    set.push(KEY_TP_PULSE_LENGTH_DEF, PULSE_LENGTH_DEF_LENGTH)?;
+    set.push(KEY_TP_PERIOD_TP1, TP_PERIOD_US)?;
+    set.push(KEY_TP_PERIOD_LOCK_TP1, TP_PERIOD_US)?;
+    set.push(KEY_TP_LEN_TP1, TP_LEN_UNLOCKED_US)?;
+    set.push(KEY_TP_LEN_LOCK_TP1, TP_LEN_LOCKED_US)?;
+    set.push_bool(KEY_TP_TP1_ENA, true)?;
+    set.push_bool(KEY_TP_SYNC_GNSS_TP1, true)?;
+    set.push_bool(KEY_TP_USE_LOCKED_TP1, true)?;
+    set.push_bool(KEY_TP_ALIGN_TO_TOW_TP1, true)?;
+    set.push_bool(KEY_TP_POL_TP1, true)?;
+    set.push(KEY_TP_TIMEGRID_TP1, TIME_GPS)?;
+    set.push(KEY_MSGOUT_UBX_TIM_TP_UART1, TIM_TP_PER_EPOCH)?;
+    Some(set)
 }
 
 fn utc_time(pvt: &Pvt) -> UtcTime {
@@ -264,6 +318,51 @@ mod tests {
         let mut p = Params::<{ crate::COUNT }>::new(&crate::TABLE).unwrap();
         assert!(p.set_validator(DEVICE, validate));
         p
+    }
+
+    #[test]
+    fn the_core0_edge_stamp_is_the_last_parameter_reboot_class_on_by_default_and_only_0_turns_it_off() {
+        let def = &crate::TABLE[CORE0_AT];
+        assert_eq!(CORE0_AT, crate::COUNT - 1);
+        assert_eq!((def.name, def.apply, def.device, def.calibration), (CORE0_EDGE_STAMP, Apply::Reboot, 0, false));
+        assert_eq!((def.default, def.min, def.max), (ParamValue::I32(1), ParamValue::I32(0), ParamValue::I32(1)));
+        assert!(CORE0_EDGE_STAMP.len() <= 16);
+        assert!(core0_edge_stamp(None));
+        assert!(core0_edge_stamp(Some(1)));
+        assert!(!core0_edge_stamp(Some(0)));
+        let mut p = Params::<{ crate::COUNT }>::new(&crate::TABLE).unwrap();
+        let i = p.find(&mavlink_device::ParamName::new(CORE0_EDGE_STAMP).unwrap()).unwrap();
+        assert_eq!(p.set(i, ParamValue::I32(2)), Err(ParamError::OutOfRange));
+        assert_eq!(p.set(i, ParamValue::I32(0)), Ok(ParamValue::I32(0)));
+    }
+
+    #[test]
+    fn the_timing_valset_is_gps_time_a_1_s_pulse_rising_at_the_top_of_the_gps_second_only_when_locked_and_tim_tp_out() {
+        let set = timing().unwrap();
+        let want: [(u32, &[u8]); 14] = [
+            (0x2021_0003, &[1]),
+            (0x2005_0023, &[0]),
+            (0x2005_0030, &[1]),
+            (0x4005_0002, &1_000_000u32.to_le_bytes()),
+            (0x4005_0003, &1_000_000u32.to_le_bytes()),
+            (0x4005_0004, &0u32.to_le_bytes()),
+            (0x4005_0005, &100_000u32.to_le_bytes()),
+            (0x1005_0007, &[1]),
+            (0x1005_0008, &[1]),
+            (0x1005_0009, &[1]),
+            (0x1005_000a, &[1]),
+            (0x1005_000b, &[1]),
+            (0x2005_000c, &[1]),
+            (0x2091_017e, &[1]),
+        ];
+        let mut payload = std::vec![0u8, sam_m10q::config::LAYER_RAM, 0, 0];
+        for (key, value) in want {
+            payload.extend_from_slice(&key.to_le_bytes());
+            payload.extend_from_slice(value);
+        }
+        assert_eq!(set.pairs(), want.len());
+        assert_eq!(set.payload(), payload.as_slice());
+        assert_eq!(set.payload()[1], 0x01, "RAM layer only");
     }
 
     #[test]
