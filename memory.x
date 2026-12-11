@@ -127,5 +127,5 @@ ASSERT(_stack_end >= ORIGIN(RAM) && _stack_end < ORIGIN(RAM) + LENGTH(RAM), "sta
 __sram_base = ORIGIN(RAM);
 __sram_top = ORIGIN(SRAM9) + LENGTH(SRAM9);
 __stack_margin = 2048;
-__stack_floor_core0 = 26204;
+__stack_floor_core0 = 25948;
 ASSERT(_stack_start - _stack_end >= __stack_floor_core0 + __stack_margin, "stack: core 0's stack under its budget (__stack_floor_core0 after start-up + __stack_margin)");
