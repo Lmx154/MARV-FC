@@ -1413,6 +1413,15 @@ pub struct Stepper {
     plan_logged: Option<(Option<u32>, u8)>,
     refusal_text: [RefusalText; 2],
     was_armed: bool,
+    exchange_first: bool,
+}
+
+pub struct Stepped {
+    out: StepOut,
+    esc: Option<(u64, fw_flight::esc::LogFields, u16)>,
+    report: RcSample,
+    fresh: bool,
+    answered: Option<(fw_flight::hands_off::Command, Option<fw_flight::hands_off::CommandResult>)>,
 }
 
 impl Stepper {
@@ -1421,6 +1430,7 @@ impl Stepper {
         steer: Option<&'static mut BoardEst>,
         period_us: u32,
         rate_p_lpf_hz: f32,
+        exchange_first: bool,
     ) -> Option<Self> {
         let tuning = Tuning { rate_p_lpf_hz, ..Tuning::DEFAULT };
         #[cfg(not(feature = "lab-ctl"))]
@@ -1484,6 +1494,7 @@ impl Stepper {
             plan_logged: None,
             refusal_text: [RefusalText::new(); 2],
             was_armed: false,
+            exchange_first,
         })
     }
 
@@ -1727,7 +1738,9 @@ impl Stepper {
 }
 
 impl SampleSink for Stepper {
-    fn sample(&mut self, sample: &ImuSample, stamp: Stamp) {
+    type Stepped = Stepped;
+
+    fn sample(&mut self, sample: &ImuSample, stamp: Stamp) -> Stepped {
         let begun_us = crate::now_us();
         if stamp.source == StampSource::Edge {
             step_profile::note(step_profile::EDGE, sample.t_us, begun_us);
@@ -1791,6 +1804,19 @@ impl SampleSink for Stepper {
         let published_us = crate::now_us();
         step_profile::note(step_profile::PUBLISH, stepped_us, published_us);
         crate::batt_fs::DESCENT.store(self.flight.batt_descent() as u8, Ordering::Relaxed);
+        let esc = esc
+            .filter(|status| status.exchanges > 0)
+            .map(|status| (status.last_exchange_us, log_fields(&status, self.esc_since_us), status.step_delay_us));
+        Stepped { out, esc, report, fresh, answered }
+    }
+
+    fn yields_before_log(&self) -> bool {
+        self.exchange_first
+    }
+
+    fn log(&mut self, sample: &ImuSample, stamp: Stamp, stepped: Stepped) {
+        let logging_us = crate::now_us();
+        let Stepped { out, esc, report, fresh, answered } = stepped;
         let due = log_due(self.step, out.armed);
         self.step = self.step.wrapping_add(1);
         if due.imu {
@@ -1870,14 +1896,11 @@ impl SampleSink for Stepper {
                 .push_with(dflog::SPN.length.into(), |b| encode_spn(&out, b));
         }
         if due.esc
-            && let Some(status) = esc
-            && status.exchanges > 0
+            && let Some((t, f, step_delay_us)) = esc
         {
-            let f = log_fields(&status, self.esc_since_us);
-            let t = status.last_exchange_us;
             self.esc_since_us = t;
             self.log.push_with(dflog::ESC.length.into(), |b| {
-                dflog::encode_esc(b, t, f.erpm, f.volts_cv, f.temp_c, f.flags, status.step_delay_us)
+                dflog::encode_esc(b, t, f.erpm, f.volts_cv, f.temp_c, f.flags, step_delay_us)
             });
         }
         if fresh {
@@ -1895,7 +1918,7 @@ impl SampleSink for Stepper {
         self.log_nav(&out);
         self.was_armed = out.armed;
         self.refusals(&out);
-        step_profile::note(step_profile::LOGGING, published_us, crate::now_us());
+        step_profile::note(step_profile::LOGGING, logging_us, crate::now_us());
     }
 }
 

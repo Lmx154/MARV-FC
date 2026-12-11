@@ -125,11 +125,19 @@ pub trait ImuAdapter {
     }
 }
 
+pub const LOG_YIELDS: u32 = 2;
+
 pub trait SampleSink {
-    fn sample(&mut self, sample: &ImuSample, stamp: Stamp);
+    type Stepped;
+    fn sample(&mut self, sample: &ImuSample, stamp: Stamp) -> Self::Stepped;
+    fn yields_before_log(&self) -> bool {
+        false
+    }
+    fn log(&mut self, _: &ImuSample, _: Stamp, _: Self::Stepped) {}
 }
 
 impl SampleSink for () {
+    type Stepped = ();
     fn sample(&mut self, _: &ImuSample, _: Stamp) {}
 }
 
@@ -538,7 +546,23 @@ impl<'a, A: ImuAdapter, D: DelayNs, S: SampleSink> ImuTask<'a, A, D, S> {
         if self.seq != seq
             && let Some(sample) = self.status.latest
         {
-            self.sink.sample(&sample, self.status.stamp);
+            let stamp = self.status.stamp;
+            let stepped = self.sink.sample(&sample, stamp);
+            if self.sink.yields_before_log() {
+                for _ in 0..LOG_YIELDS {
+                    let mut yielded = false;
+                    poll_fn(|cx| {
+                        if core::mem::replace(&mut yielded, true) {
+                            Poll::Ready(())
+                        } else {
+                            cx.waker().wake_by_ref();
+                            Poll::Pending
+                        }
+                    })
+                    .await;
+                }
+            }
+            self.sink.log(&sample, stamp, stepped);
         }
     }
 
@@ -1572,6 +1596,7 @@ mod tests {
             seen: Rc<RefCell<Vec<u32>>>,
         }
         impl SampleSink for Tap {
+            type Stepped = ();
             fn sample(&mut self, sample: &ImuSample, _: Stamp) {
                 let published = self.cells.read().and_then(|s| s.latest);
                 assert_eq!(published, Some(*sample));
@@ -1685,6 +1710,7 @@ mod tests {
     struct Stamps(Rc<RefCell<Vec<(u64, Stamp)>>>);
 
     impl SampleSink for Stamps {
+        type Stepped = ();
         fn sample(&mut self, sample: &ImuSample, stamp: Stamp) {
             self.0.borrow_mut().push((sample.t_us, stamp));
         }
@@ -1769,5 +1795,110 @@ mod tests {
         let s = status(cells);
         assert_eq!((s.stamp_fallbacks, s.stamp_blackouts), (1, 1));
         assert_eq!(s.stamp.source, StampSource::Edge);
+    }
+
+    struct Phases {
+        yields: Rc<Cell<bool>>,
+        published: Rc<Cell<bool>>,
+        events: Rc<RefCell<Vec<&'static str>>>,
+    }
+
+    impl SampleSink for Phases {
+        type Stepped = u32;
+        fn sample(&mut self, sample: &ImuSample, _: Stamp) -> u32 {
+            self.published.set(true);
+            self.events.borrow_mut().push("step");
+            sample.seq
+        }
+        fn yields_before_log(&self) -> bool {
+            self.yields.get()
+        }
+        fn log(&mut self, sample: &ImuSample, _: Stamp, stepped: u32) {
+            assert_eq!(stepped, sample.seq);
+            self.events.borrow_mut().push("log");
+        }
+    }
+
+    struct Queued {
+        queue: std::sync::Arc<std::sync::Mutex<Vec<usize>>>,
+        id: usize,
+    }
+
+    impl std::task::Wake for Queued {
+        fn wake(self: std::sync::Arc<Self>) {
+            let mut queue = self.queue.lock().unwrap();
+            if !queue.contains(&self.id) {
+                queue.push(self.id);
+            }
+        }
+    }
+
+    fn one_sample_on_a_model_executor(yields: bool, esc_polled_first: bool, lifo: bool) -> (Vec<&'static str>, u32) {
+        let flags = (Rc::new(Cell::new(false)), Rc::new(Cell::new(false)), Rc::new(RefCell::new(Vec::new())));
+        let (yields_flag, published, events) = flags.clone();
+        let (cells, mut task, fake) = setup_with(P_US as u32, FakeDelay, |_| Phases {
+            yields: flags.0,
+            published: flags.1,
+            events: flags.2,
+        });
+        fake.borrow_mut().every = u32::MAX;
+        for _ in 0..6 {
+            assert!(step(&mut task));
+        }
+        assert_eq!(status(cells).state, State::Ok);
+        events.borrow_mut().clear();
+        published.set(false);
+        yields_flag.set(yields);
+        let queue = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let wakers = [0, 1].map(|id| Waker::from(std::sync::Arc::new(Queued { queue: queue.clone(), id })));
+        let mut imu = pin!(task.once());
+        let esc_events = events.clone();
+        let mut esc = pin!(poll_fn(move |cx| {
+            if published.get() {
+                esc_events.borrow_mut().push("exchange");
+                Poll::Ready(())
+            } else {
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+        }));
+        let first_pass = if esc_polled_first { [1, 0] } else { [0, 1] };
+        *queue.lock().unwrap() = if lifo { first_pass.into_iter().rev().collect() } else { first_pass.to_vec() };
+        let (mut done, mut imu_polls) = ([false; 2], 0);
+        for _ in 0..8 {
+            let taken = core::mem::take(&mut *queue.lock().unwrap());
+            let order: Vec<usize> = if lifo { taken.into_iter().rev().collect() } else { taken };
+            for id in order {
+                let mut cx = Context::from_waker(&wakers[id]);
+                done[id] |= if id == 0 {
+                    imu_polls += 1;
+                    imu.as_mut().poll(&mut cx).is_ready()
+                } else {
+                    esc.as_mut().poll(&mut cx).is_ready()
+                };
+            }
+        }
+        assert_eq!(done, [true; 2]);
+        let events = events.borrow().clone();
+        (events, imu_polls)
+    }
+
+    #[test]
+    fn with_the_yields_a_task_waiting_for_the_publish_runs_between_step_and_log_whatever_the_run_queue_order() {
+        for (esc_polled_first, lifo) in [(false, false), (false, true), (true, false), (true, true)] {
+            let (events, imu_polls) = one_sample_on_a_model_executor(true, esc_polled_first, lifo);
+            assert_eq!(events, ["step", "exchange", "log"], "esc first {esc_polled_first}, lifo {lifo}");
+            assert_eq!(imu_polls, LOG_YIELDS + 1);
+        }
+        assert_eq!(LOG_YIELDS, 2);
+    }
+
+    #[test]
+    fn without_the_yields_the_log_runs_in_the_poll_of_the_step_before_any_other_task() {
+        for (esc_polled_first, lifo) in [(false, false), (false, true), (true, false), (true, true)] {
+            let (events, imu_polls) = one_sample_on_a_model_executor(false, esc_polled_first, lifo);
+            assert_eq!(events, ["step", "log", "exchange"], "esc first {esc_polled_first}, lifo {lifo}");
+            assert_eq!(imu_polls, 1);
+        }
     }
 }

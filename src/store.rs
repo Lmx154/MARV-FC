@@ -115,14 +115,20 @@ pub fn edge_stamp() -> bool {
     )
 }
 
+fn esc_sync_value() -> Option<i32> {
+    with(|params| match params.get_named(fw_settings::esc::SYNC) {
+        Some(ParamValue::I32(v)) => Some(v),
+        _ => None,
+    })
+    .flatten()
+}
+
 pub fn esc_sync() -> bool {
-    fw_settings::esc::sync(
-        with(|params| match params.get_named(fw_settings::esc::SYNC) {
-            Some(ParamValue::I32(v)) => Some(v),
-            _ => None,
-        })
-        .flatten(),
-    )
+    fw_settings::esc::sync(esc_sync_value())
+}
+
+pub fn esc_exchange_first() -> bool {
+    fw_settings::esc::exchange_first(esc_sync_value())
 }
 
 pub fn rate_p_lpf_hz() -> f32 {

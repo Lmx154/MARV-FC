@@ -237,6 +237,7 @@ fn core1_main(
     CORE1_ACTLR_READ.store(true, Ordering::Release);
     let (imu1_period_us, imu2_period_us) = (imu1_parts.setup.period_us, imu2_parts.setup.period_us);
     let rate_p_lpf_hz = imu1_parts.rate_p_lpf_hz;
+    let exchange_first = imu1_parts.exchange_first;
     let imu1 = imu1::adapter(imu1_parts);
     let imu2 = imu2::adapter(imu2_parts);
     let esc_sync = esc_parts.sync;
@@ -263,7 +264,7 @@ fn core1_main(
         if let Ok(token) = fbeat() {
             spawner.spawn(token);
         }
-        if let Ok(token) = imu1::task(imu1, imu1_period_us, rate_p_lpf_hz, flight_rc, steer) {
+        if let Ok(token) = imu1::task(imu1, imu1_period_us, rate_p_lpf_hz, exchange_first, flight_rc, steer) {
             spawner.spawn(token);
         }
         if let Ok(token) = imu2::task(imu2, imu2_period_us) {
@@ -1224,10 +1225,17 @@ async fn main(spawner: Spawner) {
         if rate_p_lpf_hz > 0.0 { "a PT1 of the bias-corrected gyro, once the flight step supplies it" } else { "the notched nav rates" }
     );
     let esc_sync = store::esc_sync();
+    let exchange_first = store::esc_exchange_first();
     defmt::info!(
         "[INFO] ESC_SYNC {=bool}: DShot frames sent {=str} (until the next reboot)",
         esc_sync,
-        if esc_sync { "after each flight step, 2 ms fallback" } else { "on a free 1 ms pace" }
+        if exchange_first {
+            "after each flight step and before its logging, 2 ms fallback"
+        } else if esc_sync {
+            "after each flight step, 2 ms fallback"
+        } else {
+            "on a free 1 ms pace"
+        }
     );
     #[cfg(feature = "fake-armed")]
     settings::fake_arm();
@@ -1245,6 +1253,7 @@ async fn main(spawner: Spawner) {
         setup: imu1_setup,
         stamp,
         rate_p_lpf_hz,
+        exchange_first,
     };
     let imu2_parts = imu2::Parts {
         spi: p.SPI1,
