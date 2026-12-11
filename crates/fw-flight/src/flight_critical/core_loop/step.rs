@@ -1078,6 +1078,7 @@ impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
             e.filter(|&(_, t)| t_us.saturating_sub(t) < self.notch_hold_us)
                 .map(|(erpm, _)| erpm as f32 * 2.0 / (poles as f32 * 60.0))
         });
+        self.controller.set_gyro_rates(self.estimator.gyro_rates());
         self.controller.set_rotor_hz(f1_hz, true);
         let demand = if nav.valid.covers(&setpoint.requires()) {
             self.controller.update(&nav, &setpoint, &self.limited)
