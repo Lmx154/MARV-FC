@@ -101,7 +101,7 @@ max = 12545   # 12289 + 256
 
 [class.bss_other]
 # the rest of .bss (statics, rings, buffers)
-max = 13355   # 13267 + 88 (T0 step profile: est-mahony measured 13355 B; 16 B step_profile::WINDOW, rest CORE1_VECTOR_TABLE 512 B alignment gap 404 -> 460 B and merged-global regrouping; owner approved limit changes 2026-12-10)
+max = 13363   # 13355 + 8 (L1 wiring: default ELF measured 13363 B; owner approved limit changes 2026-12-10)
 
 [class.uninit_defmt]
 # defmt-rtt's buffer
