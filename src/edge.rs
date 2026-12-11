@@ -7,7 +7,7 @@ use embassy_rp::pac;
 use embassy_rp::pac::common::{RW, Reg};
 use embassy_rp::pac::io::regs::Int;
 use embassy_rp::peripherals::{PIN_7, PIN_15};
-use fw_core::edge::{Blackout, EdgeSlot, Mark, Observer, Stamped};
+use fw_core::edge::{Blackout, EdgeSlot, Lags, Mark, Observer, Stamped};
 
 pub static IMU1: EdgeSlot = EdgeSlot::new();
 pub static IMU2: EdgeSlot = EdgeSlot::new();
@@ -16,6 +16,7 @@ pub static BARO: EdgeSlot = EdgeSlot::new();
 pub static MAG: EdgeSlot = EdgeSlot::new();
 pub static PPS: EdgeSlot = EdgeSlot::new();
 pub static CORE0_STAMP: AtomicBool = AtomicBool::new(false);
+pub static SLOW_EDGE_TIME: AtomicBool = AtomicBool::new(false);
 
 pub struct Pin {
     gpio: usize,
@@ -144,9 +145,46 @@ fn count(counter: &AtomicU32) {
     counter.store(counter.load(Ordering::Relaxed).wrapping_add(1), Ordering::Relaxed);
 }
 
+pub struct Timing {
+    at_edge: AtomicU32,
+    at_wake: AtomicU32,
+    lags: Lags,
+}
+
+impl Timing {
+    const fn new() -> Self {
+        Self {
+            at_edge: AtomicU32::new(0),
+            at_wake: AtomicU32::new(0),
+            lags: Lags::new(),
+        }
+    }
+}
+
+pub static BARO_TIMING: Timing = Timing::new();
+pub static MAG_TIMING: Timing = Timing::new();
+
+pub fn sample_us(timing: &Timing, edge_us: Option<u64>, wake_us: u64, read_us: u64, period_us: u32) -> u64 {
+    let paired_us = fw_core::edge::paired_us(edge_us, wake_us, read_us, period_us);
+    if let Some(edge_us) = paired_us {
+        timing.lags.add(wake_us - edge_us);
+    }
+    match paired_us.filter(|_| SLOW_EDGE_TIME.load(Ordering::Relaxed)) {
+        Some(edge_us) => {
+            count(&timing.at_edge);
+            edge_us
+        }
+        None => {
+            count(&timing.at_wake);
+            wake_us
+        }
+    }
+}
+
 pub struct Watch {
     observer: Observer<'static>,
     tally: &'static Tally,
+    edge_us: Option<u64>,
 }
 
 impl Watch {
@@ -155,6 +193,7 @@ impl Watch {
         CORE0_STAMP.load(Ordering::Relaxed).then(|| Self {
             observer: Observer::new(pin.slot, &BLACKOUT),
             tally,
+            edge_us: None,
         })
     }
 
@@ -171,7 +210,12 @@ impl Watch {
     }
 
     pub fn begin(&mut self) {
+        self.edge_us = None;
         self.observer.begin();
+    }
+
+    pub fn edge_us(&mut self) -> Option<u64> {
+        self.edge_us.take()
     }
 
     pub fn take(&mut self, wake_us: u64) -> Option<u64> {
@@ -194,6 +238,7 @@ impl Watch {
             let lag_us = u32::try_from(wake_us.saturating_sub(t_us)).unwrap_or(u32::MAX);
             self.tally.lag_max_us.fetch_max(lag_us, Ordering::Relaxed);
         }
+        self.edge_us = t_us;
         t_us
     }
 }
@@ -368,6 +413,21 @@ pub fn stat() {
             tally.blackouts.load(Ordering::Relaxed),
             tally.missing.load(Ordering::Relaxed),
             tally.lag_max_us.swap(0, Ordering::Relaxed)
+        );
+    }
+    for (name, pin, timing) in [("BARO", &BARO_PIN, &BARO_TIMING), ("MAG", &MAG_PIN, &MAG_TIMING)] {
+        let lags = timing.lags.drain();
+        defmt::info!(
+            "[STAT] {=str} sample time (SLOW_EDGE_TIME {=bool}): at the GPIO{=usize} edge {=u32}, at the wake (fallback) {=u32}; wake - edge over {=u32} paired samples: median {=u32}..{=u32} us, max {=u32} us (last 10 s window)",
+            name,
+            SLOW_EDGE_TIME.load(Ordering::Relaxed),
+            pin.gpio,
+            timing.at_edge.load(Ordering::Relaxed),
+            timing.at_wake.load(Ordering::Relaxed),
+            lags.count,
+            lags.median_from_us,
+            lags.median_to_us,
+            lags.max_us
         );
     }
 }

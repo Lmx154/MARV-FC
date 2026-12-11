@@ -163,7 +163,7 @@ mod tests {
     #[test]
     fn the_rate_p_filter_is_last_before_the_core0_edge_stamp_reboot_class_off_by_default_and_on_only_from_30_to_400_hz() {
         let def = &crate::TABLE[RATE_P_AT];
-        assert_eq!(RATE_P_AT, crate::COUNT - 2);
+        assert_eq!(RATE_P_AT, crate::COUNT - 3);
         assert_eq!((def.name, def.apply, def.device, def.calibration), (RATE_P_LPF, Apply::Reboot, 0, false));
         assert_eq!((def.default, def.min, def.max), (ParamValue::F32(0.0), ParamValue::F32(0.0), ParamValue::F32(400.0)));
         assert_eq!(rate_p_lpf_hz(None), 0.0);

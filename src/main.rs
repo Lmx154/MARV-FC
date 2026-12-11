@@ -1170,6 +1170,17 @@ async fn main(spawner: Spawner) {
         install_core0_vectors();
     }
     edge::prioritise_core0();
+    let slow_edge_time = store::slow_edge_time();
+    edge::SLOW_EDGE_TIME.store(slow_edge_time, Ordering::Relaxed);
+    defmt::info!(
+        "[INFO] SLOW_EDGE_TIME {=bool}: baro and mag samples timed {=str} (until the next reboot)",
+        slow_edge_time,
+        if slow_edge_time {
+            "at their data-ready edge when core 0 stamped it clean and the read ended within 3/4 of a period of it, at the task wake otherwise"
+        } else {
+            "at the task wake"
+        }
+    );
     defmt::info!(
         "[INFO] CORE0_EDGE_STAMP {=bool}: baro GPIO21, mag GPIO4 and PPS GPIO5 edges {=str} (until the next reboot)",
         core0_stamp,

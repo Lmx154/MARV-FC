@@ -194,6 +194,9 @@ pub trait DeviceAdapter {
     }
     fn counters(&self) -> AdapterCounters;
     fn to_flight(&mut self, sample: &Sample);
+    fn sample_us(&mut self, wake_us: u64, _read_us: u64) -> u64 {
+        wake_us
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -773,6 +776,7 @@ async fn read<A: DeviceAdapter>(
     let t_us = Instant::now().as_micros();
     match adapter.acquire().await {
         Ok(reading) => {
+            let sample_us = adapter.sample_us(t_us, Instant::now().as_micros());
             #[cfg(feature = "hil")]
             let reading = crate::hil::slow(reading, t_us);
             if let Some(last) = status.last_sample_us {
@@ -781,7 +785,7 @@ async fn read<A: DeviceAdapter>(
             status.last_sample_us = Some(t_us);
             #[cfg(feature = "hil")] let Some(reading) = reading else { status.samples = status.samples.wrapping_add(1); return Event::Good; }; let sample = Sample {
                 reading,
-                t_us,
+                t_us: sample_us,
                 seq: *seq,
                 source: Source::Hardware,
             };

@@ -153,6 +153,11 @@ impl DeviceAdapter for Bmm350Adapter {
         }
     }
 
+    fn sample_us(&mut self, wake_us: u64, read_us: u64) -> u64 {
+        let edge_us = self.edge.as_mut().and_then(crate::edge::Watch::edge_us);
+        crate::edge::sample_us(&crate::edge::MAG_TIMING, edge_us, wake_us, read_us, MAG.period_us())
+    }
+
     async fn start(&mut self) -> Result<(), StartFailure> {
         if GATE.dirty() {
             defmt::info!(

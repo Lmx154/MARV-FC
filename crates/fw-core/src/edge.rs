@@ -1,5 +1,5 @@
 use core::future::{Future, poll_fn};
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering, fence};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering, fence};
 use core::task::Poll;
 
 use atomic_waker::AtomicWaker;
@@ -253,6 +253,79 @@ impl<'a> Observer<'a> {
                 }
             }
         }
+    }
+}
+
+pub fn paired_us(edge_us: Option<u64>, wake_us: u64, read_us: u64, period_us: u32) -> Option<u64> {
+    let edge_us = edge_us?;
+    let window_us = u64::from(period_us - period_us / 4);
+    (edge_us <= wake_us && wake_us <= read_us && read_us - edge_us < window_us).then_some(edge_us)
+}
+
+pub const LAG_BIN_US: u32 = 16;
+
+pub const LAG_BINS: usize = 64;
+
+pub struct Lags {
+    bins: [AtomicU16; LAG_BINS],
+    max_us: AtomicU32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LagSummary {
+    pub count: u32,
+    pub median_from_us: u32,
+    pub median_to_us: u32,
+    pub max_us: u32,
+}
+
+impl Lags {
+    pub const fn new() -> Self {
+        Self {
+            bins: [const { AtomicU16::new(0) }; LAG_BINS],
+            max_us: AtomicU32::new(0),
+        }
+    }
+
+    pub fn add(&self, lag_us: u64) {
+        let lag_us = u32::try_from(lag_us).unwrap_or(u32::MAX);
+        let at = usize::try_from(lag_us / LAG_BIN_US).unwrap_or(LAG_BINS).min(LAG_BINS - 1);
+        if let Some(bin) = self.bins.get(at) {
+            let n = bin.load(Ordering::Relaxed);
+            bin.store(n.saturating_add(1), Ordering::Relaxed);
+        }
+        self.max_us.fetch_max(lag_us, Ordering::Relaxed);
+    }
+
+    pub fn drain(&self) -> LagSummary {
+        let mut counts = [0u16; LAG_BINS];
+        for (count, bin) in counts.iter_mut().zip(&self.bins) {
+            *count = bin.swap(0, Ordering::Relaxed);
+        }
+        let max_us = self.max_us.swap(0, Ordering::Relaxed);
+        let count = counts.iter().map(|&n| u32::from(n)).sum::<u32>();
+        let mut below = 0u32;
+        let at = counts
+            .iter()
+            .position(|&n| {
+                below += u32::from(n);
+                2 * below >= count && count > 0
+            })
+            .unwrap_or(0);
+        let from_us = at as u32 * LAG_BIN_US;
+        let to_us = if at == LAG_BINS - 1 { max_us } else { from_us + LAG_BIN_US };
+        LagSummary {
+            count,
+            median_from_us: if count == 0 { 0 } else { from_us },
+            median_to_us: if count == 0 { 0 } else { to_us.max(from_us) },
+            max_us,
+        }
+    }
+}
+
+impl Default for Lags {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -592,5 +665,72 @@ mod tests {
         assert_eq!(poll_once(&mut r.stamped), Poll::Ready(Mark::Level));
         r.slot.stamp(5_000, true);
         assert_eq!(poll_once(&mut r.stamped), Poll::Ready(Mark::Edge { t_us: 5_000 }));
+    }
+
+    #[test]
+    fn a_clean_edge_before_the_wake_times_the_sample_when_the_read_ends_within_three_quarters_of_a_period() {
+        assert_eq!(paired_us(Some(1_000), 1_150, 1_600, 20_000), Some(1_000));
+        assert_eq!(paired_us(Some(1_000), 1_000, 15_999, 20_000), Some(1_000));
+        assert_eq!(paired_us(Some(1_000), 1_150, 16_000, 20_000), None);
+        assert_eq!(paired_us(Some(1_000), 1_150, 30_000, 20_000), None);
+    }
+
+    #[test]
+    fn no_stamp_a_stamp_after_the_wake_or_a_read_before_the_wake_falls_back_to_the_wake() {
+        assert_eq!(paired_us(None, 1_150, 1_600, 20_000), None);
+        assert_eq!(paired_us(Some(1_151), 1_150, 1_600, 20_000), None);
+        assert_eq!(paired_us(Some(1_000), 1_150, 1_149, 20_000), None);
+        assert_eq!(paired_us(Some(1_000), 1_150, 1_600, 0), None);
+    }
+
+    #[test]
+    fn the_read_window_follows_the_period_of_the_configured_rate() {
+        assert_eq!(paired_us(Some(0), 100, 1_874, 2_500), Some(0));
+        assert_eq!(paired_us(Some(0), 100, 1_875, 2_500), None);
+        assert_eq!(paired_us(Some(0), 100, 7_499, 10_000), Some(0));
+        assert_eq!(paired_us(Some(0), 100, 7_500, 10_000), None);
+    }
+
+    #[test]
+    fn the_observer_stamp_of_the_wait_is_paired_once_and_a_stale_one_never() {
+        let (slot, _, mut obs) = observer();
+        obs.begin();
+        slot.stamp(5_000, true);
+        let edge_us = match obs.take() {
+            Mark::Edge { t_us } => Some(t_us),
+            _ => None,
+        };
+        assert_eq!(paired_us(edge_us, 5_120, 5_700, 10_000), Some(5_000));
+        obs.begin();
+        let again = match obs.take() {
+            Mark::Edge { t_us } => Some(t_us),
+            _ => None,
+        };
+        assert_eq!(paired_us(again, 15_120, 15_700, 10_000), None);
+    }
+
+    #[test]
+    fn the_lag_median_is_the_bin_of_the_middle_sample_and_the_max_is_exact_and_drain_clears_both() {
+        let lags = Lags::new();
+        assert_eq!(lags.drain(), LagSummary { count: 0, median_from_us: 0, median_to_us: 0, max_us: 0 });
+        for lag_us in [3, 40, 41, 47, 900] {
+            lags.add(lag_us);
+        }
+        assert_eq!(lags.drain(), LagSummary { count: 5, median_from_us: 32, median_to_us: 48, max_us: 900 });
+        assert_eq!(lags.drain().count, 0);
+        for lag_us in [10, 20] {
+            lags.add(lag_us);
+        }
+        assert_eq!(lags.drain(), LagSummary { count: 2, median_from_us: 0, median_to_us: 16, max_us: 20 });
+    }
+
+    #[test]
+    fn lags_past_the_last_bin_count_there_with_the_max_as_its_top() {
+        let lags = Lags::new();
+        for lag_us in [5_000, 7_000, u64::MAX] {
+            lags.add(lag_us);
+        }
+        let top_us = (LAG_BINS as u32 - 1) * LAG_BIN_US;
+        assert_eq!(lags.drain(), LagSummary { count: 3, median_from_us: top_us, median_to_us: u32::MAX, max_us: u32::MAX });
     }
 }

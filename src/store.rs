@@ -145,6 +145,16 @@ pub fn core0_edge_stamp() -> bool {
     )
 }
 
+pub fn slow_edge_time() -> bool {
+    fw_settings::gnss::slow_edge_time(
+        with(|params| match params.get_named(fw_settings::gnss::SLOW_EDGE_TIME) {
+            Some(ParamValue::I32(v)) => Some(v),
+            _ => None,
+        })
+        .flatten(),
+    )
+}
+
 pub fn board() -> fw_core::rotation::Rotation {
     fw_settings::imu::board_rotation(
         with(

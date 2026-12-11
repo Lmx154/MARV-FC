@@ -94,11 +94,23 @@ pub const CORE0_EDGE_STAMP: &str = "CORE0_EDGE_STAMP";
 
 pub const CORE0_COUNT: usize = 1;
 
-pub const CORE0_AT: usize = crate::COUNT - CORE0_COUNT;
+pub const CORE0_AT: usize = SLOW_AT - CORE0_COUNT;
 
 pub static CORE0_TABLE: [ParamDef; CORE0_COUNT] = [ParamDef::i32(CORE0_EDGE_STAMP, 0, 1, 0, 1, Apply::Reboot)];
 
 pub fn core0_edge_stamp(value: Option<i32>) -> bool {
+    value != Some(0)
+}
+
+pub const SLOW_EDGE_TIME: &str = "SLOW_EDGE_TIME";
+
+pub const SLOW_COUNT: usize = 1;
+
+pub const SLOW_AT: usize = crate::COUNT - SLOW_COUNT;
+
+pub static SLOW_TABLE: [ParamDef; SLOW_COUNT] = [ParamDef::i32(SLOW_EDGE_TIME, 0, 1, 0, 1, Apply::Reboot)];
+
+pub fn slow_edge_time(value: Option<i32>) -> bool {
     value != Some(0)
 }
 
@@ -382,9 +394,9 @@ mod tests {
     }
 
     #[test]
-    fn the_core0_edge_stamp_is_the_last_parameter_reboot_class_on_by_default_and_only_0_turns_it_off() {
+    fn the_core0_edge_stamp_is_last_before_the_slow_edge_time_reboot_class_on_by_default_and_only_0_turns_it_off() {
         let def = &crate::TABLE[CORE0_AT];
-        assert_eq!(CORE0_AT, crate::COUNT - 1);
+        assert_eq!(CORE0_AT, crate::COUNT - 2);
         assert_eq!((def.name, def.apply, def.device, def.calibration), (CORE0_EDGE_STAMP, Apply::Reboot, 0, false));
         assert_eq!((def.default, def.min, def.max), (ParamValue::I32(1), ParamValue::I32(0), ParamValue::I32(1)));
         assert!(CORE0_EDGE_STAMP.len() <= 16);
@@ -393,6 +405,22 @@ mod tests {
         assert!(!core0_edge_stamp(Some(0)));
         let mut p = Params::<{ crate::COUNT }>::new(&crate::TABLE).unwrap();
         let i = p.find(&mavlink_device::ParamName::new(CORE0_EDGE_STAMP).unwrap()).unwrap();
+        assert_eq!(p.set(i, ParamValue::I32(2)), Err(ParamError::OutOfRange));
+        assert_eq!(p.set(i, ParamValue::I32(0)), Ok(ParamValue::I32(0)));
+    }
+
+    #[test]
+    fn the_slow_edge_time_is_the_last_parameter_reboot_class_on_by_default_and_only_0_turns_it_off() {
+        let def = &crate::TABLE[SLOW_AT];
+        assert_eq!(SLOW_AT, crate::COUNT - 1);
+        assert_eq!((def.name, def.apply, def.device, def.calibration), (SLOW_EDGE_TIME, Apply::Reboot, 0, false));
+        assert_eq!((def.default, def.min, def.max), (ParamValue::I32(1), ParamValue::I32(0), ParamValue::I32(1)));
+        assert!(SLOW_EDGE_TIME.len() <= 16);
+        assert!(slow_edge_time(None));
+        assert!(slow_edge_time(Some(1)));
+        assert!(!slow_edge_time(Some(0)));
+        let mut p = Params::<{ crate::COUNT }>::new(&crate::TABLE).unwrap();
+        let i = p.find(&mavlink_device::ParamName::new(SLOW_EDGE_TIME).unwrap()).unwrap();
         assert_eq!(p.set(i, ParamValue::I32(2)), Err(ParamError::OutOfRange));
         assert_eq!(p.set(i, ParamValue::I32(0)), Ok(ParamValue::I32(0)));
     }
