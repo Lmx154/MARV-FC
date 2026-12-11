@@ -77,7 +77,7 @@ use fw_core::watchdog::task;
 use fw_core::xcore::Kick;
 use fw_flight::tagged;
 use mavlink_device::dialect::{
-    HIGHRES_IMU_DATA, HOME_POSITION_DATA, HighresImuUpdatedFlags, MavSeverity, MavState, MavSysStatusSensor,
+    BATTERY_STATUS_DATA, HIGHRES_IMU_DATA, HOME_POSITION_DATA, HighresImuUpdatedFlags, MavSeverity, MavState, MavSysStatusSensor,
     RC_CHANNELS_DATA, SCALED_IMU2_DATA, SCALED_PRESSURE_DATA, SYS_STATUS_DATA,
 };
 use mavlink_device::marv::MARV_DEVICE_STATUS_DATA;
@@ -394,6 +394,36 @@ pub fn push_sys_status(now_us: u64, out: &mut Outgoing<'_>) -> bool {
         current_battery,
         battery_remaining: -1,
         ..SYS_STATUS_DATA::DEFAULT
+    })
+    .is_ok()
+}
+
+pub fn push_battery_status(now_us: u64, out: &mut Outgoing<'_>) -> bool {
+    let (voltage_mv, current_battery) = match BATT.latest.try_get() {
+        Some(Sample {
+            reading:
+                Reading::Batt {
+                    voltage_v,
+                    current_a,
+                },
+            t_us,
+            ..
+        }) if now_us.saturating_sub(t_us) < STALE_US => (
+            (voltage_v * 1000.0).clamp(0.0, 65_534.0) as u16,
+            (current_a * 100.0).clamp(-32_768.0, 32_767.0) as i16,
+        ),
+        _ => (u16::MAX, -1),
+    };
+    let mut voltages = [u16::MAX; 10];
+    voltages[0] = voltage_mv;
+    out.push(&BATTERY_STATUS_DATA {
+        current_consumed: -1,
+        energy_consumed: -1,
+        temperature: i16::MAX,
+        voltages,
+        current_battery,
+        battery_remaining: -1,
+        ..BATTERY_STATUS_DATA::DEFAULT
     })
     .is_ok()
 }

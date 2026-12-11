@@ -47,7 +47,7 @@ const RX_GPIO: usize = 17;
 const RING_LEN: usize = 256;
 static TX_BUF: StaticCell<[u8; RING_LEN]> = StaticCell::new();
 static RX_BUF: StaticCell<[u8; RING_LEN]> = StaticCell::new();
-static SLOTS: StaticCell<[StreamSlot; 8]> = StaticCell::new();
+static SLOTS: StaticCell<[StreamSlot; 9]> = StaticCell::new();
 
 const SYS_STATUS_ID: u32 = 1;
 const DEVICE_STATUS_ID: u32 = 42421;
@@ -56,7 +56,8 @@ const HIGHRES_IMU_ID: u32 = 105;
 const SCALED_IMU2_ID: u32 = 116;
 const SCALED_PRESSURE_ID: u32 = 29;
 const HOME_POSITION_ID: u32 = 242;
-const RADIO_STREAMS: [(u32, i32); 8] = [
+const BATTERY_STATUS_ID: u32 = 147;
+const RADIO_STREAMS: [(u32, i32); 9] = [
     (SYS_STATUS_ID, 1_000_000),
     (DEVICE_STATUS_ID, 1_000_000),
     (GPS_RAW_INT_ID, 2_000_000),
@@ -64,6 +65,7 @@ const RADIO_STREAMS: [(u32, i32); 8] = [
     (SCALED_IMU2_ID, 1_000_000),
     (SCALED_PRESSURE_ID, 1_000_000),
     (HOME_POSITION_ID, 2_000_000),
+    (BATTERY_STATUS_ID, 1_000_000),
     (crate::mission::SLOT_ID, crate::mission::RADIO_INTERVAL_US),
 ];
 const FRESH_US: u64 = 1_000_000;
@@ -545,6 +547,7 @@ impl Telemetry for RadioBoard {
     fn sample(&mut self, message_id: u32, now_us: u64, out: &mut Outgoing<'_>) -> bool {
         match message_id {
             SYS_STATUS_ID => crate::push_sys_status(now_us, out),
+            BATTERY_STATUS_ID => crate::push_battery_status(now_us, out),
             GPS_RAW_INT_ID => crate::push_gps_raw_int(now_us, out),
             HIGHRES_IMU_ID => crate::push_highres_imu(now_us, out),
             SCALED_IMU2_ID => crate::push_scaled_imu2(now_us, out),
