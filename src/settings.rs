@@ -116,10 +116,12 @@ fn guarded(flash: &mut Chip, op: Op<'_>) -> Result<(), &'static str> {
         );
         return Err("refused by the range guard");
     }
+    crate::edge::BLACKOUT.begin();
     let result = match op {
         Op::Erase { from, to } => flash.blocking_erase(from, to),
         Op::Program { offset, bytes } => flash.blocking_write(offset, bytes),
     };
+    crate::edge::BLACKOUT.end();
     crate::psram::after_flash_op();
     result.map_err(|e| {
         defmt::error!("[INFO] settings: {=str} failed: {}", what, e);

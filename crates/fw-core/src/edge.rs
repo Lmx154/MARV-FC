@@ -1,52 +1,73 @@
-use core::future::poll_fn;
+use core::future::{Future, poll_fn};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering, fence};
-use core::task::{Poll, Waker};
+use core::task::Poll;
 
 use atomic_waker::AtomicWaker;
 
 const READ_ATTEMPTS: u32 = 4;
 
+pub const STORM_EDGES: u32 = 4;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Edge {
     pub t_us: u64,
-    pub count: u32,
+    pub seq: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mark {
+    Level,
+    Edge { t_us: u64 },
+    Blackout { t_us: u64 },
 }
 
 pub struct EdgeSlot {
-    armed: AtomicBool,
     seq: AtomicU32,
     lo: AtomicU32,
     hi: AtomicU32,
+    consumed: AtomicU32,
+    storms: AtomicU32,
+    armed: AtomicBool,
     waker: AtomicWaker,
 }
 
 impl EdgeSlot {
     pub const fn new() -> Self {
         Self {
-            armed: AtomicBool::new(false),
             seq: AtomicU32::new(0),
             lo: AtomicU32::new(0),
             hi: AtomicU32::new(0),
+            consumed: AtomicU32::new(0),
+            storms: AtomicU32::new(0),
+            armed: AtomicBool::new(false),
             waker: AtomicWaker::new(),
         }
-    }
-
-    pub fn arm(&self) {
-        self.armed.store(true, Ordering::Release);
     }
 
     pub fn armed(&self) -> bool {
         self.armed.load(Ordering::Acquire)
     }
 
-    pub fn stamp(&self, t_us: u64) {
+    pub fn storms(&self) -> u32 {
+        self.storms.load(Ordering::Relaxed)
+    }
+
+    pub fn stamp(&self, t_us: u64, guarded: bool) -> bool {
         let seq = self.seq.load(Ordering::Relaxed);
         self.seq.store(seq.wrapping_add(1), Ordering::Relaxed);
         fence(Ordering::Release);
         self.lo.store(t_us as u32, Ordering::Relaxed);
         self.hi.store((t_us >> 32) as u32, Ordering::Relaxed);
-        self.seq.store(seq.wrapping_add(2), Ordering::Release);
+        let seq = seq.wrapping_add(2);
+        self.seq.store(seq, Ordering::Release);
+        let unconsumed = seq.wrapping_sub(self.consumed.load(Ordering::Relaxed)) / 2;
+        let keep = !guarded || unconsumed <= STORM_EDGES;
+        if !keep {
+            self.armed.store(false, Ordering::Release);
+            self.storms.store(self.storms().wrapping_add(1), Ordering::Relaxed);
+        }
         self.waker.wake();
+        keep
     }
 
     pub fn read(&self) -> Option<Edge> {
@@ -61,15 +82,24 @@ impl EdgeSlot {
             if self.seq.load(Ordering::Relaxed) == before {
                 return Some(Edge {
                     t_us: u64::from(hi) << 32 | u64::from(lo),
-                    count: before / 2,
+                    seq: before,
                 });
             }
         }
         None
     }
 
-    fn register(&self, waker: &Waker) {
-        self.waker.register(waker);
+    fn arm(&self) {
+        self.consumed.store(self.seq.load(Ordering::Acquire) & !1, Ordering::Relaxed);
+        self.armed.store(true, Ordering::Release);
+    }
+
+    fn consume(&self, seq: u32) {
+        self.consumed.store(seq, Ordering::Relaxed);
+    }
+
+    fn consumed(&self) -> u32 {
+        self.consumed.load(Ordering::Relaxed)
     }
 }
 
@@ -79,67 +109,111 @@ impl Default for EdgeSlot {
     }
 }
 
-pub trait Level {
-    fn is_high(&self) -> bool;
+pub struct Blackout {
+    seq: AtomicU32,
 }
 
-pub struct Stamped<'a, L> {
-    line: L,
-    slot: &'a EdgeSlot,
-    consumed: u32,
-}
-
-impl<'a, L: Level> Stamped<'a, L> {
-    pub fn new(line: L, slot: &'a EdgeSlot) -> Self {
-        slot.arm();
-        let consumed = slot.read().map_or(0, |e| e.count);
+impl Blackout {
+    pub const fn new() -> Self {
         Self {
-            line,
+            seq: AtomicU32::new(0),
+        }
+    }
+
+    pub fn begin(&self) {
+        self.seq.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub fn end(&self) {
+        self.seq.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub fn read(&self) -> u32 {
+        self.seq.load(Ordering::Acquire)
+    }
+}
+
+impl Default for Blackout {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub trait Pad {
+    fn is_high(&self) -> bool;
+    fn arm(&self);
+}
+
+pub struct Stamped<'a, P> {
+    pad: P,
+    slot: &'a EdgeSlot,
+    blackout: &'a Blackout,
+    seen: u32,
+}
+
+impl<'a, P: Pad> Stamped<'a, P> {
+    pub fn new(pad: P, slot: &'a EdgeSlot, blackout: &'a Blackout) -> Self {
+        Self {
+            pad,
             slot,
-            consumed,
+            blackout,
+            seen: blackout.read(),
         }
     }
 
     pub fn is_high(&self) -> bool {
-        self.line.is_high()
+        self.pad.is_high()
     }
 
-    pub async fn wait(&mut self) -> Option<u64> {
-        let seen = self.slot.read().map(|e| e.count);
-        if !self.line.is_high()
-            && let Some(count) = seen
+    pub fn wait(&mut self) -> impl Future<Output = Mark> + '_ {
+        if !self.slot.armed() {
+            self.slot.arm();
+            self.pad.arm();
+        }
+        if !self.pad.is_high()
+            && let Some(edge) = self.slot.read()
         {
-            self.consumed = count;
+            self.slot.consume(edge.seq);
         }
         poll_fn(|cx| {
-            self.slot.register(cx.waker());
-            if let Some(t_us) = self.fresh() {
-                return Poll::Ready(Some(t_us));
+            self.slot.waker.register(cx.waker());
+            if let Some(edge) = self.fresh() {
+                let t_us = self.slot.armed().then_some(edge.t_us);
+                return Poll::Ready(self.finish(t_us));
             }
-            if self.line.is_high() {
-                return Poll::Ready(self.fresh());
+            if self.pad.is_high() {
+                return Poll::Ready(self.finish(None));
             }
             Poll::Pending
         })
-        .await
     }
 
-    fn fresh(&mut self) -> Option<u64> {
+    fn fresh(&self) -> Option<Edge> {
         let edge = self.slot.read()?;
-        if edge.count == self.consumed {
+        if edge.seq == self.slot.consumed() {
             return None;
         }
-        self.consumed = edge.count;
-        Some(edge.t_us)
+        self.slot.consume(edge.seq);
+        Some(edge)
+    }
+
+    fn finish(&mut self, t_us: Option<u64>) -> Mark {
+        let now = self.blackout.read();
+        let clear = now == self.seen && now & 1 == 0;
+        self.seen = now;
+        match t_us {
+            None => Mark::Level,
+            Some(t_us) if clear => Mark::Edge { t_us },
+            Some(t_us) => Mark::Blackout { t_us },
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core::future::Future;
     use core::pin::pin;
-    use core::task::Context;
+    use core::task::{Context, Waker};
     use std::boxed::Box;
     use std::cell::Cell;
     use std::rc::Rc;
@@ -148,11 +222,18 @@ mod tests {
     use std::task::Wake;
 
     #[derive(Clone)]
-    struct FakeLine(Rc<Cell<bool>>);
+    struct FakePad {
+        level: Rc<Cell<bool>>,
+        arms: Rc<Cell<u32>>,
+    }
 
-    impl Level for FakeLine {
+    impl Pad for FakePad {
         fn is_high(&self) -> bool {
-            self.0.get()
+            self.level.get()
+        }
+
+        fn arm(&self) {
+            self.arms.set(self.arms.get() + 1);
         }
     }
 
@@ -164,110 +245,241 @@ mod tests {
         }
     }
 
-    fn setup() -> (&'static EdgeSlot, Rc<Cell<bool>>, Stamped<'static, FakeLine>) {
-        let slot: &'static EdgeSlot = Box::leak(Box::new(EdgeSlot::new()));
-        let level = Rc::new(Cell::new(false));
-        let stamped = Stamped::new(FakeLine(level.clone()), slot);
-        (slot, level, stamped)
+    struct Rig {
+        slot: &'static EdgeSlot,
+        blackout: &'static Blackout,
+        level: Rc<Cell<bool>>,
+        arms: Rc<Cell<u32>>,
+        stamped: Stamped<'static, FakePad>,
     }
 
-    fn poll_once(stamped: &mut Stamped<'static, FakeLine>) -> Poll<Option<u64>> {
+    fn rig() -> Rig {
+        let slot: &'static EdgeSlot = Box::leak(Box::new(EdgeSlot::new()));
+        let blackout: &'static Blackout = Box::leak(Box::new(Blackout::new()));
+        let pad = FakePad {
+            level: Rc::new(Cell::new(false)),
+            arms: Rc::new(Cell::new(0)),
+        };
+        let (level, arms) = (pad.level.clone(), pad.arms.clone());
+        let mut stamped = Stamped::new(pad, slot, blackout);
+        assert_eq!(poll_once(&mut stamped), Poll::Pending);
+        Rig {
+            slot,
+            blackout,
+            level,
+            arms,
+            stamped,
+        }
+    }
+
+    fn poll_once(stamped: &mut Stamped<'static, FakePad>) -> Poll<Mark> {
         let mut fut = pin!(stamped.wait());
         fut.as_mut().poll(&mut Context::from_waker(Waker::noop()))
     }
 
     #[test]
-    fn a_stamp_round_trips_through_the_slot_with_64_bits_and_counts_edges() {
+    fn a_stamp_round_trips_through_the_slot_with_64_bits_and_counts_edges_in_steps_of_2() {
         let slot = EdgeSlot::new();
-        assert_eq!(slot.read(), Some(Edge { t_us: 0, count: 0 }));
-        slot.stamp(0x1_2345_6789);
-        assert_eq!(slot.read(), Some(Edge { t_us: 0x1_2345_6789, count: 1 }));
-        slot.stamp(u64::MAX);
-        assert_eq!(slot.read(), Some(Edge { t_us: u64::MAX, count: 2 }));
+        assert_eq!(slot.read(), Some(Edge { t_us: 0, seq: 0 }));
+        assert!(slot.stamp(0x1_2345_6789, false));
+        assert_eq!(slot.read(), Some(Edge { t_us: 0x1_2345_6789, seq: 2 }));
+        assert!(slot.stamp(u64::MAX, false));
+        assert_eq!(slot.read(), Some(Edge { t_us: u64::MAX, seq: 4 }));
     }
 
     #[test]
     fn a_read_during_a_write_gives_no_stamp() {
         let slot = EdgeSlot::new();
-        slot.stamp(10);
+        slot.stamp(10, false);
         slot.seq.fetch_add(1, Ordering::Relaxed);
         assert_eq!(slot.read(), None);
         slot.seq.fetch_add(1, Ordering::Relaxed);
-        assert_eq!(slot.read().map(|e| e.count), Some(2));
+        assert_eq!(slot.read().map(|e| e.seq), Some(4));
     }
 
     #[test]
-    fn new_arms_the_slot_and_takes_the_stamps_before_it_as_consumed() {
+    fn the_first_wait_arms_the_slot_and_the_pad_and_takes_the_stamps_before_it_as_consumed() {
         let slot: &'static EdgeSlot = Box::leak(Box::new(EdgeSlot::new()));
-        slot.stamp(5);
+        let blackout: &'static Blackout = Box::leak(Box::new(Blackout::new()));
+        slot.stamp(5, true);
+        let pad = FakePad {
+            level: Rc::new(Cell::new(true)),
+            arms: Rc::new(Cell::new(0)),
+        };
+        let arms = pad.arms.clone();
+        let mut stamped = Stamped::new(pad, slot, blackout);
         assert!(!slot.armed());
-        let level = Rc::new(Cell::new(false));
-        let mut stamped = Stamped::new(FakeLine(level), slot);
+        assert_eq!(arms.get(), 0);
+        assert_eq!(poll_once(&mut stamped), Poll::Ready(Mark::Level));
         assert!(slot.armed());
-        assert_eq!(poll_once(&mut stamped), Poll::Pending);
+        assert_eq!(arms.get(), 1);
+        assert_eq!(poll_once(&mut stamped), Poll::Ready(Mark::Level));
+        assert_eq!(arms.get(), 1);
     }
 
     #[test]
     fn an_edge_while_waiting_wakes_the_waiter_and_delivers_its_stamp_once() {
-        let (slot, level, mut stamped) = setup();
+        let mut r = rig();
         let count = Arc::new(Count(AtomicUsize::new(0)));
         let waker = Waker::from(count.clone());
         let mut cx = Context::from_waker(&waker);
         {
-            let mut fut = pin!(stamped.wait());
+            let mut fut = pin!(r.stamped.wait());
             assert_eq!(fut.as_mut().poll(&mut cx), Poll::Pending);
-            level.set(true);
-            slot.stamp(1_000);
+            r.level.set(true);
+            assert!(r.slot.stamp(1_000, true));
             assert_eq!(count.0.load(Ordering::Relaxed), 1);
-            assert_eq!(fut.as_mut().poll(&mut cx), Poll::Ready(Some(1_000)));
+            assert_eq!(fut.as_mut().poll(&mut cx), Poll::Ready(Mark::Edge { t_us: 1_000 }));
         }
-        assert_eq!(poll_once(&mut stamped), Poll::Ready(None));
-        level.set(false);
-        assert_eq!(poll_once(&mut stamped), Poll::Pending);
+        assert_eq!(poll_once(&mut r.stamped), Poll::Ready(Mark::Level));
+        r.level.set(false);
+        assert_eq!(poll_once(&mut r.stamped), Poll::Pending);
     }
 
     #[test]
     fn a_stamp_taken_before_the_wait_with_the_line_still_high_is_delivered_at_once() {
-        let (slot, level, mut stamped) = setup();
-        level.set(true);
-        slot.stamp(2_000);
-        assert_eq!(poll_once(&mut stamped), Poll::Ready(Some(2_000)));
+        let mut r = rig();
+        r.level.set(true);
+        r.slot.stamp(2_000, true);
+        assert_eq!(poll_once(&mut r.stamped), Poll::Ready(Mark::Edge { t_us: 2_000 }));
     }
 
     #[test]
     fn a_line_high_with_no_stamp_completes_without_one_so_a_lost_edge_never_stalls() {
-        let (_slot, level, mut stamped) = setup();
-        level.set(true);
-        assert_eq!(poll_once(&mut stamped), Poll::Ready(None));
-        assert_eq!(poll_once(&mut stamped), Poll::Ready(None));
+        let mut r = rig();
+        r.level.set(true);
+        assert_eq!(poll_once(&mut r.stamped), Poll::Ready(Mark::Level));
+        assert_eq!(poll_once(&mut r.stamped), Poll::Ready(Mark::Level));
     }
 
     #[test]
     fn a_stamp_whose_line_is_already_low_at_the_wait_is_stale_and_does_not_complete_it() {
-        let (slot, level, mut stamped) = setup();
-        slot.stamp(3_000);
-        assert_eq!(poll_once(&mut stamped), Poll::Pending);
-        level.set(true);
-        assert_eq!(poll_once(&mut stamped), Poll::Ready(None));
+        let mut r = rig();
+        r.slot.stamp(3_000, true);
+        assert_eq!(poll_once(&mut r.stamped), Poll::Pending);
+        r.level.set(true);
+        assert_eq!(poll_once(&mut r.stamped), Poll::Ready(Mark::Level));
     }
 
     #[test]
     fn an_edge_after_a_pending_poll_with_the_line_low_again_still_completes_the_wait() {
-        let (slot, level, mut stamped) = setup();
-        let mut fut = pin!(stamped.wait());
+        let mut r = rig();
+        let mut fut = pin!(r.stamped.wait());
         let mut cx = Context::from_waker(Waker::noop());
         assert_eq!(fut.as_mut().poll(&mut cx), Poll::Pending);
-        slot.stamp(4_000);
-        level.set(false);
-        assert_eq!(fut.as_mut().poll(&mut cx), Poll::Ready(Some(4_000)));
+        r.slot.stamp(4_000, true);
+        r.level.set(false);
+        assert_eq!(fut.as_mut().poll(&mut cx), Poll::Ready(Mark::Edge { t_us: 4_000 }));
     }
 
     #[test]
     fn two_edges_before_one_wait_deliver_the_later_stamp() {
-        let (slot, level, mut stamped) = setup();
-        level.set(true);
-        slot.stamp(5_000);
-        slot.stamp(6_250);
-        assert_eq!(poll_once(&mut stamped), Poll::Ready(Some(6_250)));
+        let mut r = rig();
+        r.level.set(true);
+        r.slot.stamp(5_000, true);
+        r.slot.stamp(6_250, true);
+        assert_eq!(poll_once(&mut r.stamped), Poll::Ready(Mark::Edge { t_us: 6_250 }));
+    }
+
+    #[test]
+    fn a_guarded_line_disarms_on_the_fifth_unconsumed_edge_counts_it_and_rearms_at_the_next_wait() {
+        let mut r = rig();
+        r.level.set(true);
+        assert_eq!(poll_once(&mut r.stamped), Poll::Ready(Mark::Level));
+        for i in 1..=STORM_EDGES {
+            assert!(r.slot.stamp(u64::from(i), true));
+        }
+        assert!(r.slot.armed());
+        assert!(!r.slot.stamp(5, true));
+        assert!(!r.slot.armed());
+        assert_eq!(r.slot.storms(), 1);
+        assert_eq!(r.arms.get(), 1);
+        assert_eq!(poll_once(&mut r.stamped), Poll::Ready(Mark::Level));
+        assert!(r.slot.armed());
+        assert_eq!(r.arms.get(), 2);
+        r.slot.stamp(7_000, true);
+        assert_eq!(poll_once(&mut r.stamped), Poll::Ready(Mark::Edge { t_us: 7_000 }));
+        assert_eq!(r.slot.storms(), 1);
+    }
+
+    #[test]
+    fn a_disarm_while_waiting_completes_the_wait_without_a_stamp() {
+        let mut r = rig();
+        let mut fut = pin!(r.stamped.wait());
+        let mut cx = Context::from_waker(Waker::noop());
+        assert_eq!(fut.as_mut().poll(&mut cx), Poll::Pending);
+        for i in 0..=STORM_EDGES {
+            r.slot.stamp(u64::from(i), true);
+        }
+        assert!(!r.slot.armed());
+        assert_eq!(fut.as_mut().poll(&mut cx), Poll::Ready(Mark::Level));
+        assert_eq!(r.slot.storms(), 1);
+    }
+
+    #[test]
+    fn consumed_edges_keep_a_guarded_line_armed_and_an_unguarded_line_never_disarms() {
+        let mut r = rig();
+        r.level.set(true);
+        for i in 0..100u64 {
+            r.slot.stamp(i + 1, true);
+            assert_eq!(poll_once(&mut r.stamped), Poll::Ready(Mark::Edge { t_us: i + 1 }));
+        }
+        assert_eq!(r.slot.storms(), 0);
+        let slot = EdgeSlot::new();
+        for i in 0..100u64 {
+            assert!(slot.stamp(i, false));
+        }
+        assert_eq!(slot.storms(), 0);
+    }
+
+    #[test]
+    fn the_storm_guard_counts_unconsumed_edges_across_the_sequence_wrap() {
+        let slot = EdgeSlot::new();
+        slot.seq.store(u32::MAX - 3, Ordering::Relaxed);
+        slot.arm();
+        for _ in 0..STORM_EDGES {
+            assert!(slot.stamp(1, true));
+        }
+        assert!(!slot.stamp(1, true));
+    }
+
+    #[test]
+    fn a_stamp_taken_across_a_flash_blackout_is_marked_and_the_next_one_is_clear() {
+        let mut r = rig();
+        r.level.set(true);
+        r.slot.stamp(1_000, true);
+        r.blackout.begin();
+        r.blackout.end();
+        assert_eq!(poll_once(&mut r.stamped), Poll::Ready(Mark::Blackout { t_us: 1_000 }));
+        r.slot.stamp(2_000, true);
+        assert_eq!(poll_once(&mut r.stamped), Poll::Ready(Mark::Edge { t_us: 2_000 }));
+    }
+
+    #[test]
+    fn a_stamp_taken_or_consumed_inside_a_blackout_is_marked_until_one_whole_wait_follows_its_end() {
+        let mut r = rig();
+        r.level.set(true);
+        r.blackout.begin();
+        r.slot.stamp(1_000, true);
+        assert_eq!(poll_once(&mut r.stamped), Poll::Ready(Mark::Blackout { t_us: 1_000 }));
+        r.slot.stamp(2_000, true);
+        assert_eq!(poll_once(&mut r.stamped), Poll::Ready(Mark::Blackout { t_us: 2_000 }));
+        r.blackout.end();
+        r.slot.stamp(3_000, true);
+        assert_eq!(poll_once(&mut r.stamped), Poll::Ready(Mark::Blackout { t_us: 3_000 }));
+        r.slot.stamp(4_000, true);
+        assert_eq!(poll_once(&mut r.stamped), Poll::Ready(Mark::Edge { t_us: 4_000 }));
+    }
+
+    #[test]
+    fn a_blackout_between_two_level_wakes_marks_nothing() {
+        let mut r = rig();
+        r.level.set(true);
+        assert_eq!(poll_once(&mut r.stamped), Poll::Ready(Mark::Level));
+        r.blackout.begin();
+        r.blackout.end();
+        assert_eq!(poll_once(&mut r.stamped), Poll::Ready(Mark::Level));
+        r.slot.stamp(5_000, true);
+        assert_eq!(poll_once(&mut r.stamped), Poll::Ready(Mark::Edge { t_us: 5_000 }));
     }
 }

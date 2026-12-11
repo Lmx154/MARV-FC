@@ -112,6 +112,7 @@ pub static CORE1_DMA_IRQ1: AtomicU8 = AtomicU8::new(0);
 static CORE1_PIO2_IRQ0: AtomicU8 = AtomicU8::new(0);
 static CORE1_VTOR: AtomicU32 = AtomicU32::new(0);
 static CORE1_EDGE: AtomicU32 = AtomicU32::new(0);
+static CORE1_PRIORITIES: AtomicU32 = AtomicU32::new(0);
 
 const CORE1_VECTORS: usize = 128;
 #[repr(C, align(512))]
@@ -228,6 +229,7 @@ fn core1_main(
     };
     CORE1_VTOR.store(vtor, Ordering::Release);
     CORE1_EDGE.store(edge::handler as *const () as usize as u32, Ordering::Release);
+    edge::prioritise(&edge::CORE1_PRIORITIES);
     CORE1_ACTLR.store(read_actlr(), Ordering::Relaxed);
     CORE1_ACTLR_READ.store(true, Ordering::Release);
     let (imu1_period_us, imu2_period_us) = (imu1_parts.setup.period_us, imu2_parts.setup.period_us);
@@ -247,6 +249,7 @@ fn core1_main(
         1 + u8::from(interrupt::DMA_IRQ_1.is_enabled()),
         Ordering::Release,
     );
+    CORE1_PRIORITIES.store(edge::priorities(&edge::CORE1_PRIORITIES), Ordering::Release);
     let dma_on = interrupt::DMA_IRQ_0.is_enabled();
     CORE1_DMA_IRQ0.store(1 + u8::from(dma_on), Ordering::Release);
     let executor = EXECUTOR1.init(Executor::new());
@@ -1036,6 +1039,7 @@ async fn supervise() -> ! {
                 );
             }
             devices.stat(now);
+            edge::stat();
             rc::stat(now);
             esc::stat(now);
             #[cfg(feature = "hil")]
@@ -1347,6 +1351,12 @@ async fn startup_checks() {
         dma1 == 2,
         "DMA_IRQ_0 enabled on core 1 after IMU1's and IMU2's SPI were built there (0 not read, 1 off, 2 on)",
         u32::from(dma1),
+    );
+    let priorities1 = CORE1_PRIORITIES.load(Ordering::Acquire);
+    check(
+        priorities1 == edge::expected(&edge::CORE1_PRIORITIES),
+        "core 1 NVIC priorities, a byte each: IO_IRQ_BANK0 P0 (the highest), DMA_IRQ_0, SIO_IRQ_FIFO and PIO2_IRQ_0 P1",
+        priorities1,
     );
     let dma0_on = interrupt::DMA_IRQ_0.is_enabled();
     check(

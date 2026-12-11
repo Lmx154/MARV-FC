@@ -4,6 +4,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use core::task::Poll;
 
 use embedded_hal_async::delay::DelayNs;
+use fw_core::edge::Mark;
 use fw_core::health::{Action, Counters, ErrorKind, Event, Health, Limits, Report, State};
 use fw_core::selftest::{Outcome as SelfTestOutcome, Verdict};
 use fw_core::xcore::{Kick, Seqlock, SeqlockWriter};
@@ -46,6 +47,7 @@ pub enum StampSource {
     Wake,
     Edge,
     Rejected,
+    Blackout,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -54,9 +56,11 @@ pub struct Stamp {
     pub edge_minus_wake_us: i32,
 }
 
-pub fn stamp_time(edge_us: Option<u64>, wake_us: u64, last_us: Option<u64>, period_us: u64) -> (u64, Stamp) {
-    let Some(edge_us) = edge_us else {
-        return (wake_us, Stamp::default());
+pub fn stamp_time(mark: Mark, wake_us: u64, last_us: Option<u64>, period_us: u64) -> (u64, Stamp) {
+    let (edge_us, clear) = match mark {
+        Mark::Level => return (wake_us, Stamp::default()),
+        Mark::Edge { t_us } => (t_us, true),
+        Mark::Blackout { t_us } => (t_us, false),
     };
     let edge_minus_wake_us = if edge_us <= wake_us {
         i32::try_from(wake_us - edge_us).map_or(i32::MIN, |d| -d)
@@ -64,10 +68,10 @@ pub fn stamp_time(edge_us: Option<u64>, wake_us: u64, last_us: Option<u64>, peri
         i32::try_from(edge_us - wake_us).unwrap_or(i32::MAX)
     };
     let valid = edge_us <= wake_us && wake_us - edge_us <= period_us && last_us.is_none_or(|last| edge_us > last);
-    if valid {
-        (edge_us, Stamp { source: StampSource::Edge, edge_minus_wake_us })
-    } else {
-        (wake_us, Stamp { source: StampSource::Rejected, edge_minus_wake_us })
+    match (clear, valid) {
+        (true, true) => (edge_us, Stamp { source: StampSource::Edge, edge_minus_wake_us }),
+        (true, false) => (wake_us, Stamp { source: StampSource::Rejected, edge_minus_wake_us }),
+        (false, _) => (wake_us, Stamp { source: StampSource::Blackout, edge_minus_wake_us }),
     }
 }
 
@@ -104,7 +108,7 @@ pub enum VerifyError {
 
 #[allow(async_fn_in_trait, reason = "the adapter is implemented and awaited on one core; no `Send` bound is wanted")]
 pub trait ImuAdapter {
-    async fn data_ready(&mut self) -> Option<u64>;
+    async fn data_ready(&mut self) -> Mark;
     async fn start<D: DelayNs>(&mut self, delay: &mut D) -> Result<(), StartFailure>;
     async fn acquire(&mut self) -> Result<ImuReading, ErrorKind>;
     async fn status(&mut self) -> Result<Pending, ErrorKind>;
@@ -208,6 +212,7 @@ pub struct ImuStatus {
     pub stamp_edges: u32,
     pub stamp_fallbacks: u32,
     pub stamp_rejects: u32,
+    pub stamp_blackouts: u32,
 }
 
 impl ImuStatus {
@@ -264,6 +269,7 @@ impl ImuStatus {
         stamp_edges: 0,
         stamp_fallbacks: 0,
         stamp_rejects: 0,
+        stamp_blackouts: 0,
     };
 }
 
@@ -318,16 +324,16 @@ impl Default for ImuCells {
 }
 
 enum Woken {
-    Edge(Option<u64>),
+    Edge(Mark),
     Kick(u8),
 }
 
-async fn edge_or_kick<F: Future<Output = Option<u64>>>(edge: F, kick: &Kick) -> Woken {
+async fn edge_or_kick<F: Future<Output = Mark>>(edge: F, kick: &Kick) -> Woken {
     let mut edge = pin!(edge);
     let mut bits = pin!(kick.wait());
     poll_fn(|cx| {
-        if let Poll::Ready(stamp) = edge.as_mut().poll(cx) {
-            return Poll::Ready(Woken::Edge(stamp));
+        if let Poll::Ready(mark) = edge.as_mut().poll(cx) {
+            return Poll::Ready(Woken::Edge(mark));
         }
         match bits.as_mut().poll(cx) {
             Poll::Ready(b) => Poll::Ready(Woken::Kick(b)),
@@ -585,9 +591,9 @@ impl<'a, A: ImuAdapter, D: DelayNs, S: SampleSink> ImuTask<'a, A, D, S> {
             return self.check().await;
         }
         match edge_or_kick(self.adapter.data_ready(), &self.cells.kick).await {
-            Woken::Edge(stamp) => {
+            Woken::Edge(mark) => {
                 self.bump();
-                self.read(stamp).await
+                self.read(mark).await
             }
             Woken::Kick(bits) => {
                 self.pending |= bits;
@@ -615,7 +621,7 @@ impl<'a, A: ImuAdapter, D: DelayNs, S: SampleSink> ImuTask<'a, A, D, S> {
                 self.status.missed_edges = self.status.missed_edges.wrapping_add(1);
                 self.status.missed_at_us = now;
                 self.status.missed_late_us = now.saturating_sub(last);
-                self.read(None).await
+                self.read(Mark::Level).await
             }
             Ok(Pending::Nothing) => Event::Error(ErrorKind::Timeout),
             Ok(Pending::PowerOnReset) => Event::PowerOnReset,
@@ -627,9 +633,9 @@ impl<'a, A: ImuAdapter, D: DelayNs, S: SampleSink> ImuTask<'a, A, D, S> {
         let begun = (self.now_us)();
         loop {
             match edge_or_kick(self.adapter.data_ready(), &self.cells.kick).await {
-                Woken::Edge(stamp) => {
+                Woken::Edge(mark) => {
                     self.bump();
-                    return matches!(self.read(stamp).await, Event::Good);
+                    return matches!(self.read(mark).await, Event::Good);
                 }
                 Woken::Kick(bits) => {
                     self.bump();
@@ -669,9 +675,9 @@ impl<'a, A: ImuAdapter, D: DelayNs, S: SampleSink> ImuTask<'a, A, D, S> {
         self.verified = true;
     }
 
-    async fn read(&mut self, edge_us: Option<u64>) -> Event {
+    async fn read(&mut self, mark: Mark) -> Event {
         let wake_us = (self.now_us)();
-        let (t_us, stamp) = stamp_time(edge_us, wake_us, self.status.last_sample_us, self.period_us);
+        let (t_us, stamp) = stamp_time(mark, wake_us, self.status.last_sample_us, self.period_us);
         match self.adapter.acquire().await {
             Ok(reading) => {
                 match stamp.source {
@@ -680,6 +686,10 @@ impl<'a, A: ImuAdapter, D: DelayNs, S: SampleSink> ImuTask<'a, A, D, S> {
                     StampSource::Rejected => {
                         self.status.stamp_fallbacks = self.status.stamp_fallbacks.wrapping_add(1);
                         self.status.stamp_rejects = self.status.stamp_rejects.wrapping_add(1);
+                    }
+                    StampSource::Blackout => {
+                        self.status.stamp_fallbacks = self.status.stamp_fallbacks.wrapping_add(1);
+                        self.status.stamp_blackouts = self.status.stamp_blackouts.wrapping_add(1);
                     }
                 }
                 self.status.stamp = stamp;
@@ -784,6 +794,7 @@ mod tests {
         status_calls: u32,
         edge_lead_us: Option<u64>,
         edge_lost: bool,
+        edge_blackout: bool,
     }
 
     struct FakeAdapter(Rc<RefCell<Fake>>);
@@ -795,11 +806,18 @@ mod tests {
     }
 
     impl ImuAdapter for FakeAdapter {
-        async fn data_ready(&mut self) -> Option<u64> {
+        async fn data_ready(&mut self) -> Mark {
             poll_fn(|_| {
                 let edge = |fake: &mut Fake| {
-                    let lead = fake.edge_lead_us.filter(|_| !core::mem::take(&mut fake.edge_lost))?;
-                    Some(now() - lead)
+                    let Some(lead) = fake.edge_lead_us.filter(|_| !core::mem::take(&mut fake.edge_lost)) else {
+                        return Mark::Level;
+                    };
+                    let t_us = now() - lead;
+                    if core::mem::take(&mut fake.edge_blackout) {
+                        Mark::Blackout { t_us }
+                    } else {
+                        Mark::Edge { t_us }
+                    }
                 };
                 if self.0.borrow().stopped {
                     Poll::Pending
@@ -996,6 +1014,7 @@ mod tests {
             status_calls: 0,
             edge_lead_us: None,
             edge_lost: false,
+            edge_blackout: false,
         }));
         let task = ImuTask::new(
             cells,
@@ -1587,11 +1606,11 @@ mod tests {
         let kick = Kick::new();
         let mut cx = Context::from_waker(Waker::noop());
         kick.kick(REQ_CHECK | REQ_RESTART);
-        let mut both = pin!(edge_or_kick(core::future::ready(Some(7)), &kick));
-        assert!(matches!(both.as_mut().poll(&mut cx), Poll::Ready(Woken::Edge(Some(7)))));
+        let mut both = pin!(edge_or_kick(core::future::ready(Mark::Edge { t_us: 7 }), &kick));
+        assert!(matches!(both.as_mut().poll(&mut cx), Poll::Ready(Woken::Edge(Mark::Edge { t_us: 7 }))));
         assert_eq!(kick.take(), REQ_CHECK | REQ_RESTART);
         kick.kick(REQ_RESTART);
-        let mut only_kick = pin!(edge_or_kick(core::future::pending::<Option<u64>>(), &kick));
+        let mut only_kick = pin!(edge_or_kick(core::future::pending::<Mark>(), &kick));
         match only_kick.as_mut().poll(&mut cx) {
             Poll::Ready(Woken::Kick(bits)) => assert_eq!(bits, REQ_RESTART),
             _ => panic!("the kick did not wake"),
@@ -1642,15 +1661,25 @@ mod tests {
     fn stamp_time_takes_an_edge_at_most_one_period_old_after_the_last_sample_and_else_the_wake_time() {
         let edge = |d: i32| Stamp { source: StampSource::Edge, edge_minus_wake_us: d };
         let rejected = |d: i32| Stamp { source: StampSource::Rejected, edge_minus_wake_us: d };
-        assert_eq!(stamp_time(None, 5_000, Some(3_000), 1_250), (5_000, Stamp::default()));
-        assert_eq!(stamp_time(Some(4_990), 5_000, Some(3_750), 1_250), (4_990, edge(-10)));
-        assert_eq!(stamp_time(Some(5_000), 5_000, None, 1_250), (5_000, edge(0)));
-        assert_eq!(stamp_time(Some(3_750), 5_000, None, 1_250), (3_750, edge(-1_250)));
-        assert_eq!(stamp_time(Some(3_749), 5_000, None, 1_250), (5_000, rejected(-1_251)));
-        assert_eq!(stamp_time(Some(5_001), 5_000, None, 1_250), (5_000, rejected(1)));
-        assert_eq!(stamp_time(Some(4_000), 5_000, Some(4_000), 1_250), (5_000, rejected(-1_000)));
-        assert_eq!(stamp_time(Some(0), u64::MAX, None, u64::MAX), (0, edge(i32::MIN)));
-        assert_eq!(stamp_time(Some(u64::MAX), 0, None, 1_250), (0, rejected(i32::MAX)));
+        let at = |t_us: u64| Mark::Edge { t_us };
+        assert_eq!(stamp_time(Mark::Level, 5_000, Some(3_000), 1_250), (5_000, Stamp::default()));
+        assert_eq!(stamp_time(at(4_990), 5_000, Some(3_750), 1_250), (4_990, edge(-10)));
+        assert_eq!(stamp_time(at(5_000), 5_000, None, 1_250), (5_000, edge(0)));
+        assert_eq!(stamp_time(at(3_750), 5_000, None, 1_250), (3_750, edge(-1_250)));
+        assert_eq!(stamp_time(at(3_749), 5_000, None, 1_250), (5_000, rejected(-1_251)));
+        assert_eq!(stamp_time(at(5_001), 5_000, None, 1_250), (5_000, rejected(1)));
+        assert_eq!(stamp_time(at(4_000), 5_000, Some(4_000), 1_250), (5_000, rejected(-1_000)));
+        assert_eq!(stamp_time(at(0), u64::MAX, None, u64::MAX), (0, edge(i32::MIN)));
+        assert_eq!(stamp_time(at(u64::MAX), 0, None, 1_250), (0, rejected(i32::MAX)));
+    }
+
+    #[test]
+    fn stamp_time_never_takes_a_stamp_marked_across_a_flash_blackout_even_a_valid_one() {
+        let blackout = |d: i32| Stamp { source: StampSource::Blackout, edge_minus_wake_us: d };
+        let across = |t_us: u64| Mark::Blackout { t_us };
+        assert_eq!(stamp_time(across(4_990), 5_000, Some(3_750), 1_250), (5_000, blackout(-10)));
+        assert_eq!(stamp_time(across(3_000), 5_000, None, 1_250), (5_000, blackout(-2_000)));
+        assert_eq!(stamp_time(across(5_001), 5_000, None, 1_250), (5_000, blackout(1)));
     }
 
     struct Stamps(Rc<RefCell<Vec<(u64, Stamp)>>>);
@@ -1710,5 +1739,35 @@ mod tests {
         assert_eq!(s.stamp_rejects, 1);
         assert_eq!(s.stamp, Stamp { source: StampSource::Rejected, edge_minus_wake_us: -(P_US as i32) - 1 });
         assert_eq!(s.last_sample_us, Some(now()));
+    }
+
+    #[test]
+    fn a_stamp_marked_across_a_flash_blackout_falls_back_to_the_wake_time_and_is_counted() {
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let (cells, mut task, fake) = setup_with(P_US as u32, FakeDelay, |_| Stamps(seen.clone()));
+        fake.borrow_mut().edge_lead_us = Some(20);
+        for _ in 0..30 {
+            assert!(step(&mut task));
+        }
+        let before = status(cells);
+        assert_eq!((before.stamp_fallbacks, before.stamp_blackouts), (0, 0));
+        let edges = seen.borrow().len();
+        fake.borrow_mut().edge_blackout = true;
+        while status(cells).samples == before.samples {
+            assert!(step(&mut task));
+        }
+        let s = status(cells);
+        assert_eq!((s.stamp_fallbacks, s.stamp_rejects, s.stamp_blackouts, s.long_gaps), (1, 0, 1, 0));
+        assert_eq!(s.stamp, Stamp { source: StampSource::Blackout, edge_minus_wake_us: -20 });
+        let (t_wake, st) = seen.borrow()[edges];
+        assert_eq!(st.source, StampSource::Blackout);
+        assert_eq!(s.last_sample_us, Some(t_wake));
+        assert_eq!(t_wake - seen.borrow()[edges - 1].0, P_US + 20);
+        for _ in 0..10 {
+            assert!(step(&mut task));
+        }
+        let s = status(cells);
+        assert_eq!((s.stamp_fallbacks, s.stamp_blackouts), (1, 1));
+        assert_eq!(s.stamp.source, StampSource::Edge);
     }
 }

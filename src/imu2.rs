@@ -1,5 +1,6 @@
 use core::convert::Infallible;
 
+use crate::edge::{Line, Wait};
 use crate::flight_latency::{Stretch, measured};
 use crate::imu1::SpinDelay;
 use embassy_rp::Peri;
@@ -9,6 +10,7 @@ use embassy_rp::spi::{self, Spi};
 use embedded_hal_async::delay::DelayNs;
 use embedded_hal_bus::spi::{DeviceError, ExclusiveDevice, NoDelay};
 use fw_core::calib::{GyroAccel, ImuOffsets};
+use fw_core::edge::Mark;
 use fw_core::health::{ErrorKind, Limits};
 use fw_core::selftest::{Verdict, axes};
 use fw_core::xcore::TripleReader;
@@ -43,7 +45,7 @@ type DevError = DeviceError<spi::Error, Infallible>;
 
 pub struct Lsm6dsk320xAdapter {
     chip: Lsm6dsk320x<Dev>,
-    int1: crate::edge::Line,
+    int1: Line,
     calls: u32,
     step: usize,
     offsets: TripleReader<'static, ImuOffsets>,
@@ -79,7 +81,7 @@ impl Lsm6dsk320xAdapter {
         };
         Self {
             chip: Lsm6dsk320x::new(device),
-            int1: crate::edge::Line::imu2(p.int1, p.stamp),
+            int1: Line::imu2(p.int1, p.stamp),
             calls: 0,
             step: 0,
             offsets: p.offsets,
@@ -100,8 +102,14 @@ impl Lsm6dsk320xAdapter {
 }
 
 impl ImuAdapter for Lsm6dsk320xAdapter {
-    async fn data_ready(&mut self) -> Option<u64> {
-        self.int1.wait().await
+    async fn data_ready(&mut self) -> Mark {
+        match self.int1.wait() {
+            Wait::Stamped(line) => line.wait().await,
+            Wait::Level(input) => {
+                input.wait_for_high().await;
+                Mark::Level
+            }
+        }
     }
 
     async fn start<D: DelayNs>(&mut self, delay: &mut D) -> Result<(), StartFailure> {

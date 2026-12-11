@@ -975,7 +975,7 @@ impl Supervision {
                     )
                 });
                 defmt::info!(
-                    "[STAT] {=str} flight core: delay count {=u32} ({=u32} after the start), CHECK kicks taken {=u32}, verify steps {=u32} took last {=u32} min {=u32} max {=u32} us, passes {=u32}, sample already waiting after a step {=u32}, gaps over 1.5 P {=u32} ({=u32} across a step), edge stamps {=u32}, stamp fallbacks {=u32} ({=u32} rejected), last edge minus wake {=i32} us, longest run {=u32} us (last 10 s window {=u32} us), polls {=u32}, |accel| {=f32} m/s^2, accel {} m/s^2, gyro {} rad/s, temperature {=f32} C, progress {=u32}",
+                    "[STAT] {=str} flight core: delay count {=u32} ({=u32} after the start), CHECK kicks taken {=u32}, verify steps {=u32} took last {=u32} min {=u32} max {=u32} us, passes {=u32}, sample already waiting after a step {=u32}, gaps over 1.5 P {=u32} ({=u32} across a step), edge stamps {=u32}, stamp fallbacks {=u32} ({=u32} rejected, {=u32} across a flash blackout), last edge minus wake {=i32} us, longest run {=u32} us (last 10 s window {=u32} us), polls {=u32}, |accel| {=f32} m/s^2, accel {} m/s^2, gyro {} rad/s, temperature {=f32} C, progress {=u32}",
                     dev.name,
                     f.delays,
                     f.delays_after_start,
@@ -991,6 +991,7 @@ impl Supervision {
                     f.stamp_edges,
                     f.stamp_fallbacks,
                     f.stamp_rejects,
+                    f.stamp_blackouts,
                     f.stamp.edge_minus_wake_us,
                     f.latency.max_us,
                     f.latency.window_us,

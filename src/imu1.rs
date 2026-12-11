@@ -2,6 +2,7 @@ use core::convert::Infallible;
 use core::future::poll_fn;
 use core::task::Poll;
 
+use crate::edge::{Line, Wait};
 use crate::flight_latency::{Stretch, measured};
 use embassy_rp::Peri;
 use embassy_rp::gpio::{Level, Output};
@@ -11,6 +12,7 @@ use embassy_time::{Duration, Instant, block_for};
 use embedded_hal_async::delay::DelayNs;
 use embedded_hal_bus::spi::{DeviceError, ExclusiveDevice, NoDelay};
 use fw_core::calib::{GyroAccel, ImuOffsets};
+use fw_core::edge::Mark;
 use fw_core::health::{ErrorKind, Limits};
 use fw_core::selftest::{Verdict, axes};
 use fw_core::xcore::TripleReader;
@@ -80,7 +82,7 @@ impl DelayNs for SpinDelay {
 
 pub struct Icm45686Adapter {
     chip: Icm45686<Dev>,
-    int1: crate::edge::Line,
+    int1: Line,
     calls: u32,
     step: usize,
     steps: usize,
@@ -119,7 +121,7 @@ impl Icm45686Adapter {
         };
         Self {
             chip: Icm45686::new(device),
-            int1: crate::edge::Line::imu1(p.int1, p.stamp),
+            int1: Line::imu1(p.int1, p.stamp),
             calls: 0,
             step: 0,
             steps: 0,
@@ -147,8 +149,14 @@ impl Icm45686Adapter {
 }
 
 impl ImuAdapter for Icm45686Adapter {
-    async fn data_ready(&mut self) -> Option<u64> {
-        self.int1.wait().await
+    async fn data_ready(&mut self) -> Mark {
+        match self.int1.wait() {
+            Wait::Stamped(line) => line.wait().await,
+            Wait::Level(input) => {
+                input.wait_for_high().await;
+                Mark::Level
+            }
+        }
     }
 
     async fn start<D: DelayNs>(&mut self, delay: &mut D) -> Result<(), StartFailure> {
