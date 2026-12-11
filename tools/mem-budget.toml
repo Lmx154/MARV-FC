@@ -78,7 +78,7 @@ max = 336   # 80 + 256 (I2; 86 at I1)
 
 [class.rodata_core1]
 # constants core 1 reads (must stay in SRAM)
-max = 12656   # 12400 + 256 (S2a; 12137 + 256 at I6)
+max = 12393   # 12137 + 256 (I6; 12114 at I3)
 
 [class.rodata_core0]
 # constants only core 0 reads that stay in SRAM: those of the archives in memory-ram-rodata.x (fw_settings 9 355 B among them)
