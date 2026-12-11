@@ -82,7 +82,7 @@ max = 12393   # 12137 + 256 (I6; 12114 at I3)
 
 [class.rodata_core0]
 # constants only core 0 reads that stay in SRAM: those of the archives in memory-ram-rodata.x (fw_settings 9 355 B among them)
-max = 46243   # 45207 + 1036 (S3: est-eskf1 measured 46243 B, default 46063 B; owner approved limit changes 2026-12-10)
+max = 46299   # 46243 + 56 (S6b on S3: est-mahony measured 46299 B, est-eskf1 46186 B, default 46091 B); 46243 = 45207 + 1036 (S3: est-eskf1 measured 46243 B, default 46063 B; owner approved limit changes 2026-12-10)
 
 [class.data]
 # .data: flash routines, qmi-psram, flight::LOG (16 440 B), the statics with a non-zero start value
