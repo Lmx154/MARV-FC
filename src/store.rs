@@ -115,6 +115,16 @@ pub fn edge_stamp() -> bool {
     )
 }
 
+pub fn esc_sync() -> bool {
+    fw_settings::esc::sync(
+        with(|params| match params.get_named(fw_settings::esc::SYNC) {
+            Some(ParamValue::I32(v)) => Some(v),
+            _ => None,
+        })
+        .flatten(),
+    )
+}
+
 pub fn board() -> fw_core::rotation::Rotation {
     fw_settings::imu::board_rotation(
         with(

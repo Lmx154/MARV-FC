@@ -24,7 +24,8 @@ At least gate.min_runs logs are wanted, each a different flight (a repeated log 
   IMU1 already waiting  `sample already waiting after a step`, the same difference per run: FAIL when it is above 0 in at
                         least gate.waiting_runs_max_plus_one runs
   ESC longest spacing   the `last 10 s window` figures of every run's ESC lines pooled (src/esc.rs: the longest spacing of
-                        the ESC task's 1 ms paces since the previous ESC [STAT] line): the 2nd-worst at most the baseline
+                        the ESC task's exchanges since the previous ESC [STAT] line; one per flight step with ESC_SYNC 1,
+                        a 2 ms then 1 ms fallback pace without steps, a 1 ms pace with ESC_SYNC 0): the 2nd-worst at most the baseline
                         esc.second_worst_us + esc.margin_us, and every one at most esc.cap_us (the hard cap, 2 missed paces).
                         A log whose ESC lines lack the window figure (firmware before it) is a tool error
 Prints a [PASS] or [FAIL] line per gate. Exit 0 every gate passes, 1 a gate fails, 2 a tool error (too few runs, no window,
@@ -311,6 +312,14 @@ def self_test():
                     "gaps over 1.5 P 3 (0 across a step), edge stamps 8002, stamp fallbacks 4 (4 rejected, 0 across a flash "
                     "blackout), last edge minus wake -10 us, longest run 758 us (last 10 s window 741 us), polls 37880")
             self.assertEqual(IMU1.search(line).groups(), ("2", "3", "741"))
+
+        def test_the_esc_line_with_the_step_sync_figures_is_read(self):
+            line = ("10.081171 [INFO ] [STAT] ESC: state Ok error none, 8020 exchanges, 1 starts, longest spacing 1311 us "
+                    "(last 10 s window 1290 us), longest exchange 52 us, shortest exchange 4 us; good/bad/dropouts/EDT bursts, "
+                    "V mV, T degC, I mA: M1 8000/20/0/1, 16000, 38, -1; M2 8000/20/0/1, 16000, 38, -1; M3 8000/20/0/1, 16000, "
+                    "38, -1; M4 8000/20/0/1, 16000, 38, -1; throttle frames 0; step to exchange longest 96 us, 1 fallback "
+                    "exchanges (last 10 s window)")
+            self.assertEqual(ESC.search(line).groups(), ("1311", "1290"))
 
         def test_clean_runs_pass_every_gate(self):
             out, bad = verdict(runs_of(*clean), base)

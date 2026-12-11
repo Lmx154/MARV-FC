@@ -955,11 +955,15 @@ pub fn push_estimator_status(now_us: u64, out: &mut mavlink_device::Outgoing<'_>
 pub struct FlightOut {
     pub t_us: u64,
     pub motors: MotorCommand,
+    pub published_us: u32,
 }
+
+const _: () = assert!(core::mem::size_of::<FlightOut>() == 24);
 
 pub static OUT: Seqlock<FlightOut> = Seqlock::new(FlightOut {
     t_us: 0,
     motors: MotorCommand::STOP,
+    published_us: 0,
 });
 
 pub static FLIGHT_BARO: TripleBuffer<BaroSample> = TripleBuffer::new(BaroSample {
@@ -1752,6 +1756,7 @@ impl SampleSink for Stepper {
         self.out.write(FlightOut {
             t_us: out.t_us,
             motors: out.motors,
+            published_us: crate::now_us() as u32,
         });
         crate::batt_fs::DESCENT.store(self.flight.batt_descent() as u8, Ordering::Relaxed);
         let due = log_due(self.step, out.armed);

@@ -1,4 +1,6 @@
+use core::future::poll_fn;
 use core::sync::atomic::{AtomicU32, Ordering};
+use core::task::Poll;
 use embassy_rp::peripherals::{DMA_CH5, PIN_36, PIN_37, PIN_38, PIN_39, PIO2};
 #[cfg(any(not(feature = "hil"), feature = "hil-motor-negative"))]
 use embassy_rp::pio::{self, Pio};
@@ -10,7 +12,10 @@ use embedded_hal_async::delay::DelayNs;
 use fw_core::health::ErrorKind;
 use fw_core::sys_status::DeviceRow;
 use fw_core::xcore::{Seqlock, TripleBuffer, TripleReader};
-use fw_flight::esc::{Esc, EscStatus, TestCause, TestCmd, next_deadline, stale_spin};
+use fw_flight::esc::{
+    Esc, EscStatus, SyncWake, TestCause, TestCmd, next_deadline, stale_spin, sync_deadline, sync_note,
+    sync_wake, sync_window,
+};
 use mavlink_device::ParamValue;
 use mavlink_device::dialect::{ESC_INFO_DATA, ESC_STATUS_DATA, MavSeverity};
 use mavlink_device::marv::{MARV_DEVICE_STATUS_DATA, MarvDevice};
@@ -25,6 +30,8 @@ bind_interrupts!(pub struct Irqs {
 pub static ESC: Seqlock<EscStatus> = Seqlock::new(EscStatus::INITIAL);
 
 static SPACING_WINDOW_US: AtomicU32 = AtomicU32::new(0);
+
+static SYNC_WINDOW: AtomicU32 = AtomicU32::new(0);
 
 static TEST: TripleBuffer<TestCmd> = TripleBuffer::new(TestCmd::INITIAL);
 
@@ -64,6 +71,7 @@ pub struct Parts {
     pub pin39: Peri<'static, PIN_39>,
     pub dma: Peri<'static, DMA_CH5>,
     pub clk_sys_hz: u32,
+    pub sync: bool,
 }
 
 #[cfg(any(not(feature = "hil"), feature = "hil-motor-negative"))]
@@ -93,7 +101,7 @@ pub fn driver(p: Parts) -> Option<Driver> {
 }
 
 #[embassy_executor::task]
-pub async fn task(mut drv: Driver, mut test: TripleReader<'static, TestCmd>) -> ! {
+pub async fn task(mut drv: Driver, mut test: TripleReader<'static, TestCmd>, sync: bool) -> ! {
     let Some(mut cell) = ESC.take_writer() else {
         match core::future::pending::<core::convert::Infallible>().await {}
     };
@@ -104,8 +112,14 @@ pub async fn task(mut drv: Driver, mut test: TripleReader<'static, TestCmd>) -> 
     esc.start_end(crate::now_us());
     cell.write(*esc.status());
     let mut deadline = crate::now_us();
+    let mut seen = crate::flight::OUT.try_read(1).map_or(0, |o| o.published_us);
+    let mut wake = SyncWake::Fallback;
     loop {
         let t0 = crate::now_us();
+        if sync {
+            let delay_us = (wake == SyncWake::Step).then(|| (t0 as u32).wrapping_sub(seen));
+            SYNC_WINDOW.update(Ordering::Relaxed, Ordering::Relaxed, |w| sync_note(w, delay_us));
+        }
         #[cfg(feature = "panic-flight")]
         if crate::watchdog::PANIC_FLIGHT_GO.load(Ordering::Relaxed) {
             defmt::panic!("panic-flight: the ESC task on the flight core panics on purpose");
@@ -137,6 +151,21 @@ pub async fn task(mut drv: Driver, mut test: TripleReader<'static, TestCmd>) -> 
             &x.captures,
         );
         cell.write(*esc.status());
+        if sync {
+            deadline = sync_deadline(deadline, wake, t0, t1);
+            (wake, seen) = poll_fn(|cx| {
+                let published = crate::flight::OUT.try_read(1).map_or(seen, |o| o.published_us);
+                match sync_wake(seen, published, deadline, crate::now_us()) {
+                    Some(w) => Poll::Ready((w, published)),
+                    None => {
+                        cx.waker().wake_by_ref();
+                        Poll::Pending
+                    }
+                }
+            })
+            .await;
+            continue;
+        }
         deadline = next_deadline(deadline, t1);
         let wait = deadline.saturating_sub(crate::now_us());
         SpinDelay
@@ -246,6 +275,7 @@ pub fn stat(now: Instant) {
     let now_us = now.as_micros();
     let s = snapshot();
     let spacing_window_us = SPACING_WINDOW_US.swap(0, Ordering::Relaxed);
+    let (sync_window_us, sync_fallbacks) = sync_window(SYNC_WINDOW.swap(0, Ordering::Relaxed));
     let v = fw_core::esc::verdict(&s, now_us);
     let m = |e: usize| {
         let l = fw_core::esc::line_of_element(e)
@@ -265,7 +295,7 @@ pub fn stat(now: Instant) {
     };
     let (m1, m2, m3, m4) = (m(0), m(1), m(2), m(3));
     defmt::info!(
-        "[STAT] ESC: state {=str} error {=str}, {=u32} exchanges, {=u32} starts, longest spacing {=u32} us (last 10 s window {=u32} us), longest exchange {=u32} us, shortest exchange {=u32} us; good/bad/dropouts/EDT bursts, V mV, T degC, I mA: M1 {=u32}/{=u32}/{=u32}/{=u32}, {=i64}, {=i64}, {=i64}; M2 {=u32}/{=u32}/{=u32}/{=u32}, {=i64}, {=i64}, {=i64}; M3 {=u32}/{=u32}/{=u32}/{=u32}, {=i64}, {=i64}, {=i64}; M4 {=u32}/{=u32}/{=u32}/{=u32}, {=i64}, {=i64}, {=i64}; throttle frames {=u32}",
+        "[STAT] ESC: state {=str} error {=str}, {=u32} exchanges, {=u32} starts, longest spacing {=u32} us (last 10 s window {=u32} us), longest exchange {=u32} us, shortest exchange {=u32} us; good/bad/dropouts/EDT bursts, V mV, T degC, I mA: M1 {=u32}/{=u32}/{=u32}/{=u32}, {=i64}, {=i64}, {=i64}; M2 {=u32}/{=u32}/{=u32}/{=u32}, {=i64}, {=i64}, {=i64}; M3 {=u32}/{=u32}/{=u32}/{=u32}, {=i64}, {=i64}, {=i64}; M4 {=u32}/{=u32}/{=u32}/{=u32}, {=i64}, {=i64}, {=i64}; throttle frames {=u32}; step to exchange longest {=u32} us, {=u32} fallback exchanges (last 10 s window)",
         crate::device::state_name(v.state),
         crate::device::error_name(v.last_error),
         s.exchanges,
@@ -306,6 +336,8 @@ pub fn stat(now: Instant) {
         m4.4,
         m4.5,
         m4.6,
-        s.throttle_frames
+        s.throttle_frames,
+        sync_window_us,
+        sync_fallbacks
     );
 }

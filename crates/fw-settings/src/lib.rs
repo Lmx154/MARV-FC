@@ -49,7 +49,8 @@ pub const COUNT: usize = baro::COUNT
     + flight::COUNT
     + batt::FS_COUNT
     + hover::COUNT
-    + imu::STAMP_COUNT;
+    + imu::STAMP_COUNT
+    + esc::SYNC_COUNT;
 
 const _: () = assert!(COUNT <= fw_core::record::MAX_ENTRIES);
 
@@ -184,6 +185,12 @@ const fn concat() -> [ParamDef; COUNT] {
         n += 1;
         i += 1;
     }
+    i = 0;
+    while i < esc::SYNC_COUNT {
+        out[n] = esc::SYNC_TABLE[i];
+        n += 1;
+        i += 1;
+    }
     out
 }
 
@@ -247,7 +254,8 @@ mod tests {
             .chain(flight::TABLE.iter())
             .chain(batt::FS_TABLE.iter())
             .chain(hover::TABLE.iter())
-            .chain(imu::STAMP.iter());
+            .chain(imu::STAMP.iter())
+            .chain(esc::SYNC_TABLE.iter());
         for def in &TABLE {
             assert_eq!(def.name, expected.next().unwrap().name);
         }

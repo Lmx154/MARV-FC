@@ -93,7 +93,7 @@ pub const EDGE_STAMP: &str = "IMU_EDGE_STAMP";
 
 pub const STAMP_COUNT: usize = 1;
 
-pub const STAMP_AT: usize = crate::COUNT - STAMP_COUNT;
+pub const STAMP_AT: usize = crate::esc::SYNC_AT - STAMP_COUNT;
 
 pub static STAMP: [ParamDef; STAMP_COUNT] = [ParamDef::i32(EDGE_STAMP, 0, 1, 0, 1, Apply::Reboot)];
 
@@ -367,9 +367,9 @@ mod tests {
     }
 
     #[test]
-    fn the_edge_stamp_is_the_last_parameter_reboot_class_on_by_default_and_only_0_turns_it_off() {
+    fn the_edge_stamp_is_last_before_the_esc_sync_reboot_class_on_by_default_and_only_0_turns_it_off() {
         let def = &crate::TABLE[STAMP_AT];
-        assert_eq!(STAMP_AT, crate::COUNT - 1);
+        assert_eq!(STAMP_AT, crate::COUNT - 2);
         assert_eq!((def.name, def.apply, def.device, def.calibration), (EDGE_STAMP, Apply::Reboot, 0, false));
         assert_eq!((def.default, def.min, def.max), (ParamValue::I32(1), ParamValue::I32(0), ParamValue::I32(1)));
         assert!(edge_stamp(None));

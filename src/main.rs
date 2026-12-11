@@ -235,6 +235,7 @@ fn core1_main(
     let (imu1_period_us, imu2_period_us) = (imu1_parts.setup.period_us, imu2_parts.setup.period_us);
     let imu1 = imu1::adapter(imu1_parts);
     let imu2 = imu2::adapter(imu2_parts);
+    let esc_sync = esc_parts.sync;
     #[cfg(any(not(feature = "hil"), feature = "hil-motor-negative"))]
     let esc_driver = esc::driver(esc_parts);
     #[cfg(all(feature = "hil", not(feature = "hil-motor-negative")))]
@@ -264,7 +265,7 @@ fn core1_main(
         if let Ok(token) = imu2::task(imu2, imu2_period_us) {
             spawner.spawn(token);
         }
-        if let Some(Ok(token)) = esc_driver.map(|driver| esc::task(driver, esc_test)) {
+        if let Some(Ok(token)) = esc_driver.map(|driver| esc::task(driver, esc_test, esc_sync)) {
             spawner.spawn(token);
         }
     })
@@ -1171,6 +1172,12 @@ async fn main(spawner: Spawner) {
         stamp,
         if stamp { "the INT1 edge" } else { "the task wake" }
     );
+    let esc_sync = store::esc_sync();
+    defmt::info!(
+        "[INFO] ESC_SYNC {=bool}: DShot frames sent {=str} (until the next reboot)",
+        esc_sync,
+        if esc_sync { "after each flight step, 2 ms fallback" } else { "on a free 1 ms pace" }
+    );
     #[cfg(feature = "fake-armed")]
     settings::fake_arm();
     psram::init(p.QMI_CS1, p.PIN_0);
@@ -1208,6 +1215,7 @@ async fn main(spawner: Spawner) {
         pin39: p.PIN_39,
         dma: p.DMA_CH5,
         clk_sys_hz: embassy_rp::clocks::clk_sys_freq(),
+        sync: esc_sync,
     };
     let esc_test = esc::test_reader();
     actions::init_motor_test();

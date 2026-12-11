@@ -69,6 +69,45 @@ pub fn next_deadline(deadline_us: u64, now_us: u64) -> u64 {
     }
 }
 
+pub const SYNC_FALLBACK_US: u64 = 2_000;
+const _: () = assert!(SYNC_FALLBACK_US > 3 * PERIOD_US / 2 && SYNC_FALLBACK_US * 4 <= MOTOR_HOLD_MAX_US);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncWake {
+    Step,
+    Fallback,
+}
+
+pub fn sync_wake(seen: u32, published: u32, deadline_us: u64, now_us: u64) -> Option<SyncWake> {
+    if published != seen {
+        Some(SyncWake::Step)
+    } else if now_us >= deadline_us {
+        Some(SyncWake::Fallback)
+    } else {
+        None
+    }
+}
+
+pub fn sync_deadline(deadline_us: u64, wake: SyncWake, start_us: u64, end_us: u64) -> u64 {
+    match wake {
+        SyncWake::Step => start_us.saturating_add(SYNC_FALLBACK_US),
+        SyncWake::Fallback => next_deadline(deadline_us, end_us),
+    }
+}
+
+pub fn sync_note(window: u32, delay_us: Option<u32>) -> u32 {
+    let (longest_us, fallbacks) = sync_window(window);
+    let (longest_us, fallbacks) = match delay_us {
+        Some(d) => (longest_us.max(d.min(u32::from(u16::MAX))), fallbacks),
+        None => (longest_us, fallbacks.saturating_add(1).min(u32::from(u16::MAX))),
+    };
+    fallbacks << 16 | longest_us
+}
+
+pub fn sync_window(window: u32) -> (u32, u32) {
+    (window & u32::from(u16::MAX), window >> 16)
+}
+
 #[derive(Clone, Copy)]
 struct Burst {
     left: u8,
@@ -419,6 +458,79 @@ mod tests {
         let next = next_deadline(10_000, stalled_now);
         assert_eq!(next, stalled_now);
         assert_eq!(next_deadline(next, next + 145), stalled_now + 1000);
+    }
+
+    fn synced(publish_us: &[u64], until_us: u64) -> Vec<(u64, SyncWake)> {
+        let mut out = Vec::new();
+        let (mut seen, mut published, mut deadline, mut next) = (0u32, 0u32, 0u64, 0usize);
+        for now in 0..until_us {
+            if publish_us.get(next) == Some(&now) {
+                published = published.wrapping_add(1);
+                next += 1;
+            }
+            if let Some(wake) = sync_wake(seen, published, deadline, now) {
+                seen = published;
+                deadline = sync_deadline(deadline, wake, now, now + 145);
+                out.push((now, wake));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_step_wakes_the_exchange_at_once_and_none_runs_between_steps() {
+        let steps: Vec<u64> = (1..=40).map(|k| 10_000 + k * 1250).collect();
+        let woke = synced(&steps, 70_000);
+        let after: Vec<_> = woke.iter().filter(|(t, _)| *t > 10_000).copied().collect();
+        assert_eq!(after.iter().filter(|(_, w)| *w == SyncWake::Step).map(|(t, _)| *t).collect::<Vec<_>>(), steps);
+        let between: Vec<_> = after.iter().filter(|(t, w)| *w == SyncWake::Fallback && *t > 11_250 && *t <= 60_000).collect();
+        assert!(between.is_empty(), "{between:?}");
+        assert_eq!(after.iter().find(|(t, _)| *t > 60_000), Some(&(62_000, SyncWake::Fallback)));
+        let jitter: Vec<u64> = (1..=40).map(|k| 10_000 + k * 1250 + if k % 2 == 0 { 700 } else { 0 }).collect();
+        let woke = synced(&jitter, 61_000);
+        assert!(woke.iter().filter(|(t, _)| *t > 11_250 && *t <= 60_700).all(|(_, w)| *w == SyncWake::Step));
+    }
+
+    #[test]
+    fn without_steps_the_fallback_keeps_the_one_ms_pace_and_starts_two_ms_after_the_last_step() {
+        let woke = synced(&[], 10_000);
+        assert_eq!(woke, (0..10).map(|k| (k * 1000, SyncWake::Fallback)).collect::<Vec<_>>());
+        let steps = [20_000, 21_250, 22_500];
+        let woke = synced(&steps, 30_000);
+        let tail: Vec<_> = woke.iter().filter(|(t, _)| *t >= 20_000).copied().collect();
+        let mut expect = Vec::from([(20_000, SyncWake::Step), (21_250, SyncWake::Step), (22_500, SyncWake::Step)]);
+        expect.extend((0..6).map(|k| (24_500 + k * 1000, SyncWake::Fallback)));
+        assert_eq!(tail, expect);
+        let spacing = tail.windows(2).map(|w| w[1].0 - w[0].0).max().unwrap();
+        assert_eq!(spacing, SYNC_FALLBACK_US);
+        let resumed = synced(&[5_500, 6_750], 9_000);
+        assert!(resumed.contains(&(5_500, SyncWake::Step)) && resumed.contains(&(6_750, SyncWake::Step)));
+        assert!(!resumed.iter().any(|&(t, _)| t > 5_500 && t < 6_750), "{resumed:?}");
+        assert_eq!(resumed.last(), Some(&(8_750, SyncWake::Fallback)));
+    }
+
+    #[test]
+    fn the_window_keeps_the_longest_step_delay_and_counts_fallbacks_each_saturating_at_65535() {
+        assert_eq!(sync_window(0), (0, 0));
+        let w = [Some(40), None, Some(95), Some(12), None, None].into_iter().fold(0, sync_note);
+        assert_eq!(sync_window(w), (95, 3));
+        assert_eq!(sync_window(sync_note(w, Some(70_000))), (65_535, 3));
+        assert_eq!(sync_window(sync_note(sync_note(w, Some(70_000)), Some(1))), (65_535, 3));
+        let full = (0..70_000).fold(w, |w, _| sync_note(w, None));
+        assert_eq!(sync_window(full), (95, 65_535));
+        assert_eq!(sync_window(sync_note(full, Some(96))), (96, 65_535));
+    }
+
+    #[test]
+    fn a_stall_gives_one_late_fallback_and_no_catch_up() {
+        assert_eq!(sync_wake(3, 3, 5_000, 4_999), None);
+        assert_eq!(sync_wake(3, 3, 5_000, 5_000), Some(SyncWake::Fallback));
+        assert_eq!(sync_wake(3, 4, 5_000, 0), Some(SyncWake::Step));
+        assert_eq!(sync_wake(u32::MAX, 0, u64::MAX, 0), Some(SyncWake::Step));
+        assert_eq!(sync_deadline(5_000, SyncWake::Fallback, 5_000, 5_145), 6_000);
+        assert_eq!(sync_deadline(5_000, SyncWake::Fallback, 55_000, 55_145), 55_145);
+        assert_eq!(sync_deadline(5_000, SyncWake::Step, 7_100, 7_245), 9_100);
+        assert_eq!(sync_deadline(0, SyncWake::Step, u64::MAX - 1, u64::MAX), u64::MAX);
     }
 
     #[test]
