@@ -168,7 +168,7 @@ mod tests {
     fn the_table_is_last_before_the_edge_stamp_its_indices_are_its_names_and_its_defaults_are_the_card_weight_with_learning_on() {
         assert_eq!(crate::TABLE[AT].name, REF_N);
         assert_eq!(crate::TABLE[crate::imu::STAMP_AT - 1].name, REF_CARD);
-        assert_eq!(crate::COUNT, 130);
+        assert_eq!(crate::COUNT, 131);
         assert_eq!(crate::TABLE[crate::batt::FS_AT].name, crate::batt::CELLS);
         assert_eq!(crate::TABLE[crate::mag::CAL_OFFSET].name, crate::mag::CAL_TABLE[0].name);
         let names = [(K_REF, REF_N), (K_LEARN, LEARN), (K_MIN, MIN_N), (K_MAX, MAX_N), (K_LRN_S, LRN_S), (K_LRN_ALT, LRN_ALT_M), (K_THR_MAX, THR_MAX_G), (K_SRC, REF_SRC), (K_CARD, REF_CARD)];

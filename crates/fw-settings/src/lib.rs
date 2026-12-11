@@ -53,7 +53,8 @@ pub const COUNT: usize = baro::COUNT
     + esc::SYNC_COUNT
     + flight::RATE_P_COUNT
     + gnss::CORE0_COUNT
-    + gnss::SLOW_COUNT;
+    + gnss::SLOW_COUNT
+    + gnss::EPOCH_COUNT;
 
 const _: () = assert!(COUNT <= fw_core::record::MAX_ENTRIES);
 
@@ -212,6 +213,12 @@ const fn concat() -> [ParamDef; COUNT] {
         n += 1;
         i += 1;
     }
+    i = 0;
+    while i < gnss::EPOCH_COUNT {
+        out[n] = gnss::EPOCH_TABLE[i];
+        n += 1;
+        i += 1;
+    }
     out
 }
 
@@ -279,7 +286,8 @@ mod tests {
             .chain(esc::SYNC_TABLE.iter())
             .chain(flight::RATE_P_TABLE.iter())
             .chain(gnss::CORE0_TABLE.iter())
-            .chain(gnss::SLOW_TABLE.iter());
+            .chain(gnss::SLOW_TABLE.iter())
+            .chain(gnss::EPOCH_TABLE.iter());
         for def in &TABLE {
             assert_eq!(def.name, expected.next().unwrap().name);
         }

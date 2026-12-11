@@ -37,7 +37,7 @@ mod tests {
     #[test]
     fn the_esc_sync_is_last_before_the_rate_p_filter_reboot_class_on_by_default_and_only_0_turns_it_off() {
         let def = &crate::TABLE[SYNC_AT];
-        assert_eq!(SYNC_AT, crate::COUNT - 4);
+        assert_eq!(SYNC_AT, crate::COUNT - 5);
         assert_eq!((def.name, def.apply, def.device, def.calibration), (SYNC, Apply::Reboot, 0, false));
         assert_eq!((def.default, def.min, def.max), (ParamValue::I32(1), ParamValue::I32(0), ParamValue::I32(1)));
         assert!(sync(None));
