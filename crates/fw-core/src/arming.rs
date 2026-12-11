@@ -9,6 +9,7 @@ impl Reasons {
     pub const IMU1: Reasons = Reasons(1 << 1);
     pub const ESC: Reasons = Reasons(1 << 2);
     pub const BUSY: Reasons = Reasons(1 << 3);
+    pub const SD: Reasons = Reasons(1 << 4);
 
     pub const fn bits(self) -> u8 {
         self.0
@@ -33,6 +34,8 @@ impl Reasons {
             "Arming refused: IMU1 not OK"
         } else if self.contains(Self::ESC) {
             "Arming refused: ESC not OK"
+        } else if self.contains(Self::SD) {
+            "Arming refused: SD not OK"
         } else {
             "Arming refused: busy"
         }
@@ -43,6 +46,7 @@ pub fn reasons(
     uptime_ms: u64,
     imu1: State,
     esc: State,
+    sd: bool,
     calibrating: bool,
     book_busy: bool,
     test_spin: bool,
@@ -57,10 +61,29 @@ pub fn reasons(
     if esc != State::Ok {
         bits |= Reasons::ESC.0;
     }
+    if sd {
+        bits |= Reasons::SD.0;
+    }
     if calibrating || book_busy || test_spin {
         bits |= Reasons::BUSY.0;
     }
     Reasons(bits)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SdCheck {
+    met: bool,
+}
+
+impl SdCheck {
+    pub const fn new() -> Self {
+        Self { met: false }
+    }
+
+    pub fn refuses(&mut self, required: bool, sd: State) -> bool {
+        self.met |= !required || sd == State::Ok;
+        !self.met
+    }
 }
 
 #[cfg(test)]
@@ -77,7 +100,7 @@ mod tests {
 
     #[test]
     fn reasons_empty_only_when_all_four_hold() {
-        let ready = |uptime_ms| reasons(uptime_ms, State::Ok, State::Ok, false, false, false);
+        let ready = |uptime_ms| reasons(uptime_ms, State::Ok, State::Ok, false, false, false, false);
         assert_eq!(ROLL_CALL_END_MS, 9150);
         assert_eq!(ready(9149), Reasons::BOOTING);
         assert_eq!(ready(9149).refusal(), "Arming refused: booting");
@@ -85,10 +108,10 @@ mod tests {
         assert!(ready(0).contains(Reasons::BOOTING));
 
         for state in NOT_OK {
-            let r = reasons(9150, state, State::Ok, false, false, false);
+            let r = reasons(9150, state, State::Ok, false, false, false, false);
             assert_eq!(r, Reasons::IMU1, "IMU1 {state:?}");
             assert_eq!(r.refusal(), "Arming refused: IMU1 not OK", "IMU1 {state:?}");
-            let r = reasons(9150, State::Ok, state, false, false, false);
+            let r = reasons(9150, State::Ok, state, false, false, false, false);
             assert_eq!(r, Reasons::ESC, "ESC {state:?}");
             assert_eq!(r.refusal(), "Arming refused: ESC not OK", "ESC {state:?}");
         }
@@ -102,6 +125,7 @@ mod tests {
                 9150,
                 State::Ok,
                 State::Ok,
+                false,
                 calibrating,
                 book_busy,
                 test_spin,
@@ -110,8 +134,9 @@ mod tests {
             assert_eq!(r.refusal(), "Arming refused: busy");
         }
 
-        let all = reasons(0, State::Failed, State::Absent, true, true, true);
+        let all = reasons(0, State::Failed, State::Absent, false, true, true, true);
         assert_eq!(all.bits(), 0b1111);
+        assert_eq!(reasons(0, State::Failed, State::Absent, true, true, true, true).bits(), 0b11111);
         assert_eq!(all.refusal(), "Arming refused: booting");
         assert_eq!(
             Reasons::from_bits(all.bits() & !Reasons::BOOTING.bits()).refusal(),
@@ -121,14 +146,117 @@ mod tests {
     }
 
     #[test]
-    fn the_refusal_names_the_first_reason_in_the_order_booting_imu1_esc_busy() {
-        let all = Reasons::BOOTING.bits() | Reasons::IMU1.bits() | Reasons::ESC.bits() | Reasons::BUSY.bits();
+    fn the_refusal_names_the_first_reason_in_the_order_booting_imu1_esc_sd_busy() {
+        let all = Reasons::BOOTING.bits() | Reasons::IMU1.bits() | Reasons::ESC.bits() | Reasons::SD.bits() | Reasons::BUSY.bits();
         let without = |gone: &[Reasons]| {
             Reasons::from_bits(gone.iter().fold(all, |bits, r| bits & !r.bits())).refusal()
         };
         assert_eq!(without(&[]), "Arming refused: booting");
         assert_eq!(without(&[Reasons::BOOTING]), "Arming refused: IMU1 not OK");
         assert_eq!(without(&[Reasons::BOOTING, Reasons::IMU1]), "Arming refused: ESC not OK");
-        assert_eq!(without(&[Reasons::BOOTING, Reasons::IMU1, Reasons::ESC]), "Arming refused: busy");
+        assert_eq!(without(&[Reasons::BOOTING, Reasons::IMU1, Reasons::ESC]), "Arming refused: SD not OK");
+        assert_eq!(without(&[Reasons::BOOTING, Reasons::IMU1, Reasons::ESC, Reasons::SD]), "Arming refused: busy");
+    }
+
+    #[test]
+    fn the_sd_reason_alone_is_exactly_sd_and_the_sd_flag_false_changes_nothing() {
+        let r = reasons(9150, State::Ok, State::Ok, true, false, false, false);
+        assert_eq!(r, Reasons::SD);
+        assert_eq!(r.refusal(), "Arming refused: SD not OK");
+        assert!(reasons(9150, State::Ok, State::Ok, false, false, false, false).is_empty());
+    }
+
+    const ALL: [State; 6] = [
+        State::Starting,
+        State::Ok,
+        State::Degraded,
+        State::Recovering,
+        State::Failed,
+        State::Absent,
+    ];
+
+    fn sequence(len: usize, mut code: usize) -> [(bool, State); 4] {
+        let mut out = [(false, State::Ok); 4];
+        for slot in out.iter_mut().take(len) {
+            let digit = code % 12;
+            code /= 12;
+            *slot = (digit >= 6, ALL[digit % 6]);
+        }
+        out
+    }
+
+    #[test]
+    fn the_sd_latch_is_monotone_and_refuses_only_while_every_call_so_far_required_it_and_saw_a_state_not_ok() {
+        for len in 0..=4 {
+            for code in 0..12usize.pow(len as u32) {
+                let seq = sequence(len, code);
+                let mut check = SdCheck::new();
+                let mut released = false;
+                let mut all_required_not_ok = true;
+                for &(required, state) in &seq[..len] {
+                    all_required_not_ok &= required && state != State::Ok;
+                    let refused = check.refuses(required, state);
+                    assert_eq!(refused, all_required_not_ok);
+                    if released {
+                        assert!(!refused);
+                    }
+                    released |= !refused;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn with_the_parameter_off_the_sd_latch_never_refuses() {
+        for first in ALL {
+            for len in 0..=3 {
+                for code in 0..12usize.pow(len as u32) {
+                    let seq = sequence(len, code);
+                    let mut check = SdCheck::new();
+                    assert!(!check.refuses(false, first));
+                    for &(required, state) in &seq[..len] {
+                        assert!(!check.refuses(required, state));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_sd_latch_through_the_real_handshake_refuses_until_the_card_was_ok_once_and_never_again() {
+        use crate::handshake::Handshake;
+        let step = |check: &mut SdCheck, hs: &Handshake, sd: State| {
+            let r = reasons(9150, State::Ok, State::Ok, check.refuses(true, sd), false, false, false);
+            hs.set_permit(r.is_empty());
+        };
+        for len in 0..=4 {
+            for code in 0..12usize.pow(len as u32) {
+                let seq = sequence(len, code);
+                let mut check = SdCheck::new();
+                let hs = Handshake::new();
+                let mut ok_seen = false;
+                for &(_, state) in &seq[..len] {
+                    step(&mut check, &hs, state);
+                    ok_seen |= state == State::Ok;
+                    if ok_seen {
+                        assert!(hs.try_arm());
+                        hs.disarm();
+                    } else {
+                        assert!(!hs.try_arm());
+                        assert!(!hs.armed());
+                    }
+                }
+            }
+        }
+        let mut check = SdCheck::new();
+        let hs = Handshake::new();
+        step(&mut check, &hs, State::Ok);
+        assert!(hs.try_arm());
+        hs.disarm();
+        for state in ALL {
+            step(&mut check, &hs, state);
+            assert!(hs.try_arm());
+            hs.disarm();
+        }
     }
 }

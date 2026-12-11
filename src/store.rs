@@ -171,6 +171,16 @@ pub fn gnss_epoch() -> bool {
     )
 }
 
+pub fn log_arm_check() -> bool {
+    fw_settings::sd::arm_check(
+        with(|params| match params.get_named(fw_settings::sd::ARM_CHECK) {
+            Some(ParamValue::I32(v)) => Some(v),
+            _ => None,
+        })
+        .flatten(),
+    )
+}
+
 pub fn board() -> fw_core::rotation::Rotation {
     fw_settings::imu::board_rotation(
         with(

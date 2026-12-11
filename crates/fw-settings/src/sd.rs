@@ -15,6 +15,18 @@ pub fn file_backend(backend_type: Option<i32>) -> bool {
     backend_type.unwrap_or(DEFAULT_BACKEND_TYPE) != 0
 }
 
+pub const ARM_CHECK: &str = "LOG_ARM_CHECK";
+
+pub const ARM_COUNT: usize = 1;
+
+pub const ARM_AT: usize = crate::COUNT - ARM_COUNT;
+
+pub static ARM_TABLE: [ParamDef; ARM_COUNT] = [ParamDef::i32(ARM_CHECK, DEVICE, 1, 0, 1, Apply::Reboot)];
+
+pub fn arm_check(value: Option<i32>) -> bool {
+    value != Some(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -52,5 +64,21 @@ mod tests {
         assert!(file_backend(None));
         assert!(file_backend(Some(1)));
         assert!(!file_backend(Some(0)));
+    }
+
+    #[test]
+    fn the_arm_check_is_the_last_parameter_reboot_class_on_by_default_and_only_0_turns_it_off() {
+        let def = &crate::TABLE[ARM_AT];
+        assert_eq!(ARM_AT, crate::COUNT - 1);
+        assert_eq!((def.name, def.apply, def.device, def.calibration), ("LOG_ARM_CHECK", Apply::Reboot, DEVICE, false));
+        assert_eq!((def.default, def.min, def.max), (ParamValue::I32(1), ParamValue::I32(0), ParamValue::I32(1)));
+        assert!(ARM_CHECK.len() <= 16);
+        assert!(arm_check(None));
+        assert!(arm_check(Some(1)));
+        assert!(!arm_check(Some(0)));
+        let mut p = Params::<{ crate::COUNT }>::new(&crate::TABLE).unwrap();
+        let i = p.find(&mavlink_device::ParamName::new(ARM_CHECK).unwrap()).unwrap();
+        assert_eq!(p.set(i, ParamValue::I32(2)), Err(ParamError::OutOfRange));
+        assert_eq!(p.set(i, ParamValue::I32(0)), Ok(ParamValue::I32(0)));
     }
 }

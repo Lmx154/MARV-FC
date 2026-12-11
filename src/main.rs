@@ -978,13 +978,20 @@ async fn supervise() -> ! {
     let mut battery = batt_fs::Watch::new();
     let mut refusal_seen = [0u32; 2];
     let (mut stalls_begun, mut stalls_ended) = (0, 0);
+    let sd_required = store::log_arm_check();
+    let mut sd_check = fw_core::arming::SdCheck::new();
     loop {
         ticker.next().await;
         let now = Instant::now();
         watchdog::report(&mut stalls_begun, &mut stalls_ended);
         devices.tick(now);
         actions::tick(now.as_millis());
-        actions::permit(now.as_millis(), IMU1.row().state, esc::row().state);
+        actions::permit(
+            now.as_millis(),
+            IMU1.row().state,
+            esc::row().state,
+            sd_check.refuses(sd_required, device::SD.row().state),
+        );
         esc::report();
         let ping = PING.load(Ordering::Relaxed);
         let pong = PONG.load(Ordering::Acquire);
