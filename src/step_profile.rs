@@ -4,7 +4,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use fw_core::esc::LINES;
 use fw_core::step_profile::{WORDS, fold, split};
 use fw_flight::gnc::{
-    Allocation, Allocator, Controller, Estimator, GeoPoint, NavState, RateLog, Refused, Saturation, Sensors, Setpoint,
+    Allocation, Allocator, Controller, Estimator, GeoPoint, GyroRates, NavState, RateLog, Refused, Saturation, Sensors, Setpoint,
     ThrustTorque,
 };
 use fw_flight::tuning::Gains;
@@ -53,6 +53,10 @@ impl<E: Estimator> Estimator for Timed<E> {
     fn set_armed(&mut self, armed: bool) {
         self.0.set_armed(armed);
     }
+
+    fn gyro_rates(&self) -> Option<GyroRates> {
+        self.0.gyro_rates()
+    }
 }
 
 impl<C: Controller> Controller for Timed<C> {
@@ -89,6 +93,10 @@ impl<C: Controller> Controller for Timed<C> {
 
     fn rate_log(&self) -> RateLog {
         self.0.rate_log()
+    }
+
+    fn set_gyro_rates(&mut self, gyro: Option<GyroRates>) {
+        self.0.set_gyro_rates(gyro);
     }
 }
 
