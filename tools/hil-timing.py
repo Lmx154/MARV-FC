@@ -54,7 +54,7 @@ TIME = re.compile(r"^\s*(\d+\.\d+)\s")
 HIL_STAT = re.compile(r"\[STAT\] HIL: (\d+) frames in")
 LOST = re.compile(r"HIL: simulator lost")
 IMU1 = re.compile(r"\[STAT\] IMU1 flight core: .*sample already waiting after a step (\d+), gaps over 1\.5 P (\d+) "
-                  r"\(\d+ across a step\), longest run \d+ us \(last 10 s window (\d+) us\)")
+                  r"\(\d+ across a step\), (?:edge stamps .*?, )?longest run \d+ us \(last 10 s window (\d+) us\)")
 ESC = re.compile(r"\[STAT\] ESC: .*longest spacing (\d+) us(?: \(last 10 s window (\d+) us\))?")
 KEYS = (("gate", "min_runs"), ("gate", "waiting_runs_max_plus_one"), ("imu1", "second_worst_us"), ("imu1", "margin_us"),
         ("imu1", "cap_us"), ("imu1", "controller_allowance_us"), ("esc", "second_worst_us"), ("esc", "margin_us"),
@@ -304,6 +304,13 @@ def self_test():
             self.assertEqual((w["windows"], w["gaps"], w["already_waiting"], w["esc_windows"], w["blocks"]),
                              ([420, 550, 400], 0, 0, [1100, 1100, 1100], 3))
             self.assertEqual(w["span"], "50.0 s to 80.0 s")
+
+        def test_the_imu1_line_with_edge_stamp_counters_is_read(self):
+            line = ("10.080336 [INFO ] [STAT] IMU1 flight core: delay count 14 (0 after the start), CHECK kicks taken 0, "
+                    "verify steps 333 took last 19 min 18 max 120 us, passes 10, sample already waiting after a step 2, "
+                    "gaps over 1.5 P 3 (0 across a step), edge stamps 8002, stamp fallbacks 4 (4 rejected, 0 across a flash "
+                    "blackout), last edge minus wake -10 us, longest run 758 us (last 10 s window 741 us), polls 37880")
+            self.assertEqual(IMU1.search(line).groups(), ("2", "3", "741"))
 
         def test_clean_runs_pass_every_gate(self):
             out, bad = verdict(runs_of(*clean), base)
