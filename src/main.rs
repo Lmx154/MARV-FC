@@ -42,6 +42,7 @@ mod rc;
 mod sd;
 mod settings;
 mod station;
+mod step_profile;
 mod store;
 mod watchdog;
 #[cfg(feature = "xip-park")]
@@ -1046,6 +1047,7 @@ async fn supervise() -> ! {
             #[cfg(feature = "hil")]
             hil::stat();
             flight::stat();
+            step_profile::stat();
             #[cfg(feature = "ctl-plantest")]
             lab_link::stat();
             flight::hover_retry();

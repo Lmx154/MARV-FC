@@ -46,6 +46,7 @@ use fw_flight::step::{
     Flight, FlightInputs, ModeLog, RefusalText, StepOut, encode_mode, encode_nkf, encode_spn, encode_step, log_due,
 };
 use fw_flight::tuning::{GAIN_COUNT, GAIN_NAMES, Gains, Tuning};
+use crate::step_profile::{self, Timed};
 use static_cell::StaticCell;
 
 #[cfg(any(
@@ -374,7 +375,7 @@ pub fn identity() -> crate::device::TextLine {
     crate::device::TextLine::new(format_args!("estimator {}, controller {}", EST_NAME, CONTROLLER_NAME))
 }
 
-pub type BoardFlight = Flight<&'static mut BoardEst, BoardController, CardAllocator>;
+pub type BoardFlight = Flight<Timed<&'static mut BoardEst>, Timed<BoardController>, Timed<CardAllocator>>;
 
 #[cfg(not(any(feature = "est-mahony", feature = "est-eskf1", feature = "est-eskf2", feature = "est-ekf1", feature = "est-ekf2", feature = "est-ukf2", feature = "est-mahony-baro")))]
 const _: () = assert!(
@@ -1412,17 +1413,17 @@ impl Stepper {
     ) -> Option<Self> {
         #[cfg(not(feature = "lab-ctl"))]
         let flight = Flight::new(
-            steer?,
-            CascadedPid::new(&Tuning::DEFAULT, 1_000_000.0 / period_us.max(1) as f32, HoverSettings::DEFAULT.ref_n),
-            CardAllocator::new(),
+            Timed(steer?),
+            Timed(CascadedPid::new(&Tuning::DEFAULT, 1_000_000.0 / period_us.max(1) as f32, HoverSettings::DEFAULT.ref_n)),
+            Timed(CardAllocator::new()),
             &Tuning::DEFAULT,
             &crate::settings::HANDSHAKE,
             HoverSettings::DEFAULT.ref_n,
         );
         #[cfg(feature = "lab-ctl")]
         let flight = Flight::new(
-            steer?,
-            LabController(CtlContract::new(
+            Timed(steer?),
+            Timed(LabController(CtlContract::new(
                 &Tuning::DEFAULT,
                 1_000_000.0 / period_us.max(1) as f32,
                 HoverSettings::DEFAULT.ref_n,
@@ -1432,8 +1433,8 @@ impl Stepper {
                 BoardLaw::new(LTV_WORK.try_take()?),
             ),
             #[cfg(feature = "ctl-plantest")]
-            crate::lab_link::core1()?),
-            CardAllocator::new(),
+            crate::lab_link::core1()?)),
+            Timed(CardAllocator::new()),
             &Tuning::DEFAULT,
             &crate::settings::HANDSHAKE,
             HoverSettings::DEFAULT.ref_n,
@@ -1713,6 +1714,10 @@ impl Stepper {
 
 impl SampleSink for Stepper {
     fn sample(&mut self, sample: &ImuSample, stamp: Stamp) {
+        let begun_us = crate::now_us();
+        if stamp.source == StampSource::Edge {
+            step_profile::note(step_profile::EDGE, sample.t_us, begun_us);
+        }
         let (report, fresh) = self.rc.read();
         let (baro, baro_fresh) = self.baro.read();
         let (mag, mag_fresh) = self.mag.read();
@@ -1753,7 +1758,11 @@ impl SampleSink for Stepper {
             rc: fresh.then_some(report),
             erpm,
         };
+        let stepping_us = crate::now_us();
+        step_profile::note(step_profile::INPUTS, begun_us, stepping_us);
         let out = self.flight.step(&inputs);
+        let stepped_us = crate::now_us();
+        step_profile::note(step_profile::STEP, stepping_us, stepped_us);
         let answered = crate::station::after_step(&mut self.flight, command);
         self.out.write(FlightOut {
             t_us: out.t_us,
@@ -1761,6 +1770,8 @@ impl SampleSink for Stepper {
             published_us: crate::now_us() as u32,
             edge: stamp.source == StampSource::Edge,
         });
+        let published_us = crate::now_us();
+        step_profile::note(step_profile::PUBLISH, stepped_us, published_us);
         crate::batt_fs::DESCENT.store(self.flight.batt_descent() as u8, Ordering::Relaxed);
         let due = log_due(self.step, out.armed);
         self.step = self.step.wrapping_add(1);
@@ -1866,6 +1877,7 @@ impl SampleSink for Stepper {
         self.log_nav(&out);
         self.was_armed = out.armed;
         self.refusals(&out);
+        step_profile::note(step_profile::LOGGING, published_us, crate::now_us());
     }
 }
 
