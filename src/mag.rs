@@ -38,6 +38,7 @@ pub struct Bmm350Adapter {
     scl: Peri<'static, PIN_13>,
     sda: Peri<'static, PIN_12>,
     drdy: Input<'static>,
+    edge: Option<crate::edge::Watch>,
     chip: Option<Bmm350<Bus>>,
     config: Config,
     calls: u32,
@@ -58,6 +59,7 @@ impl Bmm350Adapter {
             scl,
             sda,
             drdy: Input::new(int, Pull::Down),
+            edge: crate::edge::Watch::mag(),
             chip: None,
             config: config(),
             calls: 0,
@@ -142,7 +144,13 @@ fn kind<E>(error: &Error<E>) -> ErrorKind {
 
 impl DeviceAdapter for Bmm350Adapter {
     async fn data_ready(&mut self) {
+        if let Some(edge) = &mut self.edge {
+            edge.begin();
+        }
         self.drdy.wait_for_rising_edge().await;
+        if let Some(edge) = &mut self.edge {
+            edge.take(crate::now_us());
+        }
     }
 
     async fn start(&mut self) -> Result<(), StartFailure> {

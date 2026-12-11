@@ -417,6 +417,7 @@ async fn session(parts: &mut Parts, row: &mut Row, w: &mut LogState) {
         parts.dat3.reborrow(),
         PioBusConfig::default(),
     );
+    crate::edge::set_core0_level(interrupt::DMA_IRQ_1);
     if !core::mem::replace(&mut row.checked, true) {
         register_checks();
     }
@@ -1729,5 +1730,11 @@ fn register_checks() {
         core1 == 1,
         "SD: DMA_IRQ_1 not enabled on core 1 (0 not read, 1 off, 2 on)",
         u32::from(core1),
+    );
+    let level = cortex_m::peripheral::NVIC::get_priority(interrupt::DMA_IRQ_1);
+    crate::check(
+        level == crate::edge::core0_level(interrupt::DMA_IRQ_1),
+        "SD: DMA_IRQ_1 NVIC priority on core 0 (0xd0 with CORE0_EDGE_STAMP 1, 0xc0 with 0), byte",
+        u32::from(level),
     );
 }

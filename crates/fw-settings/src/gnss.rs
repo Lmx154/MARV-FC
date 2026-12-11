@@ -125,24 +125,85 @@ pub const TP_LEN_UNLOCKED_US: u32 = 0;
 pub const TP_LEN_LOCKED_US: u32 = 100_000;
 pub const TIM_TP_PER_EPOCH: u32 = 1;
 
+pub const TIMING_PAIRS: [(u32, u32); 14] = [
+    (KEY_RATE_TIMEREF, TIME_GPS),
+    (KEY_TP_PULSE_DEF, PULSE_DEF_PERIOD),
+    (KEY_TP_PULSE_LENGTH_DEF, PULSE_LENGTH_DEF_LENGTH),
+    (KEY_TP_PERIOD_TP1, TP_PERIOD_US),
+    (KEY_TP_PERIOD_LOCK_TP1, TP_PERIOD_US),
+    (KEY_TP_LEN_TP1, TP_LEN_UNLOCKED_US),
+    (KEY_TP_LEN_LOCK_TP1, TP_LEN_LOCKED_US),
+    (KEY_TP_TP1_ENA, 1),
+    (KEY_TP_SYNC_GNSS_TP1, 1),
+    (KEY_TP_USE_LOCKED_TP1, 1),
+    (KEY_TP_ALIGN_TO_TOW_TP1, 1),
+    (KEY_TP_POL_TP1, 1),
+    (KEY_TP_TIMEGRID_TP1, TIME_GPS),
+    (KEY_MSGOUT_UBX_TIM_TP_UART1, TIM_TP_PER_EPOCH),
+];
+
 pub fn timing() -> Option<ValSet> {
     let mut set = ValSet::new();
-    set.push(KEY_RATE_TIMEREF, TIME_GPS)?;
-    set.push(KEY_TP_PULSE_DEF, PULSE_DEF_PERIOD)?;
-    set.push(KEY_TP_PULSE_LENGTH_DEF, PULSE_LENGTH_DEF_LENGTH)?;
-    set.push(KEY_TP_PERIOD_TP1, TP_PERIOD_US)?;
-    set.push(KEY_TP_PERIOD_LOCK_TP1, TP_PERIOD_US)?;
-    set.push(KEY_TP_LEN_TP1, TP_LEN_UNLOCKED_US)?;
-    set.push(KEY_TP_LEN_LOCK_TP1, TP_LEN_LOCKED_US)?;
-    set.push_bool(KEY_TP_TP1_ENA, true)?;
-    set.push_bool(KEY_TP_SYNC_GNSS_TP1, true)?;
-    set.push_bool(KEY_TP_USE_LOCKED_TP1, true)?;
-    set.push_bool(KEY_TP_ALIGN_TO_TOW_TP1, true)?;
-    set.push_bool(KEY_TP_POL_TP1, true)?;
-    set.push(KEY_TP_TIMEGRID_TP1, TIME_GPS)?;
-    set.push(KEY_MSGOUT_UBX_TIM_TP_UART1, TIM_TP_PER_EPOCH)?;
+    for (key, value) in TIMING_PAIRS {
+        set.push(key, value)?;
+    }
     Some(set)
 }
+
+#[allow(clippy::indexing_slicing, reason = "the loop runs exactly over TIMING_PAIRS")]
+const fn timing_payload_len() -> usize {
+    let mut len = 4;
+    let mut i = 0;
+    while i < TIMING_PAIRS.len() {
+        len += 4 + match sam_m10q::config::key_size(TIMING_PAIRS[i].0) {
+            Some(size) => size,
+            None => 0,
+        };
+        i += 1;
+    }
+    len
+}
+
+pub const TIMING_FRAME_LEN: usize = 8 + timing_payload_len();
+
+#[allow(clippy::indexing_slicing, reason = "every index is below TIMING_FRAME_LEN, checked at compile time")]
+const fn timing_frame() -> [u8; TIMING_FRAME_LEN] {
+    let mut f = [0u8; TIMING_FRAME_LEN];
+    let payload = TIMING_FRAME_LEN - 8;
+    let head = [0xB5, 0x62, 0x06, 0x8A, payload as u8, (payload >> 8) as u8, 0, sam_m10q::config::LAYER_RAM, 0, 0];
+    let mut at = 0;
+    while at < head.len() {
+        f[at] = head[at];
+        at += 1;
+    }
+    let mut i = 0;
+    while i < TIMING_PAIRS.len() {
+        let (key, value) = TIMING_PAIRS[i];
+        let size = match sam_m10q::config::key_size(key) {
+            Some(size) => size,
+            None => 0,
+        };
+        let mut b = 0;
+        while b < 4 + size {
+            f[at] = if b < 4 { (key >> (8 * b)) as u8 } else { (value >> (8 * (b - 4))) as u8 };
+            at += 1;
+            b += 1;
+        }
+        i += 1;
+    }
+    let (mut ck_a, mut ck_b) = (0u8, 0u8);
+    let mut c = 2;
+    while c < at {
+        ck_a = ck_a.wrapping_add(f[c]);
+        ck_b = ck_b.wrapping_add(ck_a);
+        c += 1;
+    }
+    f[at] = ck_a;
+    f[at + 1] = ck_b;
+    f
+}
+
+pub static TIMING_FRAME: [u8; TIMING_FRAME_LEN] = timing_frame();
 
 fn utc_time(pvt: &Pvt) -> UtcTime {
     UtcTime {
@@ -363,6 +424,10 @@ mod tests {
         assert_eq!(set.pairs(), want.len());
         assert_eq!(set.payload(), payload.as_slice());
         assert_eq!(set.payload()[1], 0x01, "RAM layer only");
+        let mut frame = [0u8; 2 * TIMING_FRAME_LEN];
+        let len = set.write_frame(&mut frame).unwrap();
+        assert_eq!((len, TIMING_FRAME_LEN), (94, 94));
+        assert_eq!(TIMING_FRAME.as_slice(), &frame[..len]);
     }
 
     #[test]

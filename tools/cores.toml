@@ -60,14 +60,14 @@ code_symbol = "fw_flight::lab::"
 [core0]
 interrupts = ["TIMER0_IRQ_0", "DMA_IRQ_1", "USBCTRL_IRQ", "PIO0_IRQ_0", "PIO1_IRQ_0", "UART0_IRQ", "UART1_IRQ", "ADC_IRQ_FIFO", "I2C0_IRQ", "I2C1_IRQ", "SWI_IRQ_0", "SWI_IRQ_1"]
 shared = ["IO_IRQ_BANK0", "SIO_IRQ_FIFO"]
-default_priority = 0
+default_priority = 1
 boot_task = "____embassy_main_task"
 
 [core0.priority]
-SWI_IRQ_0 = 3
-SWI_IRQ_1 = 1
-DMA_IRQ_1 = 3
-IO_IRQ_BANK0 = 3
+SWI_IRQ_0 = 13
+SWI_IRQ_1 = 5
+DMA_IRQ_1 = 13
+IO_IRQ_BANK0 = 0
 
 [core0.executor.rc]
 irq = "SWI_IRQ_0"

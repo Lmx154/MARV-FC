@@ -4,7 +4,7 @@ use core::pin::pin;
 use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use embassy_executor::InterruptExecutor;
 use embassy_rp::bind_interrupts;
-use embassy_rp::interrupt::{self, InterruptExt, Priority};
+use embassy_rp::interrupt;
 use embassy_rp::peripherals::{PIN_14, PIN_17, UART0};
 use embassy_rp::uart::{self, BufferedInterruptHandler, BufferedUart};
 use embassy_rp::{Peri, pac};
@@ -615,7 +615,7 @@ unsafe fn SWI_IRQ_0() {
 }
 
 pub fn start(uart0: Peri<'static, UART0>, tx: Peri<'static, PIN_14>, rx: Peri<'static, PIN_17>) {
-    interrupt::SWI_IRQ_0.set_priority(Priority::P3);
+    crate::edge::set_core0_level(interrupt::SWI_IRQ_0);
     let spawner = EXECUTOR_RC.start(interrupt::SWI_IRQ_0);
     spawner.spawn(defmt::unwrap!(task(uart0, tx, rx)));
 }
@@ -660,11 +660,12 @@ async fn rc_link(
     let pad = pac::PADS_BANK0.gpio(RX_GPIO).read();
     let level = (pac::SIO.gpio_in(0).read() >> RX_GPIO) & 1;
     defmt::info!(
-        "[INFO] rc_link: UART0 BufferedUart (no DMA), TX GPIO14, RX GPIO17 pull-up {=bool} pull-down {=bool} level {=u32}; rings {=usize} B; SWI_IRQ_0 executor at priority P3 (0xC0); radio node system 1 component 1, link 1",
+        "[INFO] rc_link: UART0 BufferedUart (no DMA), TX GPIO14, RX GPIO17 pull-up {=bool} pull-down {=bool} level {=u32}; rings {=usize} B; SWI_IRQ_0 executor at NVIC priority {=u8:#04x}; radio node system 1 component 1, link 1",
         pad.pue(),
         pad.pde(),
         level,
-        RING_LEN
+        RING_LEN,
+        cortex_m::peripheral::NVIC::get_priority(interrupt::SWI_IRQ_0)
     );
     let mut uart = CountingUart {
         uart,

@@ -120,3 +120,12 @@ claim = "The slot is owned by this reader, because slots change owner only throu
 
 [MARV-S-044]
 claim = "Only the trace-enable bit of this core's DEMCR and the cycle-counter enable of its DWT are set, by core 0's lab solver task, once; nothing else in this image owns the DCB or the DWT, and setting them changes no other register."
+
+[MARV-S-045]
+claim = "Core 0's RAM vector table is written only by core 0, before its VTOR points to it, and is read-only afterwards; the source is the words of the flash vector table bounded by the linker script and at most the table's size."
+
+[MARV-S-046]
+claim = "The access is to core 0's own VTOR, and the table it is set to is 512-aligned, filled from the flash vector table with only the IO_IRQ_BANK0 entry replaced, so every other exception goes where it went before."
+
+[MARV-S-047]
+claim = "Only core 0's own NVIC priority byte of this interrupt is written; nothing in this image masks by priority (no BASEPRI critical section: critical sections disable interrupts), so a level changes which handler preempts which and nothing else; the levels keep today's relative order with IO_IRQ_BANK0 alone above them."

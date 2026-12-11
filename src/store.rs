@@ -135,6 +135,16 @@ pub fn rate_p_lpf_hz() -> f32 {
     )
 }
 
+pub fn core0_edge_stamp() -> bool {
+    fw_settings::gnss::core0_edge_stamp(
+        with(|params| match params.get_named(fw_settings::gnss::CORE0_EDGE_STAMP) {
+            Some(ParamValue::I32(v)) => Some(v),
+            _ => None,
+        })
+        .flatten(),
+    )
+}
+
 pub fn board() -> fw_core::rotation::Rotation {
     fw_settings::imu::board_rotation(
         with(

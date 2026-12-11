@@ -1,7 +1,7 @@
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
 use embassy_executor::InterruptExecutor;
-use embassy_rp::interrupt::{self, InterruptExt, Priority};
+use embassy_rp::interrupt;
 use embassy_rp::watchdog::{ResetReason, Watchdog};
 use embassy_time::{Duration, Instant, Ticker};
 use fw_core::scratch::{self, Reason};
@@ -197,7 +197,7 @@ async fn monitor(mut wd: Watchdog) -> ! {
 }
 
 pub fn start_monitor(wd: Watchdog) {
-    interrupt::SWI_IRQ_1.set_priority(Priority::P1);
+    crate::edge::set_core0_level(interrupt::SWI_IRQ_1);
     let spawner = EXECUTOR_WDG.start(interrupt::SWI_IRQ_1);
     spawner.spawn(defmt::unwrap!(monitor(wd)));
 }

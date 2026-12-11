@@ -117,10 +117,12 @@ static CORE1_PRIORITIES: AtomicU32 = AtomicU32::new(0);
 
 const CORE1_VECTORS: usize = 128;
 #[repr(C, align(512))]
-struct Core1Vectors(UnsafeCell<[u32; CORE1_VECTORS]>);
+struct Vectors(UnsafeCell<[u32; CORE1_VECTORS]>);
 // SAFETY: MARV-S-012
-unsafe impl Sync for Core1Vectors {}
-static CORE1_VECTOR_TABLE: Core1Vectors = Core1Vectors(UnsafeCell::new([0; CORE1_VECTORS]));
+unsafe impl Sync for Vectors {}
+static CORE1_VECTOR_TABLE: Vectors = Vectors(UnsafeCell::new([0; CORE1_VECTORS]));
+static CORE0_VECTOR_TABLE: Vectors = Vectors(UnsafeCell::new([0; CORE1_VECTORS]));
+static CORE0_VTOR: AtomicU32 = AtomicU32::new(0);
 
 const CORE1_STACK_BYTES: usize = 20 * 1024;
 static CORE1_STACK: ConstStaticCell<Stack<CORE1_STACK_BYTES>> = ConstStaticCell::new(Stack::new());
@@ -1043,6 +1045,7 @@ async fn supervise() -> ! {
             }
             devices.stat(now);
             edge::stat();
+            gnss::clock_stat();
             rc::stat(now);
             esc::stat(now);
             #[cfg(feature = "hil")]
@@ -1161,6 +1164,21 @@ async fn main(spawner: Spawner) {
     store::init();
     settings::init(p.FLASH);
     settings::boot();
+    let core0_stamp = store::core0_edge_stamp();
+    edge::CORE0_STAMP.store(core0_stamp, Ordering::Relaxed);
+    if core0_stamp {
+        install_core0_vectors();
+    }
+    edge::prioritise_core0();
+    defmt::info!(
+        "[INFO] CORE0_EDGE_STAMP {=bool}: baro GPIO21, mag GPIO4 and PPS GPIO5 edges {=str} (until the next reboot)",
+        core0_stamp,
+        if core0_stamp {
+            "stamped by core 0's IO_IRQ_BANK0 handler at the top NVIC level (logged only), the receiver's timepulse and UBX-TIM-TP configured"
+        } else {
+            "not stamped, PPS timed at the task wake, no timepulse configuration"
+        }
+    );
     let (imu1_setup, imu2_setup, board) = imu_setups();
     calibration::init(board);
     flight::init_speed();
@@ -1335,7 +1353,67 @@ async fn main(spawner: Spawner) {
     })));
 }
 
+fn install_core0_vectors() {
+    unsafe extern "C" {
+        static __vector_table: u32;
+        static __vector_table_end: u32;
+    }
+    let vectors = &raw const __vector_table;
+    let words = (&raw const __vector_table_end as usize - vectors as usize) / 4;
+    defmt::assert!(words <= CORE1_VECTORS);
+    // SAFETY: MARV-S-045
+    let installed = unsafe {
+        core::ptr::copy_nonoverlapping(vectors, CORE0_VECTOR_TABLE.0.get().cast::<u32>(), words);
+        (*CORE0_VECTOR_TABLE.0.get()).get_mut(edge::VECTOR)
+    }
+    .map(|slot| *slot = edge::handler0 as *const () as usize as u32)
+    .is_some();
+    defmt::assert!(installed);
+    // SAFETY: MARV-S-046
+    let vtor = unsafe {
+        let scb = &*cortex_m::peripheral::SCB::PTR;
+        scb.vtor.write(CORE0_VECTOR_TABLE.0.get() as u32);
+        cortex_m::asm::dsb();
+        cortex_m::asm::isb();
+        scb.vtor.read()
+    };
+    CORE0_VTOR.store(vtor, Ordering::Release);
+}
+
+fn core0_checks() {
+    let stamp = edge::CORE0_STAMP.load(Ordering::Relaxed);
+    // SAFETY: MARV-S-046
+    let vtor0 = unsafe { (*cortex_m::peripheral::SCB::PTR).vtor.read() };
+    let table0 = CORE0_VECTOR_TABLE.0.get() as u32;
+    check(
+        if stamp { vtor0 == table0 && CORE0_VTOR.load(Ordering::Acquire) == table0 } else { vtor0 < 0x2000_0000 },
+        "core 0 VTOR: its RAM vector table with CORE0_EDGE_STAMP 1, the flash table with 0",
+        vtor0,
+    );
+    if stamp {
+        // SAFETY: MARV-S-045
+        let slot0 = unsafe { (*CORE0_VECTOR_TABLE.0.get()).get(edge::VECTOR).copied() };
+        check(
+            slot0 == Some(edge::handler0 as *const () as usize as u32),
+            "core 0 IO_IRQ_BANK0 vector is the core-0 edge-stamp handler",
+            slot0.unwrap_or(0),
+        );
+    }
+    let level = cortex_m::peripheral::NVIC::get_priority(interrupt::IO_IRQ_BANK0);
+    check(
+        edge::core0_mismatches() == 0,
+        "core 0 NVIC priorities as set (0 = every one of the 14 matches): CORE0_EDGE_STAMP 1 puts IO_IRQ_BANK0 at 0x00 and every other one 0x10 below today's (0x10, SWI_IRQ_1 0x50, SWI_IRQ_0 and DMA_IRQ_1 0xd0); 0 keeps today's, bit i = entry i of edge::CORE0_PRIORITIES differs",
+        edge::core0_mismatches(),
+    );
+    check(
+        level == edge::core0_level(interrupt::IO_IRQ_BANK0),
+        "core 0 IO_IRQ_BANK0 NVIC priority byte (0x00 stamped, 0xc0 not)",
+        u32::from(level),
+    );
+}
+
 async fn startup_checks() {
+    core0_checks();
     let started = Instant::now();
     while !CORE1_ACTLR_READ.load(Ordering::Acquire) && started.elapsed() < PONG_STALE {
         Timer::after(Duration::from_millis(1)).await;

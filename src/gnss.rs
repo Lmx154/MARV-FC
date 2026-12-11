@@ -1,4 +1,4 @@
-use core::cell::Cell;
+use core::cell::{Cell, RefCell};
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use embassy_futures::yield_now;
@@ -7,14 +7,19 @@ use embassy_rp::gpio::{Input, Pull};
 use embassy_rp::bind_interrupts;
 use embassy_rp::peripherals::{PIN_5, PIN_24, PIN_25, UART1};
 use embassy_rp::uart::{self, BufferedInterruptHandler, BufferedUart};
-use embassy_sync::blocking_mutex::CriticalSectionMutex;
+use embassy_sync::blocking_mutex::raw::ThreadModeRawMutex;
+use embassy_sync::blocking_mutex::{CriticalSectionMutex, Mutex};
 use embassy_time::{Delay, Duration, Instant, Timer};
 use embedded_io_async::{ErrorType, Read, Write};
+use fw_core::dflog::Clk;
+use fw_core::gps_clock::{ClockState, GpsClock, Pvt as ClockPvt};
 use fw_core::health::{ErrorKind, Limits};
 use fw_core::sample::{GnssReading, GnssSample, horizontal_std_mm};
+use fw_core::ubx_tap::{Event, Tap, TimTp};
 use fw_core::xcore::TripleWriter;
 use fw_settings::gnss::{CONFIGURE_RETRY_MS, Pps, PpsPair, Retry, RetryReport};
 use mavlink_device::dialect::{GPS_RAW_INT_DATA, GpsFixType, MavSeverity};
+use sam_m10q::ubx::CFG_VALSET;
 use sam_m10q::{Pvt, Receiver, SetBaud};
 use static_cell::StaticCell;
 
@@ -43,7 +48,39 @@ fn count(counter: &AtomicU32) {
     let _ = counter.update(Ordering::Relaxed, Ordering::Relaxed, |n| n.saturating_add(1));
 }
 
-struct GnssUart(BufferedUart);
+struct GnssUart(BufferedUart, Option<Tap>);
+
+impl GnssUart {
+    async fn send_timing(&mut self) -> Result<(), uart::Error> {
+        let now_us = Instant::now().as_micros();
+        TIMING.lock(|cell| {
+            let mut t = cell.get();
+            t.due = false;
+            t.sent_us = Some(now_us);
+            t.sends = t.sends.wrapping_add(1);
+            cell.set(t);
+        });
+        self.0.write_all(&fw_settings::gnss::TIMING_FRAME).await?;
+        Write::flush(self).await
+    }
+
+    fn tap(&mut self, bytes: &[u8]) {
+        let Some(tap) = &mut self.1 else {
+            return;
+        };
+        for &byte in bytes {
+            if let Some(event) = tap.push(byte) {
+                on_event(event);
+            }
+        }
+        let bad = tap.bad_checksum();
+        TIMING.lock(|cell| {
+            let mut t = cell.get();
+            t.bad_checksum = bad;
+            cell.set(t);
+        });
+    }
+}
 
 impl ErrorType for GnssUart {
     type Error = uart::Error;
@@ -51,9 +88,15 @@ impl ErrorType for GnssUart {
 
 impl Read for GnssUart {
     async fn read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
+        if self.1.is_some() && TIMING.lock(|cell| cell.get().due) {
+            self.send_timing().await?;
+        }
         loop {
             match self.0.read(buf).await {
-                Ok(n) => return Ok(n),
+                Ok(n) => {
+                    self.tap(buf.get(..n).unwrap_or_default());
+                    return Ok(n);
+                }
                 Err(uart::Error::Overrun) => count(&OVERRUN),
                 Err(uart::Error::Framing) => count(&FRAMING),
                 Err(uart::Error::Break) => count(&BREAK),
@@ -199,12 +242,196 @@ pub fn pps_pair(seq: u32) -> Option<PpsPair> {
         .map(|(_, pair)| pair)
 }
 
+const TIMING_ANSWER_US: u64 = 2_000_000;
+const TIMING_TRIES: u32 = 3;
+
+#[derive(Clone, Copy)]
+struct Timing {
+    due: bool,
+    tries: u32,
+    sent_us: Option<u64>,
+    sends: u32,
+    acks: u32,
+    naks: u32,
+    unanswered: u32,
+    tim_tp: u32,
+    bad_checksum: u32,
+    latest: Option<TimTp>,
+}
+
+impl Timing {
+    const ZERO: Self = Self {
+        due: false,
+        tries: 0,
+        sent_us: None,
+        sends: 0,
+        acks: 0,
+        naks: 0,
+        unanswered: 0,
+        tim_tp: 0,
+        bad_checksum: 0,
+        latest: None,
+    };
+}
+
+static TIMING: Mutex<ThreadModeRawMutex, Cell<Timing>> = Mutex::new(Cell::new(Timing::ZERO));
+static CLOCK: Mutex<ThreadModeRawMutex, RefCell<GpsClock>> = Mutex::new(RefCell::new(GpsClock::new()));
+
+fn on_event(event: Event) {
+    let answer = TIMING.lock(|cell| {
+        let mut t = cell.get();
+        let answer = match event {
+            Event::TimTp(tp) => {
+                t.tim_tp = t.tim_tp.wrapping_add(1);
+                t.latest = Some(tp);
+                None
+            }
+            Event::Ack { class, id } if (class, id) == CFG_VALSET && t.sent_us.is_some() => {
+                t.acks = t.acks.wrapping_add(1);
+                Some(true)
+            }
+            Event::Nak { class, id } if (class, id) == CFG_VALSET && t.sent_us.is_some() => {
+                t.naks = t.naks.wrapping_add(1);
+                Some(false)
+            }
+            _ => None,
+        };
+        if answer.is_some() {
+            t.sent_us = None;
+        }
+        cell.set(t);
+        answer
+    });
+    match answer {
+        Some(true) => defmt::info!(
+            "[INFO] GNSS: timepulse configuration acknowledged (RAM layer: 1 s pulse rising at the top of the GPS second only when locked, 100 ms long; measurements on GPS time; UBX-TIM-TP every epoch)"
+        ),
+        Some(false) => defmt::warn!("[INFO] GNSS: timepulse configuration refused (NAK)"),
+        None => {}
+    }
+}
+
+fn timing_restart(due: bool) {
+    TIMING.lock(|cell| {
+        let mut t = cell.get();
+        t.due = due;
+        t.tries = u32::from(due);
+        t.sent_us = None;
+        cell.set(t);
+    });
+}
+
+fn timing_watch(now_us: u64) {
+    TIMING.lock(|cell| {
+        let mut t = cell.get();
+        if let Some(sent_us) = t.sent_us
+            && now_us.saturating_sub(sent_us) > TIMING_ANSWER_US
+        {
+            t.sent_us = None;
+            t.unanswered = t.unanswered.wrapping_add(1);
+            if t.tries < TIMING_TRIES {
+                t.tries += 1;
+                t.due = true;
+            }
+        }
+        cell.set(t);
+    });
+}
+
+fn clock_pvt(pvt: &Pvt, arrival_us: u64) {
+    let resolved = Pvt::VALID_TIME | Pvt::FULLY_RESOLVED;
+    CLOCK.lock(|clock| {
+        clock.borrow_mut().on_pvt(ClockPvt {
+            itow_ms: pvt.itow,
+            nano_ns: pvt.nano,
+            t_acc_ns: pvt.t_acc,
+            valid_time: pvt.valid & resolved == resolved,
+            arrival_us,
+        })
+    });
+}
+
+fn state_code(state: ClockState) -> u8 {
+    match state {
+        ClockState::Unlocked => 0,
+        ClockState::Acquiring => 1,
+        ClockState::Locked => 2,
+        ClockState::Holdover => 3,
+    }
+}
+
+pub fn clock_record(now_us: u64) -> Option<Clk> {
+    if !crate::edge::CORE0_STAMP.load(Ordering::Relaxed) {
+        return None;
+    }
+    timing_watch(now_us);
+    let st = CLOCK.lock(|clock| {
+        let mut clock = clock.borrow_mut();
+        clock.tick(now_us);
+        clock.status()
+    });
+    let tp = TIMING.lock(Cell::get).latest;
+    Some(Clk {
+        state: state_code(st.state),
+        top_board_ns: u64::try_from(st.top_board_ns).unwrap_or(0),
+        rate_ppt: i32::try_from(st.rate_ppt).unwrap_or(0),
+        residual_ns: st.residual_ns,
+        top_tow_s: st.top_tow_s,
+        accepted: st.accepted,
+        rejected_window: st.rejected_window,
+        rejected_label: st.rejected_label,
+        rejected_tacc: st.rejected_tacc,
+        rejected_time: st.rejected_time,
+        tp_tow_ms: tp.map_or(0, |tp| tp.tow_ms),
+        q_err_ps: tp.map_or(0, |tp| tp.q_err_ps),
+        tp_flags: tp.map_or(0, |tp| tp.flags),
+    })
+}
+
+pub fn clock_stat() {
+    if cfg!(feature = "quiet-stat") || !crate::edge::CORE0_STAMP.load(Ordering::Relaxed) {
+        return;
+    }
+    let st = CLOCK.lock(|clock| clock.borrow().status());
+    let t = TIMING.lock(Cell::get);
+    defmt::info!(
+        "[STAT] GNSS clock: state {=u8} (0 unlocked, 1 acquiring, 2 locked, 3 holdover), rate {=i32} ppb, last residual {=i32} ns, PPS edges accepted {=u32}, rejected window {=u32} label {=u32} tAcc {=u32} no fix {=u32}, lock losses {=u32}, holdover entries {=u32}; timepulse configuration sent {=u32} acknowledged {=u32} refused {=u32} unanswered {=u32}; UBX-TIM-TP {=u32}, last qErr {=i32} ps (valid {=bool}), tap checksum errors {=u32}",
+        state_code(st.state),
+        st.rate_ppb,
+        st.residual_ns,
+        st.accepted,
+        st.rejected_window,
+        st.rejected_label,
+        st.rejected_tacc,
+        st.rejected_time,
+        st.lock_losses,
+        st.holdover_entries,
+        t.sends,
+        t.acks,
+        t.naks,
+        t.unanswered,
+        t.tim_tp,
+        t.latest.map_or(0, |tp| tp.q_err_ps),
+        t.latest.is_some_and(|tp| tp.q_err_valid()),
+        t.bad_checksum
+    );
+}
+
 #[embassy_executor::task]
 pub async fn pps_task(pin: Peri<'static, PIN_5>) -> ! {
     let mut pps = Input::new(pin, Pull::Down);
+    let mut edge = crate::edge::Watch::pps();
     loop {
+        if let Some(edge) = &mut edge {
+            edge.begin();
+        }
         pps.wait_for_rising_edge().await;
-        let t_us = Instant::now().as_micros();
+        let wake_us = Instant::now().as_micros();
+        let stamp_us = edge.as_mut().and_then(|edge| edge.take(wake_us));
+        if let Some(edge_us) = stamp_us {
+            CLOCK.lock(|clock| clock.borrow_mut().on_edge(edge_us));
+        }
+        let t_us = stamp_us.unwrap_or(wake_us);
         PPS.lock(|cell| {
             let mut p = cell.get();
             p.edge(t_us);
@@ -249,7 +476,10 @@ impl GnssAdapter {
             DEADLINE_US
         );
         Self {
-            rx: Receiver::new(GnssUart(uart)),
+            rx: Receiver::new(GnssUart(
+                uart,
+                crate::edge::CORE0_STAMP.load(Ordering::Relaxed).then(Tap::new),
+            )),
             totals: Totals::ZERO,
             ready: None,
             failed: None,
@@ -281,7 +511,14 @@ impl GnssAdapter {
         self.retry_raised = false;
         let tries = self.retry.begin(retry);
         let begun = Instant::now();
+        let stamping = crate::edge::CORE0_STAMP.load(Ordering::Relaxed);
+        if stamping {
+            timing_restart(false);
+        }
         let result = self.run_configure().await;
+        if stamping {
+            timing_restart(result.is_ok());
+        }
         self.ready = None;
         self.failed = None;
         match result {
@@ -347,7 +584,11 @@ impl GnssAdapter {
             Ok(pvt) => {
                 let t = &mut self.totals;
                 t.pvt = t.pvt.saturating_add(1);
-                t.last_pvt_us = Some(Instant::now().as_micros());
+                let arrival_us = Instant::now().as_micros();
+                t.last_pvt_us = Some(arrival_us);
+                if crate::edge::CORE0_STAMP.load(Ordering::Relaxed) {
+                    clock_pvt(&pvt, arrival_us);
+                }
                 self.ready = Some(pvt);
             }
             Err(_) => self.failed = Some(ErrorKind::Bus),
