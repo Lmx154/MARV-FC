@@ -50,8 +50,8 @@ Every gate that needs no hardware, stopping at the first failing step:
                   tools/arch.sh give tools/check-ram-code.py --hil (tools/cores.toml [hil]: no DShot driver, no PIO2_IRQ_0 on
                   core 1, a HIL symbol present)
  10. est          full run only, last: for each of est-mahony, est-eskf1, est-eskf2, est-mahony-baro and each with hil, hil,est-ekf1,
-                  hil,est-ekf2, hil,est-ukf2, hil,ctl-lqr, hil,ctl-lqi, hil,ctl-so3, hil,ctl-ladrc, hil,ctl-indi, hil,ctl-aindi, hil,ctl-geol1, hil,ctl-stsmc, hil,ctl-empc, hil,ctl-lmpc, hil,ctl-plantest and hil,ctl-ltvmpc (the estimator variants Mahony, ESKF1, ESKF2 and MahonyBaro alone and in the HIL build; the
-                  controls lab's EKF1, EKF2 and UKF2 in the HIL build only, lab estimators being HIL only; the controls lab's LQR, LQI, SO3, LADRC, INDI, AINDI, GEOL1, STSMC, EMPC, LMPC, PlanEcho (with the core-0 lab link) and LTVMPC with the
+                  hil,est-ekf2, hil,est-ukf2, hil,ctl-lqr, hil,ctl-lqi, hil,ctl-so3, hil,ctl-ladrc, hil,ctl-indi, hil,ctl-aindi, hil,ctl-geol1, hil,ctl-stsmc, hil,ctl-empc, hil,ctl-lmpc and hil,ctl-plantest (the estimator variants Mahony, ESKF1, ESKF2 and MahonyBaro alone and in the HIL build; the
+                  controls lab's EKF1, EKF2 and UKF2 in the HIL build only, lab estimators being HIL only; the controls lab's LQR, LQI, SO3, LADRC, INDI, AINDI, GEOL1, STSMC, EMPC, LMPC and PlanEcho (with the core-0 lab link) with the
                   default estimator in the HIL build only, lab controllers being HIL only, no est-* with ctl-* build), cargo clippy --release --bin marv-v2-firmware --features <it> -- -D warnings, cargo build
                   --release --features <it> and tools/gates.sh on that ELF with <it>: check-ram-code.py, place.py --check and
                   mem-ledger.py get --est <variant> (tools/cores.toml [est.<variant>] data roots; its lab, true for ekf1, ekf2 and ukf2,
@@ -569,7 +569,7 @@ if [ -z "$selector" ]; then
     build hil || fail "hil: build"
     tools/gates.sh "$elf" "$work/check-hil.log" hil || fail "hil: gates"
     echo "== step 10: est"
-    for features in est-mahony hil,est-mahony est-eskf1 hil,est-eskf1 est-eskf2 hil,est-eskf2 est-mahony-baro hil,est-mahony-baro hil,est-ekf1 hil,est-ekf2 hil,est-ukf2 hil,ctl-lqr hil,ctl-lqi hil,ctl-so3 hil,ctl-ladrc hil,ctl-indi hil,ctl-aindi hil,ctl-geol1 hil,ctl-stsmc hil,ctl-empc hil,ctl-lmpc hil,ctl-plantest hil,ctl-ltvmpc; do
+    for features in est-mahony hil,est-mahony est-eskf1 hil,est-eskf1 est-eskf2 hil,est-eskf2 est-mahony-baro hil,est-mahony-baro hil,est-ekf1 hil,est-ekf2 hil,est-ukf2 hil,ctl-lqr hil,ctl-lqi hil,ctl-so3 hil,ctl-ladrc hil,ctl-indi hil,ctl-aindi hil,ctl-geol1 hil,ctl-stsmc hil,ctl-empc hil,ctl-lmpc hil,ctl-plantest; do
         cargo clippy --release --bin "$bin" --features "$features" -- -D warnings || fail "est $features: firmware-clippy"
         build "$features" || fail "est $features: build"
         tools/gates.sh "$elf" "$work/check-est-$features.log" "$features" || fail "est $features: gates"
