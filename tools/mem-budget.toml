@@ -49,6 +49,11 @@
 # imu1::task::POOL 31 752 -> 32 080 B with CascadedPid's P-path filter state, logger::task::POOL +16 B), set again by the
 # rule above from that ELF; the other classes unchanged.
 #
+# S2a, 2026-12-11, on L1 (core 0's RAM vector table and edge observer, GpsClock, timing VALSET, CLK record): bss_other
+# 14 515 B (est-eskf1; default 14 403 B, 13 195 B at 90bf645: CORE0_VECTOR_TABLE 512 B and its 512-aligned gap, GpsClock,
+# the timing and TIM-TP state, three core-0 edge slots and tallies, the CLK FMT record in the SD log header) and
+# rodata_core1 12 400 B (default; 12 380 B at 90bf645), each set again by the rule above; the other classes unchanged.
+#
 # `unallocated` is the core-0 stack region (_stack_start - _stack_end) minus `stack_required`, the figure the link
 # ASSERT in memory.x enforces (the 26 204 B floor, kept at or above the static chains, + 2 048 B margin). It must stay
 # at or above `reserve_min`; 25 332 B today (25 700 B at I3, 16 996 B at I2, 21 092 B at I1, 3 684 B before I1).
@@ -73,7 +78,7 @@ max = 336   # 80 + 256 (I2; 86 at I1)
 
 [class.rodata_core1]
 # constants core 1 reads (must stay in SRAM)
-max = 12393   # 12137 + 256 (I6; 12114 at I3)
+max = 12656   # 12400 + 256 (S2a; 12137 + 256 at I6)
 
 [class.rodata_core0]
 # constants only core 0 reads that stay in SRAM: those of the archives in memory-ram-rodata.x (fw_settings 9 355 B among them)
@@ -101,7 +106,7 @@ max = 12545   # 12289 + 256
 
 [class.bss_other]
 # the rest of .bss (statics, rings, buffers)
-max = 13363   # 13355 + 8 (L1 wiring: default ELF measured 13363 B; owner approved limit changes 2026-12-10)
+max = 14771   # 14515 + 256 (S2a, est-eskf1); 13363 = 13355 + 8 (L1 wiring); 13355 = 13267 + 88 (T0 step profile; owner approved limit changes 2026-12-10)
 
 [class.uninit_defmt]
 # defmt-rtt's buffer
