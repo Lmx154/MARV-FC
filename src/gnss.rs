@@ -1,5 +1,5 @@
 use core::cell::{Cell, RefCell};
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use embassy_futures::yield_now;
 use embassy_rp::Peri;
@@ -12,11 +12,13 @@ use embassy_sync::blocking_mutex::{CriticalSectionMutex, Mutex};
 use embassy_time::{Delay, Duration, Instant, Timer};
 use embedded_io_async::{ErrorType, Read, Write};
 use fw_core::dflog::Clk;
+use fw_core::gnss_release::{ReleaseStats, Stamper, Timed};
 use fw_core::gps_clock::{ClockState, GpsClock, Pvt as ClockPvt};
 use fw_core::health::{ErrorKind, Limits};
-use fw_core::sample::{GnssReading, GnssSample, horizontal_std_mm};
+use fw_core::sample::{GnssReading, horizontal_std_mm};
 use fw_core::ubx_tap::{Event, Tap, TimTp};
 use fw_core::xcore::TripleWriter;
+use fw_flight::tuning::Tuning;
 use fw_settings::gnss::{CONFIGURE_RETRY_MS, Pps, PpsPair, Retry, RetryReport};
 use mavlink_device::dialect::{GPS_RAW_INT_DATA, GpsFixType, MavSeverity};
 use sam_m10q::ubx::CFG_VALSET;
@@ -276,6 +278,10 @@ impl Timing {
 
 static TIMING: Mutex<ThreadModeRawMutex, Cell<Timing>> = Mutex::new(Cell::new(Timing::ZERO));
 static CLOCK: Mutex<ThreadModeRawMutex, RefCell<GpsClock>> = Mutex::new(RefCell::new(GpsClock::new()));
+static STAMPER: Mutex<ThreadModeRawMutex, RefCell<Stamper>> =
+    Mutex::new(RefCell::new(Stamper::new(Tuning::DEFAULT.nav_gps_delay_us)));
+
+pub static EPOCH_ON: AtomicBool = AtomicBool::new(false);
 
 fn on_event(event: Event) {
     let answer = TIMING.lock(|cell| {
@@ -417,6 +423,38 @@ pub fn clock_stat() {
     );
 }
 
+fn epoch_t_us(pvt: &Pvt, arrival_us: u64) -> Option<u64> {
+    STAMPER.lock(|stamper| {
+        CLOCK.lock(|clock| stamper.borrow_mut().stamp(&clock.borrow(), pvt.itow, pvt.nano, arrival_us))
+    })
+}
+
+pub fn epoch_stat() {
+    if cfg!(feature = "quiet-stat") || !EPOCH_ON.load(Ordering::Relaxed) {
+        return;
+    }
+    let s = STAMPER.lock(|stamper| stamper.borrow().stats());
+    let r = crate::flight::GNSS_RELEASE.try_read(4).unwrap_or(ReleaseStats::ZERO);
+    defmt::info!(
+        "[STAT] GNSS epoch: fixes stamped at epoch + {=u64} us {=u32}, at arrival (clock not locked or epoch refused) {=u32}; arrival after epoch min {=u64} median <= {=u64} max {=u64} us over {=u32}; core 1 released held to t_us {=u32}, late {=u32} (lateness median <= {=u64} max {=u64} us, {=u64} us bins {=[?]}), at arrival {=u32}, displaced by a newer fix {=u32}",
+        Tuning::DEFAULT.nav_gps_delay_us,
+        s.epoch,
+        s.fallback,
+        s.arrival.min_us,
+        s.arrival.median_upper_us().unwrap_or(0),
+        s.arrival.max_us,
+        s.arrival.count,
+        r.on_time,
+        r.late,
+        r.lateness.median_upper_us().unwrap_or(0),
+        r.lateness.max_us,
+        r.lateness.bin_us,
+        r.lateness.bins.as_slice(),
+        r.at_arrival,
+        r.displaced
+    );
+}
+
 #[embassy_executor::task]
 pub async fn pps_task(pin: Peri<'static, PIN_5>) -> ! {
     let mut pps = Input::new(pin, Pull::Down);
@@ -446,7 +484,8 @@ pub struct GnssAdapter {
     ready: Option<Pvt>,
     failed: Option<ErrorKind>,
     calls: u32,
-    flight: Option<TripleWriter<'static, GnssSample>>,
+    flight: Option<TripleWriter<'static, Timed>>,
+    epoch_t_us: Option<u64>,
     retry: Retry,
     retry_raised: bool,
     start_failed: bool,
@@ -485,6 +524,7 @@ impl GnssAdapter {
             failed: None,
             calls: 0,
             flight: crate::flight::FLIGHT_GNSS.take_writer(),
+            epoch_t_us: None,
             retry: Retry::default(),
             retry_raised: false,
             start_failed: false,
@@ -588,6 +628,9 @@ impl GnssAdapter {
                 t.last_pvt_us = Some(arrival_us);
                 if crate::edge::CORE0_STAMP.load(Ordering::Relaxed) {
                     clock_pvt(&pvt, arrival_us);
+                }
+                if EPOCH_ON.load(Ordering::Relaxed) {
+                    self.epoch_t_us = epoch_t_us(&pvt, arrival_us);
                 }
                 self.ready = Some(pvt);
             }
@@ -759,7 +802,11 @@ impl DeviceAdapter for GnssAdapter {
 
     fn to_flight(&mut self, sample: &Sample) {
         if let (Reading::Gnss(r), Some(w)) = (sample.reading, &mut self.flight) {
-            w.write(r.sample(sample.t_us, sample.seq));
+            let epoch_t_us = self.epoch_t_us.take();
+            w.write(Timed {
+                sample: r.sample(epoch_t_us.unwrap_or(sample.t_us), sample.seq),
+                hold: epoch_t_us.is_some(),
+            });
         }
         if let (Reading::Gnss(_), Some(PvtTow { tow_ms, .. })) = (sample.reading, PVT_TOW.lock(Cell::get)) {
             let pair = PPS.lock(|cell| {

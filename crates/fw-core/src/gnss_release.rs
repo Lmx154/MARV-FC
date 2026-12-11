@@ -27,7 +27,9 @@ impl<const N: usize> Histogram<N> {
     }
 
     pub fn add(&mut self, us: u64) {
-        let i = usize::try_from(us / self.bin_us.max(1)).unwrap_or(usize::MAX).min(N.saturating_sub(1));
+        let us32 = u32::try_from(us).unwrap_or(u32::MAX);
+        let bin32_us = u32::try_from(self.bin_us).unwrap_or(u32::MAX).max(1);
+        let i = usize::try_from(us32 / bin32_us).unwrap_or(usize::MAX).min(N.saturating_sub(1));
         if let Some(bin) = self.bins.get_mut(i) {
             *bin = bin.saturating_add(1);
         }

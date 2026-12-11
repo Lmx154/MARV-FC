@@ -155,6 +155,16 @@ pub fn slow_edge_time() -> bool {
     )
 }
 
+pub fn gnss_epoch() -> bool {
+    fw_settings::gnss::epoch(
+        with(|params| match params.get_named(fw_settings::gnss::EPOCH) {
+            Some(ParamValue::I32(v)) => Some(v),
+            _ => None,
+        })
+        .flatten(),
+    )
+}
+
 pub fn board() -> fw_core::rotation::Rotation {
     fw_settings::imu::board_rotation(
         with(

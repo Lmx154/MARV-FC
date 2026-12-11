@@ -5,6 +5,7 @@ use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use fw_core::dflog;
 use fw_core::esc::LINES;
+use fw_core::gnss_release::{Release, ReleaseStats, Timed as GnssTimed};
 use fw_core::mission::{GDN_TARGETS, GdnTargets, select_targets};
 use fw_core::rc::RcSample;
 use fw_core::sample::{BaroReading, BaroSample, GnssReading, GnssSample, MagReading, MagSample};
@@ -988,27 +989,34 @@ pub static FLIGHT_MAG: TripleBuffer<MagSample> = TripleBuffer::new(MagSample {
     expected: None,
 });
 
-pub static FLIGHT_GNSS: TripleBuffer<GnssSample> = TripleBuffer::new(GnssSample {
-    reading: GnssReading {
-        fix_type: 1,
-        lat_e7: None,
-        lon_e7: None,
-        alt_mm: None,
-        speed_mm_s: None,
-        course_cdeg: None,
-        sats_used: None,
-        hdop_x100: None,
-        vdop_x100: None,
-        time: None,
-        date: None,
-        lat_std_mm: None,
-        lon_std_mm: None,
-        alt_std_mm: None,
-        vel_ned_mm_s: None,
+pub static FLIGHT_GNSS: TripleBuffer<GnssTimed> = TripleBuffer::new(GnssTimed {
+    sample: GnssSample {
+        reading: GnssReading {
+            fix_type: 1,
+            lat_e7: None,
+            lon_e7: None,
+            alt_mm: None,
+            speed_mm_s: None,
+            course_cdeg: None,
+            sats_used: None,
+            hdop_x100: None,
+            vdop_x100: None,
+            time: None,
+            date: None,
+            lat_std_mm: None,
+            lon_std_mm: None,
+            alt_std_mm: None,
+            vel_ned_mm_s: None,
+        },
+        t_us: 0,
+        seq: 0,
     },
-    t_us: 0,
-    seq: 0,
+    hold: false,
 });
+
+pub static GNSS_RELEASE: Seqlock<ReleaseStats> = Seqlock::new(ReleaseStats::ZERO);
+
+static GNSS_HOLD: static_cell::ConstStaticCell<Release> = static_cell::ConstStaticCell::new(Release::new());
 
 pub static FLIGHT_SPEED_XY_MPS: TripleBuffer<f32> = TripleBuffer::new(Tuning::DEFAULT.pilot_speed_xy_mps);
 
@@ -1378,7 +1386,9 @@ pub struct Stepper {
     rc: TripleReader<'static, RcSample>,
     baro: TripleReader<'static, BaroSample>,
     mag: TripleReader<'static, MagSample>,
-    gnss: TripleReader<'static, GnssSample>,
+    gnss: TripleReader<'static, GnssTimed>,
+    gnss_release: &'static mut Release,
+    gnss_stat: SeqlockWriter<'static, ReleaseStats>,
     speed: TripleReader<'static, f32>,
     notch: TripleReader<'static, i32>,
     gdn: TripleReader<'static, GdnSet>,
@@ -1448,6 +1458,8 @@ impl Stepper {
             baro: FLIGHT_BARO.take_reader()?,
             mag: FLIGHT_MAG.take_reader()?,
             gnss: FLIGHT_GNSS.take_reader()?,
+            gnss_release: GNSS_HOLD.try_take()?,
+            gnss_stat: GNSS_RELEASE.take_writer()?,
             speed: FLIGHT_SPEED_XY_MPS.take_reader()?,
             notch: FLIGHT_NOTCH.take_reader()?,
             gdn: FLIGHT_GDN.take_reader()?,
@@ -1724,6 +1736,10 @@ impl SampleSink for Stepper {
         let (baro, baro_fresh) = self.baro.read();
         let (mag, mag_fresh) = self.mag.read();
         let (gnss, gnss_fresh) = self.gnss.read();
+        let gnss = self.gnss_release.step(gnss_fresh.then_some(gnss), sample.t_us);
+        if gnss.is_some() {
+            self.gnss_stat.write(self.gnss_release.stats());
+        }
         let (speed, speed_fresh) = self.speed.read();
         if speed_fresh {
             self.flight.set_pilot_speed_xy(speed);
@@ -1754,7 +1770,7 @@ impl SampleSink for Stepper {
                 imu2: None,
                 baro: baro_fresh.then_some(baro),
                 mag: mag_fresh.then_some(mag),
-                gnss: gnss_fresh.then_some(gnss),
+                gnss,
                 external: None,
             },
             rc: fresh.then_some(report),

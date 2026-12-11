@@ -1046,6 +1046,7 @@ async fn supervise() -> ! {
             devices.stat(now);
             edge::stat();
             gnss::clock_stat();
+            gnss::epoch_stat();
             rc::stat(now);
             esc::stat(now);
             #[cfg(feature = "hil")]
@@ -1189,6 +1190,18 @@ async fn main(spawner: Spawner) {
         } else {
             "not stamped, PPS timed at the task wake, no timepulse configuration"
         }
+    );
+    let gnss_epoch = store::gnss_epoch();
+    gnss::EPOCH_ON.store(gnss_epoch, Ordering::Relaxed);
+    defmt::info!(
+        "[INFO] GNSS_EPOCH {=bool}: {=str}, GNSS delay {=u64} us (until the next reboot)",
+        gnss_epoch,
+        if gnss_epoch {
+            "each fix to the flight core stamped at its epoch on the GPS clock plus the GNSS delay and held until then, at arrival while the clock is not locked or refuses the epoch"
+        } else {
+            "each fix to the flight core stamped at arrival"
+        },
+        fw_flight::tuning::Tuning::DEFAULT.nav_gps_delay_us
     );
     let (imu1_setup, imu2_setup, board) = imu_setups();
     calibration::init(board);
