@@ -125,6 +125,16 @@ pub fn esc_sync() -> bool {
     )
 }
 
+pub fn rate_p_lpf_hz() -> f32 {
+    fw_settings::flight::rate_p_lpf_hz(
+        with(|params| match params.get_named(fw_settings::flight::RATE_P_LPF) {
+            Some(ParamValue::F32(v)) => Some(v),
+            _ => None,
+        })
+        .flatten(),
+    )
+}
+
 pub fn board() -> fw_core::rotation::Rotation {
     fw_settings::imu::board_rotation(
         with(

@@ -1410,11 +1410,13 @@ impl Stepper {
         rc: Option<TripleReader<'static, RcSample>>,
         steer: Option<&'static mut BoardEst>,
         period_us: u32,
+        rate_p_lpf_hz: f32,
     ) -> Option<Self> {
+        let tuning = Tuning { rate_p_lpf_hz, ..Tuning::DEFAULT };
         #[cfg(not(feature = "lab-ctl"))]
         let flight = Flight::new(
             Timed(steer?),
-            Timed(CascadedPid::new(&Tuning::DEFAULT, 1_000_000.0 / period_us.max(1) as f32, HoverSettings::DEFAULT.ref_n)),
+            Timed(CascadedPid::new(&tuning, 1_000_000.0 / period_us.max(1) as f32, HoverSettings::DEFAULT.ref_n)),
             Timed(CardAllocator::new()),
             &Tuning::DEFAULT,
             &crate::settings::HANDSHAKE,
@@ -1424,7 +1426,7 @@ impl Stepper {
         let flight = Flight::new(
             Timed(steer?),
             Timed(LabController(CtlContract::new(
-                &Tuning::DEFAULT,
+                &tuning,
                 1_000_000.0 / period_us.max(1) as f32,
                 HoverSettings::DEFAULT.ref_n,
                 #[cfg(not(feature = "ctl-ltvmpc"))]

@@ -76,6 +76,11 @@ pub struct NavState {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GyroRates {
+    pub rates_rads: [f32; 3],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GeoPoint {
     pub lat_e7: i32,
     pub lon_e7: i32,
@@ -88,6 +93,9 @@ pub trait Estimator {
         None
     }
     fn set_armed(&mut self, _armed: bool) {}
+    fn gyro_rates(&self) -> Option<GyroRates> {
+        None
+    }
 }
 
 impl<E: Estimator + ?Sized> Estimator for &mut E {
@@ -99,6 +107,9 @@ impl<E: Estimator + ?Sized> Estimator for &mut E {
     }
     fn set_armed(&mut self, armed: bool) {
         (**self).set_armed(armed);
+    }
+    fn gyro_rates(&self) -> Option<GyroRates> {
+        (**self).gyro_rates()
     }
 }
 
@@ -226,6 +237,7 @@ pub trait Controller {
         [0.0; 4]
     }
     fn set_rotor_hz(&mut self, _f1_hz: [Option<f32>; LINES], _on: bool) {}
+    fn set_gyro_rates(&mut self, _gyro: Option<GyroRates>) {}
     fn rate_log(&self) -> RateLog {
         RateLog::NONE
     }

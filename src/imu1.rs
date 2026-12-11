@@ -40,6 +40,7 @@ pub struct Parts {
     pub offsets: TripleReader<'static, ImuOffsets>,
     pub setup: Imu1Setup,
     pub stamp: bool,
+    pub rate_p_lpf_hz: f32,
 }
 
 type Dev = ExclusiveDevice<Spi<'static, SPI0, spi::Async>, Output<'static>, NoDelay>;
@@ -279,10 +280,11 @@ pub fn adapter(parts: Parts) -> Icm45686Adapter {
 pub async fn task(
     adapter: Icm45686Adapter,
     period_us: u32,
+    rate_p_lpf_hz: f32,
     rc: Option<TripleReader<'static, fw_core::rc::RcSample>>,
     steer: Option<&'static mut crate::flight::BoardEst>,
 ) -> ! {
-    let task = crate::flight::Stepper::new(rc, steer, period_us).and_then(|stepper| {
+    let task = crate::flight::Stepper::new(rc, steer, period_us, rate_p_lpf_hz).and_then(|stepper| {
         ImuTask::new(
             &CELLS,
             adapter,

@@ -1,5 +1,5 @@
 
-use crate::gnc::{Controller, NavState, RateLog, Refused, Saturation, Setpoint, ThrustTorque};
+use crate::gnc::{Controller, GyroRates, NavState, RateLog, Refused, Saturation, Setpoint, ThrustTorque};
 use crate::mahony::DT_MAX_US;
 use crate::notch::{Notch, usable_hz};
 use crate::quat::{conj_quat, down_in_body_norm, mul_quat, pt1_any};
@@ -117,6 +117,9 @@ pub struct CascadedPid {
     q_sp_pos: [f32; 4],
     notch: Notch,
     notch_on: bool,
+    rate_p_hz: f32,
+    rates_p_in: Option<[f32; 3]>,
+    rates_p_lpf: Option<[f32; 3]>,
     rate_log: RateLog,
     #[cfg(test)]
     pub(crate) antiwindup_off: bool,
@@ -170,6 +173,9 @@ impl CascadedPid {
             q_sp_pos: [0.0; 4],
             notch: Notch::new(tuning, fs_hz),
             notch_on: false,
+            rate_p_hz: tuning.rate_p_lpf_hz,
+            rates_p_in: None,
+            rates_p_lpf: None,
             rate_log: RateLog::NONE,
             #[cfg(test)]
             antiwindup_off: false,
@@ -387,13 +393,29 @@ impl Controller for CascadedPid {
         } else {
             nav.rates_rads
         };
+        let rates_p = match (self.rates_p_in.take(), self.rate_p_hz > 0.0) {
+            (Some(x), true) => {
+                let p_hz = self.rate_p_hz;
+                let y = match self.rates_p_lpf {
+                    Some([a, b, c]) if !first => [pt1_any(a, x[0], dt, p_hz), pt1_any(b, x[1], dt, p_hz), pt1_any(c, x[2], dt, p_hz)],
+                    _ => x,
+                };
+                self.rates_p_lpf = Some(y);
+                y
+            }
+            _ => {
+                self.rates_p_lpf = None;
+                rates
+            }
+        };
         let [mx, my, mz] = rates;
+        let [px, py, pz] = rates_p;
         let hz = self.fltd_hz;
         let ground = thrust_n < self.ground_thrust_n;
         let [roll, pitch, yaw] = &mut self.axes;
-        let [rp, ri, rd] = roll.step(sx - mx, mx, dt, first, limited.roll, ground, hz);
-        let [pp, pi, pd] = pitch.step(sy - my, my, dt, first, limited.pitch, ground, hz);
-        let [yp, yi, yd] = yaw.step(sz - mz, mz, dt, first, limited.yaw, ground, hz);
+        let [rp, ri, rd] = roll.step(sx - px, mx, dt, first, limited.roll, ground, hz);
+        let [pp, pi, pd] = pitch.step(sy - py, my, dt, first, limited.pitch, ground, hz);
+        let [yp, yi, yd] = yaw.step(sz - pz, mz, dt, first, limited.yaw, ground, hz);
         self.rate_log = RateLog {
             target_rads: rate_sp,
             p_nm: [rp, pp, yp],
@@ -420,6 +442,8 @@ impl Controller for CascadedPid {
         self.pos_active = false;
         self.q_sp_pos = [0.0; 4];
         self.notch.reset();
+        self.rates_p_in = None;
+        self.rates_p_lpf = None;
         self.rate_log = RateLog {
             f1_hz: self.rate_log.f1_hz,
             on: self.rate_log.on,
@@ -460,6 +484,10 @@ impl Controller for CascadedPid {
         if on {
             self.notch.set_rotor_hz(f1_hz);
         }
+    }
+
+    fn set_gyro_rates(&mut self, gyro: Option<GyroRates>) {
+        self.rates_p_in = gyro.map(|g| g.rates_rads);
     }
 
     fn rate_log(&self) -> RateLog {
@@ -1196,5 +1224,122 @@ mod tests {
         assert_ne!(pid.attitude_setpoint_quat(), [0.0; 4]);
         pid.reset();
         assert_eq!(pid.attitude_setpoint_quat(), [0.0; 4]);
+    }
+
+    fn p_path_inputs(k: u64) -> ([f32; 3], [f32; 3], f32) {
+        let t_s = k as f32 * PERIOD_US as f32 * 1e-6;
+        let nav_rads = [
+            0.3 * libm::sinf(2.0 * core::f32::consts::PI * 7.0 * t_s) + 0.02 * libm::sinf(2.0 * core::f32::consts::PI * 240.0 * t_s),
+            -0.2 * libm::cosf(2.0 * core::f32::consts::PI * 3.0 * t_s),
+            0.1 * libm::sinf(2.0 * core::f32::consts::PI * 11.0 * t_s),
+        ];
+        let raw_rads = [nav_rads[0] + 0.05 * libm::sinf(2.0 * core::f32::consts::PI * 310.0 * t_s), nav_rads[1] - 0.01, nav_rads[2] + 0.03];
+        (nav_rads, raw_rads, 0.5 * libm::sinf(2.0 * core::f32::consts::PI * 1.5 * t_s))
+    }
+
+    fn p_path_run(hz: f32, feed: impl Fn(u64) -> Option<Option<[f32; 3]>>) -> Vec<([u32; 3], [[u32; 3]; 4])> {
+        let t = Tuning { rate_p_lpf_hz: hz, ..Tuning::DEFAULT };
+        let mut pid = CascadedPid::new(&t, 800.0, crate::hover_ref::Settings::DEFAULT.ref_n);
+        let mut out = Vec::new();
+        for k in 0..2000u64 {
+            if k == 1200 {
+                pid.reset();
+            }
+            let (nav_rads, _, sp) = p_path_inputs(k);
+            pid.set_rotor_hz([Some(120.0); LINES], true);
+            if let Some(v) = feed(k) {
+                pid.set_gyro_rates(v.map(|r| GyroRates { rates_rads: r }));
+            }
+            let n = NavState { rates_rads: nav_rads, ..nav(k * PERIOD_US) };
+            let tt = pid.update(&n, &rates(sp), &limited(false)).unwrap();
+            let r = pid.rate_log();
+            let bits = |v: [f32; 3]| v.map(f32::to_bits);
+            out.push((bits(tt.torque_nm), [bits(r.p_nm), bits(r.i_nm), bits(r.d_nm), bits(r.rate_rads)]));
+        }
+        out
+    }
+
+    #[test]
+    fn at_rate_p_lpf_0_or_without_p_rates_the_torque_is_bit_identical_to_the_nav_rate_path() {
+        let base = p_path_run(0.0, |_| None);
+        let raw = |k| Some(Some(p_path_inputs(k).1));
+        assert_eq!(p_path_run(0.0, raw), base, "RATE_P_LPF_HZ 0 must ignore the P-path rates");
+        assert_eq!(p_path_run(150.0, |_| Some(None)), base, "no P-path rates must keep the nav rate path at 150 Hz");
+        assert_eq!(p_path_run(150.0, |_| None), base);
+        let used = p_path_run(150.0, raw);
+        let differ = used.iter().zip(&base).filter(|(a, b)| a.0 != b.0).count();
+        assert!(differ > 1900, "negative control: at 150 Hz with P-path rates the torque must differ from the nav rate path, {differ} of 2000 steps did");
+        assert!(used.iter().zip(&base).all(|(a, b)| a.1[2] == b.1[2] && a.1[3] == b.1[3]), "D and the logged rate keep the notched nav rates");
+    }
+
+    #[test]
+    fn at_rate_p_lpf_150_p_and_i_follow_a_150_hz_pt1_of_the_p_rates_and_d_keeps_the_nav_rates() {
+        let t = Tuning { rate_p_lpf_hz: 150.0, ..Tuning::DEFAULT };
+        let mut pid = CascadedPid::new(&t, 800.0, crate::hover_ref::Settings::DEFAULT.ref_n);
+        let input = [1.0_f32, -0.5, 0.25];
+        let mut p_nm = Vec::new();
+        let mut i_last = [0.0_f32; 3];
+        let mut d_last = [1.0_f32; 3];
+        for k in 0..60u64 {
+            pid.set_gyro_rates(Some(GyroRates { rates_rads: if k < 10 { [0.0; 3] } else { input } }));
+            pid.update(&nav(k * PERIOD_US), &rates(0.0), &limited(false)).unwrap();
+            let r = pid.rate_log();
+            p_nm.push(r.p_nm);
+            (i_last, d_last) = (r.i_nm, r.d_nm);
+        }
+        assert_eq!(d_last, [0.0; 3], "D must see the nav rates, which are zero");
+        let dt_s = PERIOD_US as f64 * 1e-6;
+        let model = |hz: Option<f64>| -> (Vec<[f64; 3]>, [f64; 3]) {
+            let a = hz.map_or(1.0, |hz| dt_s / (dt_s + 1.0 / (2.0 * core::f64::consts::PI * hz)));
+            let (mut y, mut ys, mut i) = ([0.0_f64; 3], Vec::new(), [0.0_f64; 3]);
+            for k in 0..60u64 {
+                let x = if k < 10 { [0.0; 3] } else { input.map(f64::from) };
+                for ax in 0..3 {
+                    y[ax] += a * (x[ax] - y[ax]);
+                    if k > 0 {
+                        i[ax] -= f64::from(t.atc_rat_i_nm_per_rad[ax]) * y[ax] * dt_s;
+                    }
+                }
+                ys.push(core::array::from_fn(|ax| -f64::from(t.atc_rat_p_nm_per_rads[ax]) * y[ax]));
+            }
+            (ys, i)
+        };
+        let worst = |want: &[[f64; 3]]| p_nm.iter().zip(want).flat_map(|(g, w)| (0..3).map(move |ax| (f64::from(g[ax]) - w[ax]).abs())).fold(0.0, f64::max);
+        let (want, want_i) = model(Some(150.0));
+        let err_150 = worst(&want);
+        assert!(err_150 < 1e-6, "P against the 150 Hz PT1: {err_150}");
+        let first = p_nm[10][0] / (-t.atc_rat_p_nm_per_rads[0]);
+        assert!((first - 0.5409).abs() < 1e-3, "one 1.25 ms step of a 150 Hz PT1 reaches 0.541 of a step: {first}");
+        for ax in 0..3 {
+            assert!((f64::from(i_last[ax]) - want_i[ax]).abs() < 1e-6, "axis {ax}: I {} against {}", i_last[ax], want_i[ax]);
+            assert!(i_last[ax] != 0.0, "axis {ax}: I must integrate the P-path error");
+        }
+        let err_100 = worst(&model(Some(100.0)).0);
+        let err_raw = worst(&model(None).0);
+        assert!(err_100 > 1e-2 && err_raw > 1e-2, "negative controls: the comparison must reject a 100 Hz PT1 ({err_100}) and no filter ({err_raw})");
+    }
+
+    #[test]
+    fn p_rates_are_used_once_so_a_step_without_them_falls_back_to_the_nav_rates_and_restarts_the_filter() {
+        let t = Tuning { rate_p_lpf_hz: 150.0, ..Tuning::DEFAULT };
+        let kp = t.atc_rat_p_nm_per_rads[0];
+        let mut pid = CascadedPid::new(&t, 800.0, crate::hover_ref::Settings::DEFAULT.ref_n);
+        let n = |k: u64| NavState { rates_rads: [0.2, 0.0, 0.0], ..nav(k * PERIOD_US) };
+        pid.set_gyro_rates(Some(GyroRates { rates_rads: [0.0; 3] }));
+        pid.update(&n(0), &rates(0.0), &limited(false)).unwrap();
+        assert_eq!(pid.rate_log().p_nm[0], 0.0);
+        pid.update(&n(1), &rates(0.0), &limited(false)).unwrap();
+        assert_eq!(pid.rate_log().p_nm[0], -kp * 0.2, "no new P-path rates: P uses the nav rate");
+        pid.set_gyro_rates(Some(GyroRates { rates_rads: [1.0, 0.0, 0.0] }));
+        pid.update(&n(2), &rates(0.0), &limited(false)).unwrap();
+        assert_eq!(pid.rate_log().p_nm[0], -kp, "the filter restarts from the next P-path rate");
+        pid.reset();
+        pid.set_gyro_rates(Some(GyroRates { rates_rads: [0.5, 0.0, 0.0] }));
+        pid.update(&n(3), &rates(0.0), &limited(false)).unwrap();
+        assert_eq!(pid.rate_log().p_nm[0], -kp * 0.5, "after a reset the filter starts at its input");
+        pid.set_gyro_rates(Some(GyroRates { rates_rads: [1.5, 0.0, 0.0] }));
+        pid.update(&n(4), &rates(0.0), &limited(false)).unwrap();
+        let held = pid.rate_log().p_nm[0] / -kp;
+        assert!(held > 0.5 && held < 1.5, "negative control: a held filter moves part way, {held}");
     }
 }

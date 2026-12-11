@@ -234,6 +234,7 @@ fn core1_main(
     CORE1_ACTLR.store(read_actlr(), Ordering::Relaxed);
     CORE1_ACTLR_READ.store(true, Ordering::Release);
     let (imu1_period_us, imu2_period_us) = (imu1_parts.setup.period_us, imu2_parts.setup.period_us);
+    let rate_p_lpf_hz = imu1_parts.rate_p_lpf_hz;
     let imu1 = imu1::adapter(imu1_parts);
     let imu2 = imu2::adapter(imu2_parts);
     let esc_sync = esc_parts.sync;
@@ -260,7 +261,7 @@ fn core1_main(
         if let Ok(token) = fbeat() {
             spawner.spawn(token);
         }
-        if let Ok(token) = imu1::task(imu1, imu1_period_us, flight_rc, steer) {
+        if let Ok(token) = imu1::task(imu1, imu1_period_us, rate_p_lpf_hz, flight_rc, steer) {
             spawner.spawn(token);
         }
         if let Ok(token) = imu2::task(imu2, imu2_period_us) {
@@ -1174,6 +1175,12 @@ async fn main(spawner: Spawner) {
         stamp,
         if stamp { "the INT1 edge" } else { "the task wake" }
     );
+    let rate_p_lpf_hz = store::rate_p_lpf_hz();
+    defmt::info!(
+        "[INFO] RATE_P_LPF_HZ {=f32}: rate P and I from {=str} (until the next reboot)",
+        rate_p_lpf_hz,
+        if rate_p_lpf_hz > 0.0 { "a PT1 of the bias-corrected gyro, once the flight step supplies it" } else { "the notched nav rates" }
+    );
     let esc_sync = store::esc_sync();
     defmt::info!(
         "[INFO] ESC_SYNC {=bool}: DShot frames sent {=str} (until the next reboot)",
@@ -1195,6 +1202,7 @@ async fn main(spawner: Spawner) {
         offsets: imu1_offsets,
         setup: imu1_setup,
         stamp,
+        rate_p_lpf_hz,
     };
     let imu2_parts = imu2::Parts {
         spi: p.SPI1,

@@ -37,6 +37,26 @@ pub static TABLE: [ParamDef; COUNT] = [
 
 const _: () = assert!(matches!(TABLE[1].default, ParamValue::F32(v) if v == MISSION_OFF.radius_m));
 
+pub const RATE_P_LPF: &str = "RATE_P_LPF_HZ";
+
+pub const RATE_P_LPF_MIN_HZ: f32 = 30.0;
+
+pub const RATE_P_LPF_MAX_HZ: f32 = 400.0;
+
+pub const RATE_P_COUNT: usize = 1;
+
+pub const RATE_P_AT: usize = crate::COUNT - RATE_P_COUNT;
+
+pub static RATE_P_TABLE: [ParamDef; RATE_P_COUNT] =
+    [ParamDef::f32(RATE_P_LPF, 0, Tuning::DEFAULT.rate_p_lpf_hz, 0.0, RATE_P_LPF_MAX_HZ, Apply::Reboot)];
+
+pub fn rate_p_lpf_hz(value_hz: Option<f32>) -> f32 {
+    match value_hz {
+        Some(hz) if (RATE_P_LPF_MIN_HZ..=RATE_P_LPF_MAX_HZ).contains(&hz) => hz,
+        _ => 0.0,
+    }
+}
+
 #[allow(clippy::indexing_slicing, reason = "`i` is a literal below `GAIN_COUNT`; the table's length is checked by its type")]
 const fn gain(i: usize) -> ParamDef {
     const DEFAULT: Gains = Gains::of(&Tuning::DEFAULT);
@@ -138,5 +158,26 @@ mod tests {
         }
         assert_eq!(p.get(i), Some(ParamValue::F32(20.0)), "a refused value leaves the stored one");
         assert_eq!(p.get_named(SPEED_XY), Some(ParamValue::F32(20.0)));
+    }
+
+    #[test]
+    fn the_rate_p_filter_is_the_last_parameter_reboot_class_off_by_default_and_on_only_from_30_to_400_hz() {
+        let def = &crate::TABLE[RATE_P_AT];
+        assert_eq!(RATE_P_AT, crate::COUNT - 1);
+        assert_eq!((def.name, def.apply, def.device, def.calibration), (RATE_P_LPF, Apply::Reboot, 0, false));
+        assert_eq!((def.default, def.min, def.max), (ParamValue::F32(0.0), ParamValue::F32(0.0), ParamValue::F32(400.0)));
+        assert_eq!(rate_p_lpf_hz(None), 0.0);
+        assert_eq!(rate_p_lpf_hz(Some(0.0)), 0.0);
+        assert_eq!(rate_p_lpf_hz(Some(29.9)), 0.0);
+        assert_eq!(rate_p_lpf_hz(Some(f32::NAN)), 0.0);
+        assert_eq!(rate_p_lpf_hz(Some(30.0)), 30.0);
+        assert_eq!(rate_p_lpf_hz(Some(150.0)), 150.0);
+        assert_eq!(rate_p_lpf_hz(Some(400.0)), 400.0);
+        assert_eq!(rate_p_lpf_hz(Some(400.1)), 0.0);
+        let mut p = Params::<{ crate::COUNT }>::new(&crate::TABLE).unwrap();
+        let i = p.find(&mavlink_device::ParamName::new(RATE_P_LPF).unwrap()).unwrap();
+        assert_eq!(p.set(i, ParamValue::F32(401.0)), Err(ParamError::OutOfRange));
+        assert_eq!(p.set(i, ParamValue::F32(-1.0)), Err(ParamError::OutOfRange));
+        assert_eq!(p.set(i, ParamValue::F32(150.0)), Ok(ParamValue::F32(150.0)));
     }
 }

@@ -4,7 +4,7 @@ use crate::eskf::{Biases, Eskf, EskfN, NominalState, Reset, Snapshot};
 #[cfg(test)]
 use crate::eskf::EskfZ;
 use crate::eskf_n0::{self as n0, Nominal, rotation_norm};
-use crate::gnc::{Estimator, GeoPoint, NavState, Sensors};
+use crate::gnc::{Estimator, GeoPoint, GyroRates, NavState, Sensors};
 use crate::mahony::DT_MAX_US;
 use crate::quat::{conj_quat, mul_quat, normalise_quat, pt1_any};
 use crate::tuning::Tuning;
@@ -111,6 +111,7 @@ struct Predictor {
     corr_us: u64,
     rates_lpf: [f32; 3],
     rates_prev_us: Option<u64>,
+    gyro: Option<GyroRates>,
     skipped: u32,
     pushed: u32,
     corrected: u32,
@@ -165,6 +166,7 @@ impl Predictor {
             corr_us: 0,
             rates_lpf: [0.0; 3],
             rates_prev_us: None,
+            gyro: None,
             skipped: 0,
             pushed: 0,
             corrected: 0,
@@ -476,6 +478,7 @@ impl Estimator for EskfSteer<'_> {
         #[cfg(not(test))]
         let raw = false;
         let g = if raw { r.gyro_rads } else { o.rates_lpf };
+        o.gyro = finite.then(|| GyroRates { rates_rads: [r.gyro_rads[0] - bg[0], r.gyro_rads[1] - bg[1], r.gyro_rads[2] - bg[2]] });
         let mut valid = h.valid;
         valid.tilt = valid.tilt && o.live;
         if moved.d {
@@ -507,6 +510,10 @@ impl Estimator for EskfSteer<'_> {
 
     fn set_armed(&mut self, armed: bool) {
         self.core.set_armed(armed);
+    }
+
+    fn gyro_rates(&self) -> Option<GyroRates> {
+        self.out.gyro
     }
 }
 
@@ -579,6 +586,10 @@ macro_rules! steer_mix_estimator {
             fn set_armed(&mut self, armed: bool) {
                 self.h.set_armed(armed);
                 self.v.set_armed(armed);
+            }
+
+            fn gyro_rates(&self) -> Option<GyroRates> {
+                self.h.gyro_rates()
             }
         }
     };
@@ -2065,5 +2076,36 @@ mod tests {
     #[test]
     fn size_of_the_mix() {
         println!("size_of SteerMix {} EskfSteer {} EskfZ {} Eskf {}", size_of::<SteerMix>(), size_of::<EskfSteer>(), size_of::<EskfZ>(), size_of::<Eskf>());
+    }
+
+    #[test]
+    fn the_gyro_rates_are_the_raw_gyro_less_the_bias_unfiltered_none_on_a_non_finite_sample_and_the_mix_forwards_them() {
+        let t = Tuning::DEFAULT;
+        let st = mix_stream(&t, 45);
+        let (mut core, mut vz) = (Eskf::new(&t).unwrap(), zero_delay(&t));
+        let mut mix = SteerMix::new(EskfSteer::new(&mut core, &t).unwrap(), &mut vz);
+        assert_eq!(mix.gyro_rates(), None);
+        let (mut differ, mut biased) = (0usize, 0usize);
+        for (k, s) in st.iter().enumerate() {
+            let mut s = *s;
+            let ph = k as f32 * PERIOD_US as f32 * 1e-6;
+            s.imu1.reading.gyro_rads[0] += 0.05 * sinf(2.0 * PI * 310.0 * ph);
+            mix.set_armed(armed_at(&s));
+            let nav = mix.update(&s);
+            let bg = mix.steer().core().biases().bg_rads;
+            let want: [f32; 3] = core::array::from_fn(|i| s.imu1.reading.gyro_rads[i] - bg[i]);
+            let got = mix.gyro_rates().unwrap();
+            assert_eq!(got.rates_rads.map(f32::to_bits), want.map(f32::to_bits), "step {k}");
+            assert_eq!(mix.gyro_rates(), mix.steer().gyro_rates());
+            differ += usize::from(got.rates_rads[0] != nav.rates_rads[0]);
+            biased += usize::from(bg.iter().any(|b| *b != 0.0));
+        }
+        assert!(differ * 10 > st.len() * 9, "negative control: the gyro rates must not be the filtered nav rates, {differ} of {} differ", st.len());
+        assert!(biased * 2 > st.len(), "the bias must be learnt for the test to show its subtraction, {biased} of {}", st.len());
+        let mut bad = st[st.len() - 1];
+        bad.imu1.reading.gyro_rads[1] = f32::NAN;
+        bad.imu1.t_us += PERIOD_US;
+        mix.update(&bad);
+        assert_eq!(mix.gyro_rates(), None);
     }
 }
