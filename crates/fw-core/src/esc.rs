@@ -128,6 +128,7 @@ pub struct EscStatus {
     pub flight_spin: bool,
     pub flight_frames: u32,
     pub flight_read_failures: u32,
+    pub step_delay_us: u16,
 }
 
 impl EscStatus {
@@ -147,6 +148,7 @@ impl EscStatus {
         flight_spin: false,
         flight_frames: 0,
         flight_read_failures: 0,
+        step_delay_us: 0,
     };
 
     fn newest_us(&self) -> u64 {

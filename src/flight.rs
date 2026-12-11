@@ -25,7 +25,7 @@ use fw_flight::gnc::{NavState, Sensors, Setpoint};
 #[cfg(feature = "lab-ctl")]
 use fw_flight::gnc::{Controller, RateLog, Refused, Saturation, ThrustTorque};
 use fw_flight::hover_ref::{Adoption, Settings as HoverSettings};
-use fw_flight::imu::{ImuSample, SampleSink, Stamp};
+use fw_flight::imu::{ImuSample, SampleSink, Stamp, StampSource};
 #[cfg(feature = "est-mahony")]
 use fw_flight::mahony::Mahony;
 #[cfg(feature = "est-mahony-baro")]
@@ -956,6 +956,7 @@ pub struct FlightOut {
     pub t_us: u64,
     pub motors: MotorCommand,
     pub published_us: u32,
+    pub edge: bool,
 }
 
 const _: () = assert!(core::mem::size_of::<FlightOut>() == 24);
@@ -964,6 +965,7 @@ pub static OUT: Seqlock<FlightOut> = Seqlock::new(FlightOut {
     t_us: 0,
     motors: MotorCommand::STOP,
     published_us: 0,
+    edge: false,
 });
 
 pub static FLIGHT_BARO: TripleBuffer<BaroSample> = TripleBuffer::new(BaroSample {
@@ -1757,6 +1759,7 @@ impl SampleSink for Stepper {
             t_us: out.t_us,
             motors: out.motors,
             published_us: crate::now_us() as u32,
+            edge: stamp.source == StampSource::Edge,
         });
         crate::batt_fs::DESCENT.store(self.flight.batt_descent() as u8, Ordering::Relaxed);
         let due = log_due(self.step, out.armed);
@@ -1845,7 +1848,7 @@ impl SampleSink for Stepper {
             let t = status.last_exchange_us;
             self.esc_since_us = t;
             self.log.push_with(dflog::ESC.length.into(), |b| {
-                dflog::encode_esc(b, t, f.erpm, f.volts_cv, f.temp_c, f.flags)
+                dflog::encode_esc(b, t, f.erpm, f.volts_cv, f.temp_c, f.flags, status.step_delay_us)
             });
         }
         if fresh {

@@ -126,16 +126,17 @@ pub async fn task(mut drv: Driver, mut test: TripleReader<'static, TestCmd>, syn
         }
         let (cmd, _) = test.read();
         let flight = match crate::flight::OUT.try_read(1) {
-            Some(o) => (o.t_us, o.motors),
+            Some(o) => (o.t_us, o.motors, o.edge),
             None => {
                 esc.flight_read_failed();
-                (0, fw_flight::gate::MotorCommand::STOP)
+                (0, fw_flight::gate::MotorCommand::STOP, false)
             }
         };
         if stale_spin(flight.0, flight.1, t0) {
             crate::settings::HANDSHAKE.disarm();
         }
-        let frames = esc.frames(t0, cmd, flight);
+        let frames = esc.frames(t0, cmd, (flight.0, flight.1));
+        esc.carry(t0, flight.0, flight.2);
         let x = drv.exchange(frames).await;
         let t1 = crate::now_us();
         if esc.status().exchanges > 0 {

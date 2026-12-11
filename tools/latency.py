@@ -9,7 +9,11 @@ M1  delay from the raw IMU1 gyro (IMU record I=0, GyrX/Y/Z) to the controller's 
     line through the origin, weight the cross-spectrum magnitude), in microseconds; also the phase lag at 30 and 40 Hz in
     degrees. Welch windows of 2048 flight steps with 50 % overlap, the mean removed. The IMU sample is paired with the
     MOT/NAV/NTCH step of the same TimeUS; the share of steps with an exact match is printed.
-M2  the ESC exchange delay: printed as "M2: not in this log" unless the ESC record has a field named XDly*.
+M2  edge to exchange: the ESC record's XDly, the delay in microseconds from the IMU1 data-ready edge of the newest step to
+    the start of the first DShot exchange that carried its command (0: that step had no edge stamp, left out). One value
+    per ESC record, so a sample of the steps at the ESC record rate. Per armed span (ESC TimeUS within the span's MOT
+    TimeUS) and pooled: count, p50, p99 and max; the ESC holds the whole DShot300 frame 53 us after the exchange starts
+    (16 bits of 3.33 us), printed as `+53 us frame`. A log whose ESC record has no XDly prints "M2: not in this log".
 An armed span is a run of MOT records with Arm > 0. The estimate uses the airborne steps of a span: DMD Thr above 0.6
 of the median Thr over all armed steps (the notch delay grows as the rotors slow, so idle steps on the ground read longer).
 A span with fewer than 2 windows of airborne steps in one run is listed without an estimate.
@@ -33,6 +37,7 @@ HEAD = b"\xa3\x95"
 FMT_TYPE = 128
 FMT_LEN = 89
 AXES = ("X", "Y", "Z")
+DSHOT300_FRAME_US = 53
 CODES = {"b": "i1", "B": "u1", "h": "<i2", "H": "<u2", "i": "<i4", "I": "<u4", "f": "<f4", "d": "<f8", "n": "S4",
          "N": "S16", "Z": "S64", "c": "<i2", "C": "<u2", "e": "<i4", "E": "<u4", "L": "<i4", "M": "u1", "q": "<i8",
          "Q": "<u8"}
@@ -189,14 +194,42 @@ def report(path):
         report_group(f"span {n} armed {t0_s:.1f}..{t1_s:.1f} s, airborne", log, air, lines)
     if len(spans) > 1:
         report_group("whole flight (airborne steps of all spans pooled)", log, runs(airborne), lines)
-    esc = log.get("ESC")
-    if esc is not None and any(n.startswith("XDly") for n in esc.dtype.names):
-        names = [n for n in esc.dtype.names if n.startswith("XDly")]
-        lines.append("M2: ESC fields " + ", ".join(names) + " present (reported by the firmware)")
-    else:
-        lines.append("M2: not in this log")
+    mot_us = log["MOT"]["TimeUS"].astype(np.int64)
+    lines.extend(m2_lines(log.get("ESC"), [(mot_us[a], mot_us[b - 1]) for a, b in spans]))
     print("\n".join(lines))
     return 0
+
+
+def m2_stats(time_us, delay_us, t0_us, t1_us):
+    keep = (time_us >= t0_us) & (time_us <= t1_us) & (delay_us > 0)
+    d = np.sort(delay_us[keep].astype(np.int64))
+    if len(d) == 0:
+        return None
+    rank = lambda q: int(d[min(len(d) - 1, max(0, math.ceil(q * len(d)) - 1))])
+    return len(d), rank(0.50), rank(0.99), int(d[-1])
+
+
+def m2_text(label, stats):
+    if stats is None:
+        return f"M2 {label}: no edge-stamped ESC records"
+    n, p50, p99, top = stats
+    f = DSHOT300_FRAME_US
+    return (f"M2 {label}: edge to exchange start, {n} ESC records: p50 {p50} us, p99 {p99} us, max {top} us "
+            f"(+{f} us frame: {p50 + f}, {p99 + f}, {top + f} us)")
+
+
+def m2_lines(esc, spans_us):
+    if esc is None or "XDly" not in esc.dtype.names:
+        return ["M2: not in this log"]
+    time_us = esc["TimeUS"].astype(np.int64)
+    delay_us = esc["XDly"].astype(np.int64)
+    out = [m2_text(f"span {n}", m2_stats(time_us, delay_us, a, b)) for n, (a, b) in enumerate(spans_us, 1)]
+    if len(spans_us) > 1:
+        pooled = np.zeros(len(time_us), dtype=bool)
+        for a, b in spans_us:
+            pooled |= (time_us >= a) & (time_us <= b)
+        out.append(m2_text("whole flight", m2_stats(time_us[pooled], delay_us[pooled], 0, np.iinfo(np.int64).max)))
+    return out
 
 
 def synthetic(delay_us, corner_hz, rate_hz=804.0, count=65536, seed=1):
@@ -243,6 +276,28 @@ def self_test():
 
         def test_runs(self):
             self.assertEqual(runs(np.array([0, 1, 1, 0, 1], dtype=bool)), [(1, 3), (4, 5)])
+
+        def test_m2_percentiles_in_the_span_without_unstamped_records(self):
+            time_us = np.arange(0, 2000, 10)
+            delay_us = np.concatenate((np.arange(1, 101), np.zeros(50, dtype=int), np.full(50, 9000)))
+            self.assertEqual(m2_stats(time_us, delay_us, 0, 990), (100, 50, 99, 100))
+            self.assertIsNone(m2_stats(time_us, delay_us, 1000, 1490))
+
+        def test_m2_wrong_span_fails(self):
+            time_us = np.arange(0, 2000, 10)
+            delay_us = np.concatenate((np.arange(1, 101), np.zeros(50, dtype=int), np.full(50, 9000)))
+            self.assertNotEqual(m2_stats(time_us, delay_us, 0, 1999), (100, 50, 99, 100))
+
+        def test_m2_lines(self):
+            esc = np.array([(100, 180), (200, 0), (300, 220), (900, 400)], dtype=[("TimeUS", "<u8"), ("XDly", "<u2")])
+            got = m2_lines(esc, [(0, 350), (800, 1000)])
+            self.assertEqual(got[0], "M2 span 1: edge to exchange start, 2 ESC records: p50 180 us, p99 220 us, max 220 us "
+                                     "(+53 us frame: 233, 273, 273 us)")
+            self.assertEqual(got[2], "M2 whole flight: edge to exchange start, 3 ESC records: p50 220 us, p99 400 us, max 400 us "
+                                     "(+53 us frame: 273, 453, 453 us)")
+            no_field = np.array([(100, 1)], dtype=[("TimeUS", "<u8"), ("Fl", "u1")])
+            self.assertEqual(m2_lines(no_field, [(0, 350)]), ["M2: not in this log"])
+            self.assertEqual(m2_lines(None, [(0, 350)]), ["M2: not in this log"])
 
     result = unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromTestCase(T))
     return 0 if result.wasSuccessful() else 1

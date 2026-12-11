@@ -143,8 +143,8 @@ pub const MOT: RecordDef = def(
 pub const ESC: RecordDef = def(
     ID_ESC,
     "ESC",
-    "QIIIIccccBBBBB",
-    "TimeUS,E0,E1,E2,E3,V0,V1,V2,V3,T0,T1,T2,T3,Fl",
+    "QIIIIccccBBBBBH",
+    "TimeUS,E0,E1,E2,E3,V0,V1,V2,V3,T0,T1,T2,T3,Fl,XDly",
 );
 pub const RCS: RecordDef = def(ID_RCS, "RCS", "QffffB", "TimeUS,R,P,T,Y,Arm");
 pub const FDS: RecordDef = def(ID_FDS, "FDS", "QII", "TimeUS,Dp,FMn");
@@ -615,6 +615,7 @@ pub fn encode_esc(
     volts_cv: [i16; 4],
     temp_c: [u8; 4],
     flags: u8,
+    step_delay_us: u16,
 ) -> usize {
     let Some(mut w) = Writer::start(out, &ESC) else {
         return 0;
@@ -630,6 +631,7 @@ pub fn encode_esc(
         w.u8(v);
     }
     w.u8(flags);
+    w.u16(step_delay_us);
     w.pos
 }
 
@@ -1006,7 +1008,7 @@ mod tests {
         out.push((ID_DMD, b[..n].to_vec()));
         let n = encode_mot(&mut b, 1, true, 1, [1; 4], [2; 4]);
         out.push((ID_MOT, b[..n].to_vec()));
-        let n = encode_esc(&mut b, 1, [1; 4], [2; 4], [3; 4], 5);
+        let n = encode_esc(&mut b, 1, [1; 4], [2; 4], [3; 4], 5, 6);
         out.push((ID_ESC, b[..n].to_vec()));
         let n = encode_rcs(&mut b, 1, [1.0; 4], true);
         out.push((ID_RCS, b[..n].to_vec()));
@@ -1178,7 +1180,7 @@ mod tests {
                 ("SETP", 44),
                 ("DMD", 29),
                 ("MOT", 29),
-                ("ESC", 40),
+                ("ESC", 42),
                 ("RCS", 28),
                 ("FDS", 19),
                 ("GPA", 24),
@@ -1674,19 +1676,20 @@ mod tests {
     #[test]
     fn new_encoders_write_their_table_length_and_nothing_into_a_short_buffer() {
         let mut b = [0u8; 64];
-        assert_eq!(encode_esc(&mut b, 1, [1; 4], [2; 4], [3; 4], 5), 40);
+        assert_eq!(encode_esc(&mut b, 1, [1; 4], [2; 4], [3; 4], 5, 0x1234), 42);
+        assert_eq!(b[39..42], [5, 0x34, 0x12]);
         assert_eq!(encode_rcs(&mut b, 1, [1.0; 4], true), 28);
         assert_eq!(encode_fds(&mut b, 1, 1, 2), 19);
-        let mut e = [0x55u8; 39];
-        assert_eq!(encode_esc(&mut e, 1, [1; 4], [2; 4], [3; 4], 5), 0);
-        assert_eq!(e, [0x55; 39]);
+        let mut e = [0x55u8; 41];
+        assert_eq!(encode_esc(&mut e, 1, [1; 4], [2; 4], [3; 4], 5, 6), 0);
+        assert_eq!(e, [0x55; 41]);
         let mut r = [0x55u8; 27];
         assert_eq!(encode_rcs(&mut r, 1, [1.0; 4], true), 0);
         assert_eq!(r, [0x55; 27]);
         let mut f = [0x55u8; 18];
         assert_eq!(encode_fds(&mut f, 1, 1, 2), 0);
         assert_eq!(f, [0x55; 18]);
-        assert_eq!(encode_esc(&mut [], 1, [0; 4], [0; 4], [0; 4], 0), 0);
+        assert_eq!(encode_esc(&mut [], 1, [0; 4], [0; 4], [0; 4], 0, 0), 0);
     }
 
     #[test]

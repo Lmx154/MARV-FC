@@ -124,6 +124,7 @@ pub struct Esc {
     status: EscStatus,
     bursts: [Burst; LINES],
     test: Test,
+    carried_us: u64,
 }
 
 impl Default for Esc {
@@ -141,7 +142,20 @@ impl Esc {
                 holdoff_until_us: 0,
             }; LINES],
             test: Test { seq: 0, done: true },
+            carried_us: 0,
         }
+    }
+
+    pub fn carry(&mut self, now_us: u64, step_us: u64, edge: bool) {
+        if step_us == self.carried_us {
+            return;
+        }
+        self.carried_us = step_us;
+        self.status.step_delay_us = if edge {
+            u16::try_from(now_us.saturating_sub(step_us)).unwrap_or(u16::MAX)
+        } else {
+            0
+        };
     }
 
     pub fn flight_read_failed(&mut self) {
@@ -1013,5 +1027,23 @@ mod tests {
             esc.start_begin();
         }
         assert_eq!((esc.status().flight_read_failures, esc.status().starts), (u32::MAX, u32::MAX));
+    }
+
+    #[test]
+    fn carry_keeps_the_edge_to_exchange_delay_of_the_first_exchange_of_each_step() {
+        let mut esc = Esc::new();
+        assert_eq!(esc.status().step_delay_us, 0);
+        esc.carry(10_180, 10_000, true);
+        assert_eq!(esc.status().step_delay_us, 180);
+        esc.carry(12_000, 10_000, true);
+        assert_eq!(esc.status().step_delay_us, 180);
+        esc.carry(11_450, 11_250, false);
+        assert_eq!(esc.status().step_delay_us, 0);
+        esc.carry(12_700, 12_500, true);
+        assert_eq!(esc.status().step_delay_us, 200);
+        esc.carry(12_400, 12_600, true);
+        assert_eq!(esc.status().step_delay_us, 0);
+        esc.carry(200_000, 13_000, true);
+        assert_eq!(esc.status().step_delay_us, u16::MAX);
     }
 }
