@@ -45,6 +45,10 @@
 # 3ad8103), code_core0 2 540 B (the hover_values lock kept in SRAM), rodata_core0 44 759 B, bss_pools 101 296 B: each set
 # again by the rule above from that ELF; the other classes unchanged.
 #
+# L1, 2026-12-10, 18ed145 (rate P/I filter path, RATE_P_LPF_HZ): bss_pools 102 576 B (102 232 B at a880bc4, +344 B:
+# imu1::task::POOL 31 752 -> 32 080 B with CascadedPid's P-path filter state, logger::task::POOL +16 B), set again by the
+# rule above from that ELF; the other classes unchanged.
+#
 # `unallocated` is the core-0 stack region (_stack_start - _stack_end) minus `stack_required`, the figure the link
 # ASSERT in memory.x enforces (the 26 204 B floor, kept at or above the static chains, + 2 048 B margin). It must stay
 # at or above `reserve_min`; 25 332 B today (25 700 B at I3, 16 996 B at I2, 21 092 B at I1, 3 684 B before I1).
@@ -81,7 +85,7 @@ max = 29824   # 29504 + 320
 
 [class.bss_pools]
 # the task pools, `<task>::POOL` (99 816 B exactly; the reference ledger's ~97 000 leaves out those under 1 KB)
-max = 102320   # 101296 + 1024 (A1; 99816 before)
+max = 103664   # 102576 + 1088 (L1; 101296 + 1024 at A1)
 
 [class.bss_estimators]
 # flight::STEER_CORE, VERT, STEER
