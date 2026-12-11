@@ -3,35 +3,35 @@
  * objects, that owns a function of the core-1 closure (data roots included) or of the XIP-off closure, or a
  * constant those closures reach; the union over the builds below, positive builds only. memory.x INCLUDEs it in
  * .ram_text after the code; every other archive's constants go to .rodata in flash (cortex-m-rt's link.x).
- * build default: ELF sha256 a0b2c447172b562c27c15775163fd458afff31a4ac56151e9db5f9292d433d1c, 17 archives
- * build xip-park: ELF sha256 c7a41358230f9fb90f687d24d2ac1d63d85e8bd0a6d4be78f4d72682e10305b0, 17 archives
- * build quiet-stat: ELF sha256 5c0b417f9d38a5f78f0f2fca69e5b4f6e74daba0ae0d864618cfb4550db4a4cd, 17 archives
- * build restart-bench: ELF sha256 4c4654885b057e9016c57ee3cbf10c349872199f499e2001942e84cbdf224fc6, 17 archives
- * build fake-armed: ELF sha256 3b361908b9442667b0f57c676d84ee6b2e21baa179b9a63c577788d9e6bc320b, 17 archives
- * build hil: ELF sha256 fa5eb8183a11aae62b0805b38f0f1fa46681c985e1c6885a01f6a5943a4fcd0e, 15 archives
- * build est-mahony: ELF sha256 e7db4352064bb1709445e31766c9bb7bac968e8dd5406c5e10b55f766541a087, 17 archives
- * build hil,est-mahony: ELF sha256 07f6c4c7b6797770747d09eef191fc8b48b40c7213223be6ca495d648cbdd1db, 15 archives
- * build est-eskf1: ELF sha256 f07ed773875238a3096026fb40b102785a2c7d860fe732c23271486a01b72c0a, 17 archives
- * build hil,est-eskf1: ELF sha256 c073b07c9c91f2ee906b9f386f6dde60544b7157109c0f88bf59c94fb1415d26, 15 archives
- * build est-eskf2: ELF sha256 68a303f1c183f18d773bced191aa46ed71d6fd272e554310f68f9e82159d9d76, 17 archives
- * build hil,est-eskf2: ELF sha256 e6064b1b4ee7ecb9deeb54b67dfc6bdbcfdc64a6778e78a7f33095a4a5884e89, 15 archives
- * build est-mahony-baro: ELF sha256 d310932fa962995b49d04f360e3ea771210d7e55de9b5979899c8229a447d084, 17 archives
- * build hil,est-mahony-baro: ELF sha256 a37e0717fed4d77e452445e2277df0eba6ab5be6034ed2610b006db948e55259, 15 archives
- * build hil,est-ekf1: ELF sha256 a85c9762831bbac24043c032e7a8825fc3dcb9080dd824f37d4163b67c2d1ba3, 15 archives
- * build hil,est-ekf2: ELF sha256 b2f2213a8f2e02d06cf62a8f80f7c05739768b69bc45179a684c78c6efd0ee37, 15 archives
- * build hil,est-ukf2: ELF sha256 961ebfa049f42579aa35673d49e96bc1e46169e6f53fd529ab191765d27d011e, 15 archives
- * build hil,ctl-lqr: ELF sha256 cd597ae9f3eb675d2b459eac7f070a927d6d9cae2b7e035d896a5cfee42fd80c, 15 archives
- * build hil,ctl-lqi: ELF sha256 140811c23d133696e7e50b03acbf6718ff3409fc5d072b93aaafdccb45e77e51, 15 archives
- * build hil,ctl-so3: ELF sha256 8e5f44640b05c1a5c364a63c6b806287d2cfa633032f2e03a3f87081f4ab64a1, 15 archives
- * build hil,ctl-ladrc: ELF sha256 c028702db19b7d02a7429ab3f626e9145682efe47d867bb3d5c7fa04b7e2e371, 15 archives
- * build hil,ctl-indi: ELF sha256 afb42c0ab76efd912417399b8b261204f2484aed2dd333ec95a68356d78086e8, 15 archives
- * build hil,ctl-aindi: ELF sha256 ed3812ec8215da30e57b979e31d2005035a3966e5f491cc656333c9518d4aac8, 15 archives
- * build hil,ctl-geol1: ELF sha256 209816ba36822d84a1084761328d30c2c17a9d1174d92ce0401b376c0a639b87, 15 archives
- * build hil,ctl-stsmc: ELF sha256 fd961358d65ce3526812d60e007f84dbf3095b7a935d2dd326ffbb70c763684d, 15 archives
- * build hil,ctl-empc: ELF sha256 e0a9c739d48138f49396bcb0e4efbada4659eeb38e8afdb18a51f9ce52d48fd6, 15 archives
- * build hil,ctl-lmpc: ELF sha256 07511dac275bbfafa107f87fd9e0d831cce4c9bd853d51fa45050332cc6f1730, 15 archives
- * build hil,ctl-plantest: ELF sha256 a320a7046b8951f154675f401399ff65a4476e9abb130bdcb503f73321ca3b7d, 15 archives
- * build hil,ctl-ltvmpc: ELF sha256 f9f2fd3b8fcaaa96417e061d76caa298130f9db022b6ada5f93db5cb51181417, 15 archives
+ * build default: ELF sha256 b1efad80457d40185b68ebe7afcc11b5c2f557ba6f6a389ceab67bbebebb8fdd, 17 archives
+ * build xip-park: ELF sha256 9b9374dd02ce818917066f64a21ea471db832b0a2ea8f7c732844447e5a8aab8, 17 archives
+ * build quiet-stat: ELF sha256 fc65e1e835bf497fc8bfa0d7a90da30d19c575047e249198d77de2958bbe77e4, 17 archives
+ * build restart-bench: ELF sha256 d23dfd0d8e96a5d9b14858d807fcbe0c5aed461dcaeb222fb8c3f93dfaf84d42, 17 archives
+ * build fake-armed: ELF sha256 26931473b0d4ab018911b18bf9795ef24de3845a5ed2a731051f927ab0d447ac, 17 archives
+ * build hil: ELF sha256 b09dbca18668743e9e5373b76a59e5ef09100985495155fd62f322b241a74b0a, 15 archives
+ * build est-mahony: ELF sha256 9d7b28796f8f883bfe8634b17b1c610e7bd8c9b07cc933c03d317d7824f7e232, 17 archives
+ * build hil,est-mahony: ELF sha256 14f9b15da4a8dfd15229350784006eb18d0760d32625e93131cee300ca45c4b7, 15 archives
+ * build est-eskf1: ELF sha256 abd05c3b4e9328d2947fb3fb97f4985c208e50c3cb8da791ac65dee83b2b7029, 17 archives
+ * build hil,est-eskf1: ELF sha256 0ae04ba93b3ddfc92795fc49b889670a106c5084a8e9b758877395752f24bf90, 15 archives
+ * build est-eskf2: ELF sha256 65c4ba7badf13bff2d2953f068877f8aebf79d231bd876c8e6971f368a14a60e, 17 archives
+ * build hil,est-eskf2: ELF sha256 157e31e2fc71468269c131222f26dd310a176925e425b1ad0e484c605216f781, 15 archives
+ * build est-mahony-baro: ELF sha256 d03d3ba4194ff305156f733665de62f4a20d090ef41c13deb926ad9591bf8611, 17 archives
+ * build hil,est-mahony-baro: ELF sha256 794d647bf8760bf249314ff52e3e8ac24451d424ad1192ab5a9688f71024573e, 15 archives
+ * build hil,est-ekf1: ELF sha256 25326973e9faec8ddf3fbe68dc9c44013087d5519f95245e978b14bcaaea5f47, 15 archives
+ * build hil,est-ekf2: ELF sha256 5e0aa8742736d25fe924cd0c47afa7b7613c984d5bceb8c098fd787153d0c485, 15 archives
+ * build hil,est-ukf2: ELF sha256 71ac870c00831879c66e0d497374320bc7f476f3fa3b820607d7fd1769f75618, 15 archives
+ * build hil,ctl-lqr: ELF sha256 9f4831ef668bf913874ce3f2f012b8165e097f1513a7c28e8b17e8bd77072f71, 15 archives
+ * build hil,ctl-lqi: ELF sha256 83673de802c11132746de2cca35bcea219fd6f7d968ddc3b51de5ffdee53317f, 15 archives
+ * build hil,ctl-so3: ELF sha256 ac29e769a07e17ed5e87718ac9d2c8ac8e38503f9023719bc96aa4cffa62cfb1, 15 archives
+ * build hil,ctl-ladrc: ELF sha256 a70dcf989056ee7a0537ea4a08909c7e2d0417966997a3b055f0b1d705b6c93d, 15 archives
+ * build hil,ctl-indi: ELF sha256 46e49bb108c1063c758e845b3cb0935eecb9fbe4b8e3e7a0909dd00cce933325, 15 archives
+ * build hil,ctl-aindi: ELF sha256 6b2d27ca9df177873b3fda34ab5e893f15c3e898a1eea2b369d5a428388b5162, 15 archives
+ * build hil,ctl-geol1: ELF sha256 c7d6fd7bbc625d48874746edbe10be280879c5a31dc9bb86512b964a5a9564f2, 15 archives
+ * build hil,ctl-stsmc: ELF sha256 19d30febed55d3f97b3ce10f67dc5eff33dcbbd50a2f9962d5ec07b015e8696b, 15 archives
+ * build hil,ctl-empc: ELF sha256 ff65f48646c6c1a4700ab6eda1a5d6de7cc65f3fccf8df51f48db144064644eb, 15 archives
+ * build hil,ctl-lmpc: ELF sha256 e8fd0207a924c06b5da055ac08495e45c63e8de1ec5f091e49e591c95711b5a2, 15 archives
+ * build hil,ctl-plantest: ELF sha256 b3377f501bd36099e3505e3f66ee8f3cd97c5b64e0cb881d48f7065d30383dfa, 15 archives
+ * build hil,ctl-ltvmpc: ELF sha256 c1f9982783e0e8a44cab75d442b36077f4d5f0359c578d2c1878e0db8643b57f, 15 archives
  * 16 archives from the closures, 1 kept. */
 */libatomic_waker-*.rlib:*(.rodata .rodata.*)
 */libcompiler_builtins-*.rlib:*(.rodata .rodata.*)
