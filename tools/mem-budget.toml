@@ -90,7 +90,7 @@ max = 30472   # 30216 + 256 (Phase 1 of the tuning loop, 2026-12-15, 1357173, es
 
 [class.bss_pools]
 # the task pools, `<task>::POOL` (99 816 B exactly; the reference ledger's ~97 000 leaves out those under 1 KB)
-max = 103664   # 102576 + 1088 (L1; 101296 + 1024 at A1)
+max = 104968   # 104712 + 256 (Phase 1 of the tuning loop, 2026-12-15, 1357173, est-mahony-baro); 102576 + 1088 (L1; 101296 + 1024 at A1)
 
 [class.bss_estimators]
 # flight::STEER_CORE, VERT, STEER
