@@ -1,9 +1,10 @@
-use core::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
 
 pub struct Handshake {
     armed: AtomicBool,
     save_intent: AtomicBool,
     permit: AtomicBool,
+    arms: AtomicU32,
 }
 
 impl Handshake {
@@ -12,6 +13,7 @@ impl Handshake {
             armed: AtomicBool::new(false),
             save_intent: AtomicBool::new(false),
             permit: AtomicBool::new(false),
+            arms: AtomicU32::new(0),
         }
     }
 
@@ -46,8 +48,13 @@ impl Handshake {
             self.armed.store(false, SeqCst);
             false
         } else {
+            self.arms.fetch_add(1, SeqCst);
             true
         }
+    }
+
+    pub fn arms(&self) -> u32 {
+        self.arms.load(SeqCst)
     }
 
     pub fn try_arm(&self) -> bool {

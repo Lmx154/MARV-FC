@@ -1002,7 +1002,7 @@ async fn supervise() -> ! {
             now.as_millis(),
             IMU1.row().state,
             esc::row().state,
-            baro_check.refuses(now.as_millis(), settings::HANDSHAKE.armed(), baro_healthy(now.as_micros())),
+            baro_check.refuses(now.as_millis(), settings::HANDSHAKE.armed(), settings::HANDSHAKE.arms(), baro_healthy(now.as_micros())),
             sd_check.refuses(sd_required, device::SD.row().state),
         );
         esc::report();

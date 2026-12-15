@@ -91,22 +91,25 @@ pub fn baro_healthy(state: State, stuck: bool, newest_us_pa: Option<(u64, f32)>,
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BaroCheck {
     was_armed: bool,
+    last_arms: u32,
     free_until_ms: Option<u64>,
 }
 
 impl BaroCheck {
     pub const fn new() -> Self {
-        Self { was_armed: false, free_until_ms: None }
+        Self { was_armed: false, last_arms: 0, free_until_ms: None }
     }
 
-    pub fn refuses(&mut self, now_ms: u64, armed: bool, healthy: bool) -> bool {
+    pub fn refuses(&mut self, now_ms: u64, armed: bool, arms: u32, healthy: bool) -> bool {
         if armed {
             self.was_armed = true;
+            self.last_arms = arms;
             self.free_until_ms = None;
             return false;
         }
-        if self.was_armed {
+        if self.was_armed || arms != self.last_arms {
             self.was_armed = false;
+            self.last_arms = arms;
             self.free_until_ms = Some(now_ms.saturating_add(BARO_FREE_MS));
         }
         if self.free_until_ms.is_some_and(|until| now_ms < until) {
@@ -239,36 +242,36 @@ mod tests {
     #[test]
     fn the_baro_check_refuses_when_unhealthy_never_while_armed_and_frees_five_seconds_after_disarm() {
         let mut check = BaroCheck::new();
-        assert!(check.refuses(0, false, false));
-        assert!(!check.refuses(10, false, true));
-        assert!(check.refuses(20, false, false));
-        assert!(!check.refuses(30, true, false));
-        assert!(!check.refuses(40, true, true));
-        assert!(!check.refuses(1_000, false, false));
-        assert!(!check.refuses(1_000 + BARO_FREE_MS - 1, false, false));
-        assert!(check.refuses(1_000 + BARO_FREE_MS, false, false));
+        assert!(check.refuses(0, false, 0, false));
+        assert!(!check.refuses(10, false, 0, true));
+        assert!(check.refuses(20, false, 0, false));
+        assert!(!check.refuses(30, true, 0, false));
+        assert!(!check.refuses(40, true, 0, true));
+        assert!(!check.refuses(1_000, false, 0, false));
+        assert!(!check.refuses(1_000 + BARO_FREE_MS - 1, false, 0, false));
+        assert!(check.refuses(1_000 + BARO_FREE_MS, false, 0, false));
         let mut check = BaroCheck::new();
-        assert!(!check.refuses(100, true, false));
-        assert!(!check.refuses(200, false, false));
-        assert!(!check.refuses(200 + BARO_FREE_MS - 1, false, false));
-        assert!(check.refuses(200 + BARO_FREE_MS, false, false));
-        assert!(check.refuses(200 + BARO_FREE_MS + 1, false, false));
-        assert!(!check.refuses(200 + BARO_FREE_MS + 2, false, true));
-        assert!(check.refuses(200 + BARO_FREE_MS + 3, false, false));
-        assert!(!check.refuses(20_000, true, false));
-        assert!(!check.refuses(20_100, false, false));
-        assert!(!check.refuses(20_100 + BARO_FREE_MS - 1, false, false));
-        assert!(check.refuses(20_100 + BARO_FREE_MS, false, false));
+        assert!(!check.refuses(100, true, 0, false));
+        assert!(!check.refuses(200, false, 0, false));
+        assert!(!check.refuses(200 + BARO_FREE_MS - 1, false, 0, false));
+        assert!(check.refuses(200 + BARO_FREE_MS, false, 0, false));
+        assert!(check.refuses(200 + BARO_FREE_MS + 1, false, 0, false));
+        assert!(!check.refuses(200 + BARO_FREE_MS + 2, false, 0, true));
+        assert!(check.refuses(200 + BARO_FREE_MS + 3, false, 0, false));
+        assert!(!check.refuses(20_000, true, 0, false));
+        assert!(!check.refuses(20_100, false, 0, false));
+        assert!(!check.refuses(20_100 + BARO_FREE_MS - 1, false, 0, false));
+        assert!(check.refuses(20_100 + BARO_FREE_MS, false, 0, false));
     }
 
     #[test]
     fn a_baro_that_died_on_the_pad_after_being_ok_is_refused_and_a_dead_one_at_power_up_too() {
         let mut check = BaroCheck::new();
         for t in 0..5 {
-            assert!(!check.refuses(t * 100, false, true));
+            assert!(!check.refuses(t * 100, false, 0, true));
         }
         for t in 5..100 {
-            assert!(check.refuses(t * 100, false, false));
+            assert!(check.refuses(t * 100, false, 0, false));
         }
     }
 
@@ -279,7 +282,7 @@ mod tests {
             let mut check = BaroCheck::new();
             let hs = Handshake::new();
             let step = |check: &mut BaroCheck, hs: &Handshake, t: u64, healthy: bool| {
-                let r = reasons(9150 + t, State::Ok, State::Ok, check.refuses(9150 + t, hs.armed(), healthy), false, false, false, false);
+                let r = reasons(9150 + t, State::Ok, State::Ok, check.refuses(9150 + t, hs.armed(), hs.arms(), healthy), false, false, false, false);
                 hs.set_permit(r.is_empty());
             };
             step(&mut check, &hs, 0, true);
@@ -292,6 +295,46 @@ mod tests {
             step(&mut check, &hs, 30 + gap_ms, false);
             assert_eq!(hs.try_arm(), allowed, "gap {gap_ms}");
         }
+    }
+
+    #[test]
+    fn an_arming_the_ticks_never_saw_renews_the_free_window_and_the_ground_case_stays_refused() {
+        use crate::handshake::Handshake;
+        let hs = Handshake::new();
+        hs.set_permit(true);
+        let mut check = BaroCheck::new();
+        let t0 = 100_000u64;
+        assert!(!check.refuses(t0 - 10, hs.armed(), hs.arms(), true));
+        assert!(hs.try_arm());
+        assert!(!check.refuses(t0, hs.armed(), hs.arms(), true));
+        hs.disarm();
+        assert!(!check.refuses(t0 + 10, hs.armed(), hs.arms(), false));
+        assert!(hs.try_arm());
+        hs.disarm();
+        assert!(!check.refuses(t0 + 4_900 + 10, hs.armed(), hs.arms(), false));
+        assert!(!check.refuses(t0 + 6_000, hs.armed(), hs.arms(), false));
+        assert!(!check.refuses(t0 + 4_910 + BARO_FREE_MS - 1, hs.armed(), hs.arms(), false));
+        assert!(check.refuses(t0 + 4_910 + BARO_FREE_MS, hs.armed(), hs.arms(), false));
+
+        let hs = Handshake::new();
+        hs.set_permit(true);
+        let mut check = BaroCheck::new();
+        assert!(hs.try_arm());
+        assert!(!check.refuses(1_000, hs.armed(), hs.arms(), false));
+        hs.disarm();
+        assert!(!check.refuses(1_010, hs.armed(), hs.arms(), false));
+        assert!(!check.refuses(1_010 + BARO_FREE_MS - 1, hs.armed(), hs.arms(), false));
+        assert!(check.refuses(1_010 + BARO_FREE_MS, hs.armed(), hs.arms(), false));
+        assert!(check.refuses(60_000, hs.armed(), hs.arms(), false));
+    }
+
+    #[test]
+    fn the_arm_count_wraps_without_a_new_window_being_missed() {
+        let mut check = BaroCheck::new();
+        assert!(!check.refuses(0, true, u32::MAX, false));
+        assert!(!check.refuses(10, false, 0, false));
+        assert!(!check.refuses(10 + BARO_FREE_MS - 1, false, 0, false));
+        assert!(check.refuses(10 + BARO_FREE_MS, false, 0, false));
     }
 
     #[test]
