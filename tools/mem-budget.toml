@@ -74,7 +74,7 @@ max = 2882   # 2626 + 256 (D2, 2026-12-14, 8161899: the stated allowance restore
 
 [class.ram_text_gaps]
 # alignment bytes between the functions of .ram_text
-max = 342   # 86 + 256 (D2, 2026-12-14, 8161899: the stated allowance restored, default); 80 + 256 (I2; 86 at I1)
+max = 348   # 92 + 256 (Phase 1 of the tuning loop, 2026-12-15, 1357173, default); 86 + 256 (D2, 2026-12-14, 8161899: the stated allowance restored, default); 80 + 256 (I2; 86 at I1)
 
 [class.rodata_core1]
 # constants core 1 reads (must stay in SRAM)
