@@ -114,4 +114,4 @@ max = 8448   # 8192 + 256
 
 [class.padding]
 # alignment between .ram_text, .data, .bss and the stack
-max = 612   # 356 + 256 (I3: .bss's 512 B alignment; 136 at I2, 216 at I1)
+max = 676   # 420 + 256 (D2, 2026-12-14, 8161899: the stated allowance restored, largest of the five flight images); 356 + 256 (I3: .bss's 512 B alignment; 136 at I2, 216 at I1)
