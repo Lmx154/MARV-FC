@@ -321,9 +321,10 @@ fn outer_set(i: usize) -> Gains {
     let mut g = defaults();
     g.values_any[i] = match i {
         17 => Gains::MIN.values_any[i],
-        _ => g.values_any[i] * 1.4,
+        15 | 19 => g.values_any[i] * 1.4,
+        _ => g.values_any[i] * 0.7,
     };
-    assert!(g.in_range(), "{}", GAIN_NAMES[i]);
+    assert!(g.in_range() && g.ratios_ok(), "{}", GAIN_NAMES[i]);
     g
 }
 
@@ -391,4 +392,55 @@ fn the_script_digest_is_the_golden() {
     }
     std::println!("script digest {h:#018x}");
     assert_eq!(h, SCRIPT_GOLDEN);
+}
+
+#[test]
+fn a_set_breaking_the_ratio_rule_is_accepted_never_latched_and_latches_once_a_later_write_mends_it() {
+    let h: &'static Handshake = std::boxed::Box::leak(std::boxed::Box::new(Handshake::new()));
+    h.set_permit(true);
+    let cell = Cell::new(nav_at(0.0, ANGLE));
+    let bits = |g: Gains| g.values_any.map(f32::to_bits);
+    let with = |pairs: &[(usize, f32)]| {
+        let mut g = defaults();
+        for &(i, v) in pairs {
+            g.values_any[i] = v;
+        }
+        g
+    };
+    let (posxy, velxy) = ((18, 1.5), (19, 3.0));
+    let bad = with(&[posxy]);
+    let target = with(&[posxy, velxy]);
+    assert!(bad.in_range() && !bad.ratios_ok() && target.ratios_ok());
+    let mut t = 1_000_000;
+    let mut step = |f: &mut TestFlight, arm: bool| {
+        t += DT_US;
+        f.step(&input(t, Some(super::althold_tests::report(t, arm, 0.0, Switch3::Low))))
+    };
+    let mut f = flight(&cell, h, &Tuning::DEFAULT);
+    step(&mut f, false);
+    assert!(!f.gains_refused());
+    assert!(f.set_gains(bad), "accepted by set_gains");
+    for arm in [false, false, true, true, false, false] {
+        let out = step(&mut f, arm);
+        assert_eq!(bits(f.gains_in_force()), bits(defaults()), "armed {}", out.armed);
+        assert!(f.gains_refused());
+    }
+    assert!(f.set_gains(target));
+    step(&mut f, false);
+    assert_eq!(bits(f.gains_in_force()), bits(target), "latched once the whole set is valid");
+    assert!(!f.gains_refused());
+    for (first, second) in [(posxy, velxy), (velxy, posxy)] {
+        let mut f = flight(&cell, h, &Tuning::DEFAULT);
+        step(&mut f, false);
+        assert!(f.set_gains(with(&[first])));
+        step(&mut f, false);
+        let one = with(&[first]);
+        let want = if one.ratios_ok() { one } else { defaults() };
+        assert_eq!(bits(f.gains_in_force()), bits(want), "after {first:?}");
+        assert_eq!(f.gains_refused(), !one.ratios_ok());
+        assert!(f.set_gains(with(&[first, second])));
+        step(&mut f, false);
+        assert_eq!(bits(f.gains_in_force()), bits(target), "after {first:?} then {second:?}");
+        assert!(!f.gains_refused());
+    }
 }

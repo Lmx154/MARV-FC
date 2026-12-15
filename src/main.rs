@@ -989,6 +989,7 @@ async fn supervise() -> ! {
     let mut battery = batt_fs::Watch::new();
     let mut refusal_seen = [0u32; 2];
     let mut exc_seen = [0u32; 3];
+    let mut gains_ratio_seen = 0u32;
     let (mut stalls_begun, mut stalls_ended) = (0, 0);
     let sd_required = store::log_arm_check();
     let mut sd_check = fw_core::arming::SdCheck::new();
@@ -1062,6 +1063,7 @@ async fn supervise() -> ! {
             battery.tick(now.as_micros());
             flight::refusal_texts(&mut refusal_seen);
             flight::exc_texts(&mut exc_seen);
+            flight::gains_ratio_text(&mut gains_ratio_seen);
             flight::hover_poll();
             PING.store(ping.wrapping_add(1), Ordering::Release);
             KICK.kick(KICK_PING);

@@ -656,7 +656,7 @@ pub fn stat() {
     let refused = GAINS_REFUSED.load(Ordering::Relaxed);
     if refused != GAINS_REFUSED_SEEN.swap(refused, Ordering::Relaxed) {
         defmt::warn!(
-            "[WARN] the flight core refused {=u32} set(s) of the ATC_* gains since boot; it keeps the previous set",
+            "[WARN] the flight core refused {=u32} set(s) of the gains since boot; it keeps the previous set",
             refused
         );
     }
@@ -1091,6 +1091,21 @@ static GAINS_REFUSED: AtomicU32 = AtomicU32::new(0);
 
 static GAINS_REFUSED_SEEN: AtomicU32 = AtomicU32::new(0);
 
+pub static GAINS_RATIO_TEXT: AtomicU32 = AtomicU32::new(0);
+
+const GAINS_RATIO_QUIET_US: u64 = 2_000_000;
+
+pub fn gains_ratio_text(seen: &mut u32) {
+    let word = GAINS_RATIO_TEXT.load(Ordering::Acquire);
+    if word != *seen {
+        *seen = word;
+        crate::text(
+            mavlink_device::dialect::MavSeverity::MAV_SEVERITY_WARNING,
+            "gains refused: ratio rule, set in force kept",
+        );
+    }
+}
+
 static GAINS_WRITER: Mutex<CriticalSectionRawMutex, RefCell<Option<TripleWriter<'static, Gains>>>> =
     Mutex::new(RefCell::new(None));
 
@@ -1480,6 +1495,8 @@ pub struct Stepper {
     hover: TripleReader<'static, HoverSettings>,
     exc: TripleReader<'static, ExcSettings>,
     exc_running: bool,
+    gains_since_us: u64,
+    gains_told: bool,
     hover_adopted: SeqlockWriter<'static, Option<(u32, Adoption)>>,
     hover_count: u32,
     station: crate::station::Core1,
@@ -1563,6 +1580,8 @@ impl Stepper {
             hover: FLIGHT_HOVER.take_reader()?,
             exc: FLIGHT_EXC.take_reader()?,
             exc_running: false,
+            gains_since_us: 0,
+            gains_told: false,
             hover_adopted: HOVER_ADOPTED.take_writer()?,
             hover_count: 0,
             station: crate::station::Core1::new()?,
@@ -1850,8 +1869,12 @@ impl SampleSink for Stepper {
             self.flight.set_notch(notch);
         }
         let (gains, gains_fresh) = self.gains.read();
-        if gains_fresh && !self.flight.set_gains(gains) {
-            GAINS_REFUSED.fetch_add(1, Ordering::Relaxed);
+        if gains_fresh {
+            self.gains_since_us = sample.t_us;
+            self.gains_told = false;
+            if !self.flight.set_gains(gains) {
+                GAINS_REFUSED.fetch_add(1, Ordering::Relaxed);
+            }
         }
         let (gdn, gdn_fresh) = self.gdn.read();
         if gdn_fresh {
@@ -2008,6 +2031,13 @@ impl SampleSink for Stepper {
         }
         self.log_hover(&out);
         self.log_exc(&out);
+        if self.flight.gains_refused() {
+            let quiet = out.t_us.saturating_sub(self.gains_since_us) >= GAINS_RATIO_QUIET_US;
+            if (quiet && !self.gains_told) || (out.armed && !self.was_armed) {
+                self.gains_told = true;
+                GAINS_RATIO_TEXT.fetch_add(1, Ordering::Release);
+            }
+        }
         self.log_nav(&out);
         self.was_armed = out.armed;
         self.refusals(&out);

@@ -798,6 +798,10 @@ impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
         self.gains
     }
 
+    pub fn gains_refused(&self) -> bool {
+        !self.gains_pending.ratios_ok()
+    }
+
     pub fn step_with_shadow<S: Estimator>(
         &mut self,
         inputs: &FlightInputs,
@@ -823,7 +827,9 @@ impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
             self.shaper.pilot_speed_xy_mps = self.speed_pending;
             self.controller.set_speed_limit_xy(self.speed_pending);
             self.notch = self.notch_pending;
-            self.gains = self.gains_pending;
+            if self.gains_pending.ratios_ok() {
+                self.gains = self.gains_pending;
+            }
             self.controller.set_gains(&self.gains);
             self.exc.latch(self.exc_pending);
             if let Some(s) = self.hover_ref.apply() {
