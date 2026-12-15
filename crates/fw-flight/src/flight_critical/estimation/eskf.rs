@@ -266,6 +266,7 @@ pub struct EskfN<const R: usize> {
     armed: bool,
     datum_m: Option<f32>,
     last_baro_aid_us: Option<u64>,
+    last_baro_us: Option<u64>,
     baro_reinit: bool,
     origin: Option<GeoPoint>,
     gps_prev: Option<(u64, i32, i32)>,
@@ -315,6 +316,8 @@ pub struct EskfN<const R: usize> {
     vd_keep_on_reinit: bool,
     #[cfg(test)]
     vd_no_finite_check: bool,
+    #[cfg(test)]
+    baro_gap_reinit_off: bool,
 }
 
 pub type Eskf = EskfN<RING>;
@@ -438,6 +441,7 @@ impl<const R: usize> EskfN<R> {
             armed: false,
             datum_m: None,
             last_baro_aid_us: None,
+            last_baro_us: None,
             baro_reinit: false,
             origin: None,
             gps_prev: None,
@@ -487,6 +491,8 @@ impl<const R: usize> EskfN<R> {
             vd_keep_on_reinit: false,
             #[cfg(test)]
             vd_no_finite_check: false,
+            #[cfg(test)]
+            baro_gap_reinit_off: false,
         })
     }
 
@@ -1324,6 +1330,7 @@ impl<const R: usize> Estimator for EskfN<R> {
         self.reset_job = false;
         let q_pre = self.nom.q_quat;
         let now = sensors.imu1.t_us;
+        self.last_baro_us.get_or_insert(now);
         let r = &sensors.imu1.reading;
         if r.gyro_rads.iter().chain(&r.accel_mps2).all(|v| v.is_finite()) {
             let e = ImuEntry { t_us: now, gyro: r.gyro_rads, accel: r.accel_mps2 };
@@ -1343,6 +1350,19 @@ impl<const R: usize> Estimator for EskfN<R> {
         let full = self.aiding_set == Aiding::Full;
         let baro = sensors.baro.filter(|_| self.aiding_set != Aiding::Imu);
         if let Some(b) = baro.filter(|b| b.reading.pressure_pa.is_finite() && b.reading.pressure_pa > 0.0) {
+            let since = self.last_baro_us.replace(now).unwrap_or(now);
+            #[cfg(test)]
+            let gap_reinit = !self.baro_gap_reinit_off;
+            #[cfg(not(test))]
+            let gap_reinit = true;
+            if gap_reinit
+                && self.aiding_set != Aiding::Imu
+                && !self.armed
+                && self.tilt_aligned
+                && now.saturating_sub(since) >= self.t.nav_aid_timeout_us
+            {
+                self.reinitialise();
+            }
             let w = BaroWait { t_valid_us: b.t_us.saturating_sub(self.t.nav_baro_delay_us), pressure_pa: b.reading.pressure_pa };
             if stale(w.t_valid_us) {
                 self.stats.stale = self.stats.stale.wrapping_add(1);
@@ -4992,5 +5012,365 @@ pub(crate) mod tests {
         assert_eq!((reinits, finite), (1, true));
         assert!(fused > 50, "{fused}");
         assert!(reinits_c > 50 && !finite_c, "the control must loop: {reinits_c}");
+    }
+
+    struct GapRun {
+        reinits: Vec<u64>,
+        height_resets: u32,
+        diag_at_alignment: Option<Vec<f32>>,
+        valid_d_after_next_baro: bool,
+        bits: Vec<u32>,
+        datum: Option<f32>,
+    }
+
+    fn gap_run(mut f: Eskf, baro_from_us: u64, gap: Option<(u64, u64)>, arm_at_us: Option<u64>, secs: u64) -> GapRun {
+        let t = Tuning::DEFAULT;
+        let mut w = World::new(&t);
+        let mut out = GapRun { reinits: Vec::new(), height_resets: 0, diag_at_alignment: None, valid_d_after_next_baro: false, bits: Vec::new(), datum: None };
+        let mut reinit_at: Option<u64> = None;
+        let mut next_baro_seen = false;
+        while w.t_us() < secs * 1_000_000 {
+            let mut s = w.step();
+            s.mag = None;
+            s.gnss = None;
+            let t_us = w.t_us();
+            if t_us < baro_from_us || gap.is_some_and(|(a, b)| t_us >= a && t_us < b) {
+                s.baro = None;
+            }
+            f.set_armed(arm_at_us.is_some_and(|a| t_us >= a));
+            let before = (f.stats().reinits, f.tilt_aligned);
+            let had_baro = s.baro.is_some();
+            let nav = f.update(&s);
+            if f.stats().reinits != before.0 {
+                out.reinits.push(t_us);
+                reinit_at = Some(t_us);
+                next_baro_seen = false;
+            }
+            if reinit_at.is_some() && !before.1 && f.tilt_aligned && out.diag_at_alignment.is_none() {
+                out.diag_at_alignment = Some((0..N).map(|i| f.p[i][i]).collect());
+            }
+            if let Some(r) = reinit_at {
+                if had_baro && t_us > r {
+                    next_baro_seen = true;
+                }
+                if next_baro_seen && f.tilt_aligned {
+                    out.valid_d_after_next_baro = nav.valid.velocity_d && nav.valid.position_d;
+                }
+            }
+        }
+        out.height_resets = f.stats().height_resets;
+        out.bits = bits(&f);
+        out.datum = f.datum_m;
+        out
+    }
+
+    fn alignment_diagonal(t: &Tuning) -> Vec<f32> {
+        let s = [
+            t.nav_p0_tilt_rad,
+            t.nav_p0_tilt_rad,
+            t.nav_p0_tilt_rad,
+            t.nav_p0_vel_mps,
+            t.nav_p0_vel_mps,
+            t.nav_p0_vel_mps,
+            t.nav_noaid_sigma_dis_m,
+            t.nav_noaid_sigma_dis_m,
+            t.nav_baro_sigma_m,
+            t.nav_p0_bg_rads,
+            t.nav_p0_bg_rads,
+            t.nav_p0_bg_rads,
+            t.nav_p0_ba_mps2,
+            t.nav_p0_ba_mps2,
+            t.nav_p0_ba_mps2,
+        ];
+        s.iter().map(|x| x * x).collect()
+    }
+
+    fn off(mut f: Eskf) -> Eskf {
+        f.baro_gap_reinit_off = true;
+        f
+    }
+
+    fn assert_one_reinit_at_the_first_baro_after_a_disarmed_imu_only_start(f: Eskf) {
+        let t = Tuning::DEFAULT;
+        let r = gap_run(f, 30_000_000, None, None, 32);
+        assert_eq!(r.reinits.len(), 1, "{:?}", r.reinits);
+        assert!(r.reinits[0] >= 30_000_000 && r.reinits[0] <= 30_000_000 + 16 * PERIOD_US, "{:?}", r.reinits);
+        assert_eq!(r.diag_at_alignment.as_deref(), Some(alignment_diagonal(&t).as_slice()));
+        assert!(r.datum.is_some());
+        assert!(r.valid_d_after_next_baro);
+    }
+
+    #[test]
+    fn with_gps_vd_disarmed_without_a_barometer_for_30_s_reinitialises_exactly_once_at_the_first_barometer_sample() {
+        assert_one_reinit_at_the_first_baro_after_a_disarmed_imu_only_start(Eskf::with_gps_vd(&Tuning::DEFAULT).unwrap());
+    }
+
+    #[test]
+    fn with_aiding_imu_baro_disarmed_without_a_barometer_for_30_s_reinitialises_exactly_once_at_the_first_barometer_sample() {
+        assert_one_reinit_at_the_first_baro_after_a_disarmed_imu_only_start(Eskf::with_aiding(&Tuning::DEFAULT, Aiding::ImuBaro).unwrap());
+    }
+
+    #[test]
+    fn the_barometer_gap_reinitialisation_keeps_the_datum_of_the_first_barometer_sample_after_a_gap_following_a_datum() {
+        let t = Tuning::DEFAULT;
+        let r = gap_run(Eskf::with_gps_vd(&t).unwrap(), 0, Some((10_000_000, 20_000_000)), None, 22);
+        let c = gap_run(off(Eskf::with_gps_vd(&t).unwrap()), 0, Some((10_000_000, 20_000_000)), None, 22);
+        assert_eq!(r.reinits.len(), 1);
+        assert!(c.reinits.is_empty());
+        assert!(r.datum.is_some() && r.datum == c.datum);
+        assert!(r.valid_d_after_next_baro);
+    }
+
+    #[test]
+    fn an_armed_filter_does_not_reinitialise_when_the_barometer_arrives_after_30_s() {
+        for f in [Eskf::with_gps_vd(&Tuning::DEFAULT).unwrap(), Eskf::with_aiding(&Tuning::DEFAULT, Aiding::ImuBaro).unwrap()] {
+            let r = gap_run(f, 30_000_000, None, Some(10_000_000), 32);
+            assert!(r.reinits.is_empty(), "{:?}", r.reinits);
+        }
+    }
+
+    #[test]
+    fn imu_only_filters_are_bit_identical_with_and_without_the_barometer_gap_reinitialisation() {
+        let t = Tuning::DEFAULT;
+        let a = gap_run(Eskf::with_aiding(&t, Aiding::Imu).unwrap(), 30_000_000, None, None, 32);
+        let b = gap_run(off(Eskf::with_aiding(&t, Aiding::Imu).unwrap()), 30_000_000, None, None, 32);
+        assert!(a.reinits.is_empty());
+        assert_eq!(a.bits, b.bits);
+        assert_eq!(a.height_resets, b.height_resets);
+        assert_eq!(a.datum, b.datum);
+    }
+
+    #[test]
+    fn a_full_filter_disarmed_without_a_barometer_for_30_s_reinitialises_exactly_once_at_the_first_barometer_sample() {
+        assert_one_reinit_at_the_first_baro_after_a_disarmed_imu_only_start(Eskf::new(&Tuning::DEFAULT).unwrap());
+    }
+
+    fn feed_all(mut f: Eskf, secs: u64, arm_at_us: u64, baro_from_us: u64) -> (Eskf, Vec<(u64, u32, Valid)>) {
+        let t = Tuning::DEFAULT;
+        let mut w = World::new(&t);
+        let mut steps = Vec::new();
+        while w.t_us() < secs * 1_000_000 {
+            let mut s = w.step();
+            let t_us = w.t_us();
+            if t_us < baro_from_us {
+                s.baro = None;
+            }
+            f.set_armed(t_us >= arm_at_us);
+            let nav = f.update(&s);
+            steps.push((t_us, f.stats().reinits, nav.valid));
+        }
+        (f, steps)
+    }
+
+    fn first_all_valid_after(steps: &[(u64, u32, Valid)], us: u64) -> Option<u64> {
+        steps.iter().find(|x| x.0 >= us && x.2.tilt && x.2.heading && x.2.velocity_ne && x.2.position_ne).map(|x| x.0)
+    }
+
+    #[test]
+    fn a_full_filter_with_gnss_and_mag_running_and_no_barometer_for_30_s_reinitialises_once_and_is_valid_again_after_arming_as_from_a_fresh_boot() {
+        let t = Tuning::DEFAULT;
+        let (f, steps) = feed_all(Eskf::new(&t).unwrap(), 70, 30_000_000 + PERIOD_US, 30_000_000);
+        let reinits: Vec<u64> = steps.windows(2).filter(|p| p[1].1 != p[0].1).map(|p| p[1].0).collect();
+        assert_eq!(reinits.len(), 1, "{reinits:?}");
+        assert!(reinits[0] >= 30_000_000 && reinits[0] <= 30_000_000 + 16 * PERIOD_US);
+        assert!(f.origin.is_some() && f.datum_m.is_some());
+        let (fresh, fresh_steps) = feed_all(Eskf::new(&t).unwrap(), 70, 16 * PERIOD_US + PERIOD_US, 0);
+        assert_eq!(fresh.stats().reinits, 0);
+        let after_gap = first_all_valid_after(&steps, 30_000_000).unwrap() - 30_000_000;
+        let after_boot = first_all_valid_after(&fresh_steps, 0).unwrap();
+        println!("full gap: all valid {after_gap} us after the reinitialisation, fresh boot {after_boot} us after boot");
+        assert!(after_gap <= after_boot + GNSS_EVERY * PERIOD_US, "{after_gap} {after_boot}");
+        assert!(steps.iter().rev().take(1000).all(|x| x.2.tilt && x.2.heading && x.2.velocity_ne && x.2.position_ne && x.2.velocity_d && x.2.position_d));
+    }
+
+    #[test]
+    fn a_full_filter_with_gnss_and_mag_and_a_barometer_from_the_start_is_bit_identical_with_and_without_the_gap_reinitialisation() {
+        let t = Tuning::DEFAULT;
+        let (a, sa) = feed_all(Eskf::new(&t).unwrap(), 40, 10_000_000, 0);
+        let (b, _) = feed_all(off(Eskf::new(&t).unwrap()), 40, 10_000_000, 0);
+        assert_eq!(a.stats().reinits, 0);
+        assert!(sa.iter().all(|x| x.1 == 0));
+        assert_eq!(bits(&a), bits(&b));
+        assert_eq!(a.stats(), b.stats());
+    }
+
+    #[test]
+    fn the_steer_output_drops_tilt_on_the_step_the_full_core_reinitialises_and_follows_the_restarted_core_with_no_old_state() {
+        use crate::eskf_out::EskfSteer;
+        let t = Tuning::DEFAULT;
+        let mut core = Eskf::new(&t).unwrap();
+        let mut steer = EskfSteer::new(&mut core, &t).unwrap();
+        let mut w = World::new(&t);
+        let (mut at, mut back) = (None, None);
+        while w.t_us() < 40_000_000 {
+            let mut s = w.step();
+            if w.t_us() < 30_000_000 {
+                s.baro = None;
+            }
+            let before = steer.core().stats().reinits;
+            steer.set_armed(false);
+            let nav = steer.update(&s);
+            if steer.core().stats().reinits != before {
+                assert!(!nav.valid.tilt && !nav.valid.velocity_d && !nav.valid.position_d);
+                at = Some(w.t_us());
+            }
+            if at.is_some() && back.is_none() && nav.valid.tilt {
+                let q = steer.core().nominal().q_quat;
+                let q = if q[0] < 0.0 { q.map(|x| -x) } else { q };
+                assert_eq!(nav.attitude_quat, q);
+                assert_eq!(nav.velocity_mps, steer.core().nominal().v_mps);
+                back = Some(w.t_us());
+            }
+        }
+        assert!(at.is_some() && back.is_some_and(|b| b > at.unwrap()));
+        assert_eq!(steer.core().stats().reinits, 1);
+    }
+
+    #[test]
+    fn a_disarmed_barometer_gap_of_4_9_s_is_bit_identical_to_no_reinitialisation_and_one_of_5_1_s_reinitialises_once() {
+        let t = Tuning::DEFAULT;
+        for make in [|t: &Tuning| Eskf::with_gps_vd(t).unwrap(), |t: &Tuning| Eskf::with_aiding(t, Aiding::ImuBaro).unwrap()] {
+            let short = (10_000_000, 10_000_000 + 4_900_000);
+            let a = gap_run(make(&t), 0, Some(short), None, 20);
+            let b = gap_run(off(make(&t)), 0, Some(short), None, 20);
+            assert!(a.reinits.is_empty(), "{:?}", a.reinits);
+            assert_eq!(a.bits, b.bits);
+            let long = (10_000_000, 10_000_000 + 5_100_000);
+            let c = gap_run(make(&t), 0, Some(long), None, 20);
+            assert_eq!(c.reinits.len(), 1, "{:?}", c.reinits);
+            assert!(c.reinits[0] >= long.1 && c.reinits[0] <= long.1 + 16 * PERIOD_US, "{:?}", c.reinits);
+        }
+    }
+
+    #[test]
+    fn a_disarmed_barometer_gap_of_5_1_s_without_the_change_does_not_reinitialise() {
+        let t = Tuning::DEFAULT;
+        let c = gap_run(off(Eskf::with_gps_vd(&t).unwrap()), 0, Some((10_000_000, 15_100_000)), None, 20);
+        assert!(c.reinits.is_empty());
+    }
+
+    struct FeedStep {
+        t_us: u64,
+        reinits: u32,
+        height_resets: u32,
+        valid_d: bool,
+    }
+
+    fn feed(mut f: Eskf, secs: u64, arm_at_us: Option<u64>, tweak: impl Fn(u64, &mut Sensors)) -> (Eskf, Vec<FeedStep>) {
+        let t = Tuning::DEFAULT;
+        let mut w = World::new(&t);
+        let mut steps = Vec::new();
+        while w.t_us() < secs * 1_000_000 {
+            let mut s = w.step();
+            s.mag = None;
+            s.gnss = None;
+            let t_us = w.t_us();
+            tweak(t_us, &mut s);
+            f.set_armed(arm_at_us.is_some_and(|a| t_us >= a));
+            let nav = f.update(&s);
+            steps.push(FeedStep { t_us, reinits: f.stats().reinits, height_resets: f.stats().height_resets, valid_d: nav.valid.velocity_d && nav.valid.position_d });
+        }
+        (f, steps)
+    }
+
+    fn reinit_times(steps: &[FeedStep]) -> Vec<u64> {
+        steps.windows(2).filter(|p| p[1].reinits != p[0].reinits).map(|p| p[1].t_us).collect()
+    }
+
+    fn no_accel_before(us: u64) -> impl Fn(u64, &mut Sensors) {
+        move |t_us, s| {
+            if t_us < us {
+                s.imu1.reading.accel_mps2 = [0.0; 3];
+            }
+        }
+    }
+
+    #[test]
+    fn a_barometer_present_from_the_start_with_tilt_alignment_later_than_5_s_does_not_reinitialise_and_is_bit_identical() {
+        let t = Tuning::DEFAULT;
+        let (a, sa) = feed(Eskf::with_gps_vd(&t).unwrap(), 12, None, no_accel_before(8_000_000));
+        let (b, _) = feed(off(Eskf::with_gps_vd(&t).unwrap()), 12, None, no_accel_before(8_000_000));
+        assert!(reinit_times(&sa).is_empty(), "{:?}", reinit_times(&sa));
+        assert!(a.tilt_aligned && sa.iter().all(|x| x.t_us >= 8_000_000 || x.reinits == 0));
+        assert_eq!(bits(&a), bits(&b));
+    }
+
+    #[test]
+    fn disarmed_barometer_samples_gated_for_10_s_do_not_reinitialise_and_give_the_height_reset_of_the_code_without_the_change() {
+        let t = Tuning::DEFAULT;
+        let high = |t_us: u64, s: &mut Sensors| {
+            if let (Some(b), true) = (s.baro.as_mut(), t_us >= 10_000_000) {
+                b.reading.pressure_pa = pressure_at(50.0);
+            }
+        };
+        let (a, sa) = feed(Eskf::with_gps_vd(&t).unwrap(), 20, None, high);
+        let (b, sb) = feed(off(Eskf::with_gps_vd(&t).unwrap()), 20, None, high);
+        assert!(reinit_times(&sa).is_empty(), "{:?}", reinit_times(&sa));
+        let at = |s: &[FeedStep], us: u64| s.iter().find(|x| x.t_us >= us).unwrap().height_resets;
+        assert!(at(&sa, 20_000_000 - PERIOD_US) > at(&sa, 10_000_000), "{} {}", at(&sa, 20_000_000 - PERIOD_US), at(&sa, 10_000_000));
+        assert!(a.stats().baro_gated > 0);
+        assert_eq!(bits(&a), bits(&b));
+        assert_eq!(sa.iter().map(|x| x.height_resets).collect::<Vec<_>>(), sb.iter().map(|x| x.height_resets).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_first_barometer_sample_after_8_s_that_arrives_before_tilt_alignment_does_not_reinitialise() {
+        let t = Tuning::DEFAULT;
+        let late_baro = |t_us: u64, s: &mut Sensors| {
+            no_accel_before(9_000_000)(t_us, s);
+            if t_us < 8_000_000 {
+                s.baro = None;
+            }
+        };
+        let (a, sa) = feed(Eskf::with_gps_vd(&t).unwrap(), 12, None, late_baro);
+        let (b, _) = feed(off(Eskf::with_gps_vd(&t).unwrap()), 12, None, late_baro);
+        assert!(reinit_times(&sa).is_empty(), "{:?}", reinit_times(&sa));
+        assert!(a.tilt_aligned);
+        assert_eq!(bits(&a), bits(&b));
+    }
+
+    #[test]
+    fn arming_one_step_after_the_reinitialisation_keeps_velocity_d_and_position_d_invalid_until_the_first_height_reset_with_no_second_reinitialisation() {
+        let t = Tuning::DEFAULT;
+        let from = |t_us: u64, s: &mut Sensors| {
+            if t_us < 30_000_000 {
+                s.baro = None;
+            }
+        };
+        let (f, steps) = feed(Eskf::with_gps_vd(&t).unwrap(), 40, Some(30_000_000 + PERIOD_US), from);
+        assert_eq!(reinit_times(&steps), std::vec![30_000_000]);
+        assert_eq!(f.stats().reinits, 1);
+        let base = steps.iter().find(|x| x.t_us == 30_000_000).unwrap().height_resets;
+        let first_reset = steps.iter().find(|x| x.t_us > 30_000_000 && x.height_resets > base).map(|x| x.t_us);
+        assert!(first_reset.is_some());
+        assert!(steps.iter().filter(|x| x.t_us >= 30_000_000 && x.height_resets == base).all(|x| !x.valid_d));
+    }
+
+    #[test]
+    fn the_steer_mix_never_flags_the_vertical_channel_valid_on_the_step_the_vertical_filter_reinitialises() {
+        use crate::eskf_out::{EskfSteer, SteerMix};
+        let t = Tuning::DEFAULT;
+        let (mut core, mut vz) = (Eskf::new(&t).unwrap(), EskfZ::with_aiding(&t, Aiding::ImuBaro).unwrap());
+        let mut mix = SteerMix::new(EskfSteer::new(&mut core, &t).unwrap(), &mut vz);
+        let mut w = World::new(&t);
+        let (mut jumps, mut valid_after) = (0, false);
+        while w.t_us() < 40_000_000 {
+            let mut s = w.step();
+            s.mag = None;
+            s.gnss = None;
+            if w.t_us() < 30_000_000 {
+                s.baro = None;
+            }
+            let before = mix.vert().stats().reinits;
+            mix.set_armed(false);
+            let nav = mix.update(&s);
+            if mix.vert().stats().reinits != before {
+                jumps += 1;
+                assert!(!nav.valid.velocity_d && !nav.valid.position_d);
+            }
+            valid_after |= jumps > 0 && nav.valid.velocity_d && nav.valid.position_d;
+        }
+        assert_eq!(jumps, 1);
+        assert!(valid_after);
     }
 }
