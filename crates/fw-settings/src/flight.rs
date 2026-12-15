@@ -1,7 +1,7 @@
 use fw_core::mission::{ALT_MAX_DEFAULT_M, ALT_MIN_DEFAULT_M};
 use fw_core::params::{Apply, ParamDef};
 use fw_flight::step::MISSION_OFF;
-use fw_flight::tuning::{GAIN_COUNT, GAIN_NAMES, Gains, PILOT_SPEED_XY_MAX_MPS, PILOT_SPEED_XY_MIN_MPS, Tuning};
+use fw_flight::tuning::{ATC_GAIN_COUNT, GAIN_COUNT, GAIN_NAMES, Gains, PILOT_SPEED_XY_MAX_MPS, PILOT_SPEED_XY_MIN_MPS, Tuning};
 use mavlink_device::ParamValue;
 
 pub const SPEED_XY: &str = "PILOT_SPEED_XY";
@@ -12,7 +12,7 @@ pub const GDN_ALT_MIN: &str = "GDN_ALT_MIN";
 
 pub const GDN_ALT_MAX: &str = "GDN_ALT_MAX";
 
-pub const COUNT: usize = 4 + GAIN_COUNT;
+pub const COUNT: usize = 4 + ATC_GAIN_COUNT;
 
 pub static TABLE: [ParamDef; COUNT] = [
     ParamDef::f32(SPEED_XY, 0, Tuning::DEFAULT.pilot_speed_xy_mps, PILOT_SPEED_XY_MIN_MPS, PILOT_SPEED_XY_MAX_MPS, Apply::Live),
@@ -57,6 +57,28 @@ pub fn rate_p_lpf_hz(value_hz: Option<f32>) -> f32 {
     }
 }
 
+pub const PSC_COUNT: usize = GAIN_COUNT - ATC_GAIN_COUNT;
+
+pub const PSC_AT: usize = EXC_AT - PSC_COUNT;
+
+pub static PSC_TABLE: [ParamDef; PSC_COUNT] = [gain(14), gain(15), gain(16), gain(17), gain(18), gain(19), gain(20)];
+
+pub const EXC_AXIS: &str = "EXC_AXIS";
+
+pub const EXC_WAVE: &str = "EXC_WAVE";
+
+pub const EXC_SCALE: &str = "EXC_SCALE";
+
+pub const EXC_COUNT: usize = 3;
+
+pub const EXC_AT: usize = crate::COUNT - EXC_COUNT;
+
+pub static EXC_TABLE: [ParamDef; EXC_COUNT] = [
+    ParamDef::i32(EXC_AXIS, 0, 0, 0, 5, Apply::Live),
+    ParamDef::i32(EXC_WAVE, 0, 0, 0, 1, Apply::Live),
+    ParamDef::f32(EXC_SCALE, 0, 1.0, 0.25, 1.0, Apply::Live),
+];
+
 #[allow(clippy::indexing_slicing, reason = "`i` is a literal below `GAIN_COUNT`; the table's length is checked by its type")]
 const fn gain(i: usize) -> ParamDef {
     const DEFAULT: Gains = Gains::of(&Tuning::DEFAULT);
@@ -93,7 +115,15 @@ mod tests {
             ("ATC_RAT_PIT_IMAX", t.atc_rat_imax_nm[1]),
             ("ATC_RAT_YAW_IMAX", t.atc_rat_imax_nm[2]),
             ("ATC_RAT_FLTD", t.atc_rat_fltd_hz),
+            ("PSC_POSZ_P", t.psc_posz_p_per_s),
+            ("PSC_VELZ_P", t.psc_velz_p_per_s),
+            ("PSC_VELZ_I", t.psc_velz_i_per_s2),
+            ("PSC_VELZ_IMAX", t.psc_velz_imax_mps2),
+            ("PSC_POSXY_P", t.psc_posxy_p_per_s),
+            ("PSC_VELXY_P", t.psc_velxy_p_per_s),
+            ("PSC_VELXY_I", t.psc_velxy_i_per_s2),
         ];
+        assert_eq!(fields.len(), GAIN_COUNT);
         for (k, (name, field)) in fields.into_iter().enumerate() {
             let def = &crate::TABLE[usize::from(index_in_the_firmware_table(name))];
             let ParamValue::F32(d) = def.default else { panic!("{name}") };
@@ -102,6 +132,19 @@ mod tests {
             assert_eq!(lo.to_bits(), Gains::MIN.values_any[k].to_bits(), "{name}");
             assert_eq!(hi.to_bits(), Gains::MAX.values_any[k].to_bits(), "{name}");
         }
+    }
+
+    #[test]
+    fn the_last_ten_parameters_are_the_seven_outer_loop_gains_then_the_excitation_off_by_default_all_live() {
+        let last: std::vec::Vec<&ParamDef> = crate::TABLE.iter().skip(crate::COUNT - 10).collect();
+        let names: std::vec::Vec<&str> = last.iter().map(|d| d.name).collect();
+        assert_eq!(names[..7], GAIN_NAMES[ATC_GAIN_COUNT..]);
+        assert_eq!(names[7..], [EXC_AXIS, EXC_WAVE, EXC_SCALE]);
+        assert!(last.iter().all(|d| d.apply == Apply::Live && d.device == 0 && !d.calibration));
+        let range = |k: usize| (last[k].default, last[k].min, last[k].max);
+        assert_eq!(range(7), (ParamValue::I32(0), ParamValue::I32(0), ParamValue::I32(5)));
+        assert_eq!(range(8), (ParamValue::I32(0), ParamValue::I32(0), ParamValue::I32(1)));
+        assert_eq!(range(9), (ParamValue::F32(1.0), ParamValue::F32(0.25), ParamValue::F32(1.0)));
     }
 
     #[test]
@@ -163,7 +206,7 @@ mod tests {
     #[test]
     fn the_rate_p_filter_is_last_before_the_core0_edge_stamp_reboot_class_off_by_default_and_on_only_from_30_to_400_hz() {
         let def = &crate::TABLE[RATE_P_AT];
-        assert_eq!(RATE_P_AT, crate::COUNT - 5);
+        assert_eq!(RATE_P_AT, crate::COUNT - 15);
         assert_eq!((def.name, def.apply, def.device, def.calibration), (RATE_P_LPF, Apply::Reboot, 0, false));
         assert_eq!((def.default, def.min, def.max), (ParamValue::F32(0.0), ParamValue::F32(0.0), ParamValue::F32(400.0)));
         assert_eq!(rate_p_lpf_hz(None), 0.0);
