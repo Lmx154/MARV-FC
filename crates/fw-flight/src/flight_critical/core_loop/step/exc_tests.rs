@@ -1,6 +1,6 @@
 extern crate std;
 
-use super::althold_tests::{ANGLE, DT_US, TestFlight, flight, input, nav_at};
+use super::althold_tests::{ALTITUDE, ANGLE, DT_US, TestFlight, flight, input, nav_at};
 use super::*;
 use crate::excite::*;
 use core::cell::Cell;
@@ -323,7 +323,7 @@ fn settings_are_range_checked_and_texts_fit_a_statustext() {
     }
     let len = |t: [u8; TEXT_LEN]| t.iter().position(|&c| c == 0).expect("ends in a 0 byte");
     for ax in 0..=5 {
-        for st in (1..=12).chain(20..=29) {
+        for st in (1..=13).chain(20..=29) {
             let t = text(ax, st);
             assert!(len(t) < 50 && !std::str::from_utf8(&t[..len(t)]).unwrap().contains('?'), "{ax} {st}");
         }
@@ -536,4 +536,128 @@ fn battery_low_critical_or_unknown_refuses_at_the_edge_and_in_the_delay_and_low_
             }
         }
     }
+}
+
+#[test]
+fn a_non_finite_or_zero_attitude_counts_as_tilted_whatever_nav_ok_says() {
+    let bad = [[0.0; 4], [f32::NAN, 0.0, 0.0, 0.0], [f32::INFINITY, 0.0, 0.0, 0.0], [1.0, f32::INFINITY, 0.0, 0.0]];
+    for q in bad {
+        assert!(tilted(q), "{q:?}");
+        for nav_ok in [true, false] {
+            let mut e = on(AXIS_ROLL, WAVE_DOUBLET, 1.0);
+            started(&mut e);
+            e.step(&Facts { attitude_quat: q, nav_ok, ..facts(None) });
+            assert_eq!(e.log().map(|l| l.st), Some(ST_TILT), "{q:?} nav_ok {nav_ok}");
+            assert_eq!(injected(&e).torque_nm, [0.0; 3]);
+        }
+        let mut e = on(AXIS_ROLL, WAVE_DOUBLET, 1.0);
+        assert_eq!(flick(&mut e, Facts { attitude_quat: q, ..facts(None) }).map(|l| l.st), Some(ST_REFUSED_LEVEL));
+    }
+    assert!(!tilted([2.0, 0.0, 0.0, 0.0]), "an unnormalised level quaternion is level");
+}
+
+#[test]
+fn a_zero_step_time_cannot_hold_a_delay_or_a_run_open() {
+    let stuck = Facts { dt_us: 0, ..facts(None) };
+    let mut e = on(AXIS_ROLL, WAVE_DOUBLET, 1.0);
+    assert_eq!(flick(&mut e, stuck), None);
+    for _ in 0..DELAY_STEPS_MAX {
+        e.step(&stuck);
+        assert_eq!(e.log(), None);
+    }
+    e.step(&stuck);
+    assert_eq!(e.log().map(|l| l.st), Some(ST_STALLED));
+    let mut e = on(AXIS_ROLL, WAVE_DOUBLET, 1.0);
+    started(&mut e);
+    for _ in 1..RUN_STEPS_MAX {
+        e.step(&stuck);
+        assert_eq!(e.log().map(|l| l.st), Some(ST_RUNNING));
+    }
+    e.step(&stuck);
+    assert_eq!(e.log(), Some(ExcLog { ax: AXIS_ROLL, st: ST_STALLED, val_any: 0.0 }));
+    assert_eq!(injected(&e).torque_nm, [0.0; 3]);
+    assert_eq!(flick(&mut e, facts(None)).map(|l| l.st), Some(ST_REFUSED_LATCHED));
+    assert!(RUN_STEPS_MAX as u64 * 250 > CHIRP_US && DELAY_STEPS_MAX as u64 * 125 >= SURE_LIFTED_US, "4 kHz runs and 8 kHz delays still finish");
+}
+
+fn twins(cell: &Cell<NavState>, s: Settings) -> (Rig<'_>, Rig<'_>) {
+    let (mut a, mut b) = (rig(cell), rig(cell));
+    assert!(b.f.set_excitation(s));
+    a.take_off(false);
+    b.take_off(false);
+    (a, b)
+}
+
+fn same_detectors(a: &Rig<'_>, b: &Rig<'_>, k: usize) {
+    assert_eq!(
+        (a.f.airborne, a.f.lifted, a.f.sure_lifted.get(), a.f.hover_n.to_bits(), a.f.hover_us, a.f.crash),
+        (b.f.airborne, b.f.lifted, b.f.sure_lifted.get(), b.f.hover_n.to_bits(), b.f.hover_us, b.f.crash),
+        "step {k}"
+    );
+}
+
+#[test]
+fn a_thrust_run_crossing_the_detector_thresholds_leaves_every_detector_as_its_twin() {
+    let doublet = Settings { axis: AXIS_THRUST, wave: WAVE_DOUBLET, scale_frac: 1.0 };
+    let amp = amplitude_any(AXIS_THRUST, WAVE_DOUBLET);
+    for pick in 0..4 {
+        let cell = Cell::new(nav_at(0.0, ALTITUDE));
+        let (mut a, mut b) = twins(&cell, doublet);
+        let ever = EVER_AIRBORNE_G * a.f.mass_ref() * GRAVITY_MPS2;
+        let ground = a.f.ground_thrust_n;
+        let thrust = [ever - amp / 2.0, ever + amp / 2.0, ground - amp / 2.0, ground + amp / 2.0][pick];
+        let sticks = Sticks { throttle_norm: a.f.shaper.throttle_for(thrust), ..CENTRE };
+        let (mut running, mut crossed, hover_us) = (0, 0, a.f.hover_us);
+        for k in 0..2_400 {
+            let sw = k >= 400;
+            let (oa, ob) = (a.step(true, sw, sticks), b.step(true, sw, sticks));
+            assert_eq!(oa.demand, ob.demand);
+            assert_eq!((a.f.low_us, a.f.still_us), (b.f.low_us, b.f.still_us), "step {k}");
+            same_detectors(&a, &b, k);
+            if let Some(l) = b.f.excitation_log().filter(|l| l.st == ST_RUNNING) {
+                running += 1;
+                let d = ob.demand.unwrap().thrust_n;
+                crossed += [ever, ground].iter().filter(|&&x| (d < x) != (d + l.val_any < x)).count();
+            }
+        }
+        assert_eq!(running, (2 * DOUBLET_THRUST_HALF_US / DT_US) as usize, "pick {pick}: one whole run");
+        assert!(crossed > 0, "pick {pick}: the injected thrust crosses a threshold the demand does not");
+        assert!(a.f.hover_us > hover_us, "pick {pick}: hover learning ran during the run");
+    }
+}
+
+#[test]
+fn excitation_alone_at_the_floor_shows_the_detectors_at_most_one_step_and_a_real_landing_is_seen_as_without_it() {
+    let doublet = Settings { axis: AXIS_THRUST, wave: WAVE_DOUBLET, scale_frac: 1.0 };
+    let amp = amplitude_any(AXIS_THRUST, WAVE_DOUBLET);
+    let cell = Cell::new(nav_at(0.0, ANGLE));
+    let (mut a, mut b) = twins(&cell, doublet);
+    let sticks = Sticks { throttle_norm: a.f.shaper.throttle_for(a.f.floor_n + amp / 2.0), ..CENTRE };
+    let mut ends = Vec::new();
+    for k in 0..3_000 {
+        let sw = k >= 400;
+        let oa = a.step(true, sw, sticks);
+        b.step(true, sw, sticks);
+        assert!(!oa.allocation.unwrap().saturation.thrust_low, "the controller alone stays above the floor");
+        assert!(b.f.low_us <= a.f.low_us + DT_US && b.f.still_us <= a.f.still_us + DT_US, "step {k}");
+        assert!(b.f.airborne, "step {k}");
+        ends.extend(b.f.excitation_log().filter(|l| l.st != ST_RUNNING).map(|l| l.st));
+    }
+    assert_eq!(ends, [ST_SATURATED], "the excitation alone reached the floor and the run ended latched");
+    let (mut a, mut b) = twins(&cell, doublet);
+    let (mut fell, mut ends) = ([None, None], Vec::new());
+    for k in 0..3_000 {
+        let sticks = if k >= 600 { Sticks { throttle_norm: 0.0, ..CENTRE } } else { CENTRE };
+        let sw = k >= 100;
+        a.step(true, sw, sticks);
+        b.step(true, sw, sticks);
+        for (i, r) in [&a, &b].iter().enumerate() {
+            if !r.f.airborne && fell[i].is_none() {
+                fell[i] = Some(k);
+            }
+        }
+        ends.extend(b.f.excitation_log().filter(|l| l.st != ST_RUNNING).map(|l| l.st));
+    }
+    assert_eq!(ends, [ST_STICK], "the run was active when the throttle was cut");
+    assert!(fell[0].is_some() && fell[0] == fell[1], "landing seen at the same step: {fell:?}");
 }

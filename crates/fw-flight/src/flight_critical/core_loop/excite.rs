@@ -25,6 +25,7 @@ pub const ST_NAV: u8 = 9;
 pub const ST_DEMAND: u8 = 10;
 pub const ST_SWITCH: u8 = 11;
 pub const ST_LANDED: u8 = 12;
+pub const ST_STALLED: u8 = 13;
 pub const ST_REFUSED_OFF: u8 = 20;
 pub const ST_REFUSED_AIRBORNE: u8 = 21;
 pub const ST_REFUSED_MODE: u8 = 22;
@@ -42,6 +43,8 @@ pub const DOUBLET_TORQUE_HALF_US: u64 = 100_000;
 pub const DOUBLET_TORQUE_TAIL_US: u64 = 1_000_000;
 pub const DOUBLET_THRUST_HALF_US: u64 = 500_000;
 pub const CHIRP_US: u64 = 3_000_000;
+pub const RUN_STEPS_MAX: u32 = 20_000;
+pub const DELAY_STEPS_MAX: u32 = 4_000;
 pub const CHIRP_TAPER_S: f32 = 0.25;
 const CHIRP_T_S: f32 = 3.0;
 const CHIRP_LN_RATIO: f32 = 2.708_050_2;
@@ -91,8 +94,8 @@ pub struct Facts<'a> {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Phase {
     Idle,
-    Delay { axis: u8, elapsed_us: u64 },
-    Run { axis: u8, elapsed_us: u64, flip_us: u64, sticks: Sticks },
+    Delay { axis: u8, elapsed_us: u64, steps: u32 },
+    Run { axis: u8, elapsed_us: u64, flip_us: u64, sticks: Sticks, steps: u32 },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -116,6 +119,13 @@ pub fn amplitude_any(axis: u8, wave: u8) -> f32 {
         (AXIS_THRUST, _) => 0.56,
         _ => 0.0,
     }
+}
+
+pub fn tilted(attitude_quat: [f32; 4]) -> bool {
+    let [w, x, y, z] = attitude_quat;
+    let n = w * w + x * x + y * y + z * z;
+    let up = w * w - x * x - y * y + z * z;
+    !(n.is_finite() && up.is_finite() && n > 0.0 && up >= COS_TILT_ABORT_RATIO * n)
 }
 
 fn latches(st: u8) -> bool {
@@ -182,22 +192,24 @@ impl Excite {
                 let axis = self.run_axis();
                 match self.refusal(f) {
                     Some(st) => self.end(axis, st),
-                    None => self.phase = Phase::Delay { axis, elapsed_us: 0 },
+                    None => self.phase = Phase::Delay { axis, elapsed_us: 0, steps: 0 },
                 }
             }
             Phase::Idle => {}
-            Phase::Delay { axis, elapsed_us } => {
+            Phase::Delay { axis, elapsed_us, steps } => {
                 if sample == Some(false) {
                     self.end(axis, ST_SWITCH);
                 } else if let Some(st) = self.refusal(f) {
                     self.end(axis, st);
+                } else if steps >= DELAY_STEPS_MAX {
+                    self.end(axis, ST_STALLED);
                 } else {
                     let elapsed_us = elapsed_us.saturating_add(f.dt_us);
                     if elapsed_us >= SURE_LIFTED_US {
-                        self.phase = Phase::Run { axis, elapsed_us: 0, flip_us: 0, sticks: f.sticks };
+                        self.phase = Phase::Run { axis, elapsed_us: 0, flip_us: 0, sticks: f.sticks, steps: 0 };
                         self.run(f, sample);
                     } else {
-                        self.phase = Phase::Delay { axis, elapsed_us };
+                        self.phase = Phase::Delay { axis, elapsed_us, steps: steps + 1 };
                     }
                 }
             }
@@ -231,7 +243,7 @@ impl Excite {
             Some(ST_REFUSED_STICKS)
         } else if !f.nav_ok {
             Some(ST_REFUSED_NAV)
-        } else if !f.level {
+        } else if !f.level || tilted(f.attitude_quat) {
             Some(ST_REFUSED_LEVEL)
         } else if f.saturated {
             Some(ST_REFUSED_SATURATED)
@@ -243,10 +255,6 @@ impl Excite {
     }
 
     fn abort(f: &Facts<'_>, start: Sticks, sample: Option<bool>) -> Option<u8> {
-        let [w, x, y, z] = f.attitude_quat;
-        let n = w * w + x * x + y * y + z * z;
-        let up = w * w - x * x - y * y + z * z;
-        let tilted = up.is_nan() || n.is_nan() || up < COS_TILT_ABORT_RATIO * n;
         let s = f.sticks;
         let moved = [
             (s.roll_norm, start.roll_norm),
@@ -261,10 +269,10 @@ impl Excite {
         });
         if !f.pilot {
             Some(ST_HANDS_OFF)
+        } else if tilted(f.attitude_quat) {
+            Some(ST_TILT)
         } else if !f.nav_ok {
             Some(ST_NAV)
-        } else if tilted {
-            Some(ST_TILT)
         } else if f.saturated {
             Some(ST_SATURATED)
         } else if f.battery_low {
@@ -285,10 +293,11 @@ impl Excite {
     }
 
     fn run(&mut self, f: &Facts<'_>, sample: Option<bool>) {
-        let Phase::Run { axis, elapsed_us, flip_us, sticks } = self.phase else {
+        let Phase::Run { axis, elapsed_us, flip_us, sticks, steps } = self.phase else {
             return;
         };
-        if let Some(st) = Self::abort(f, sticks, sample) {
+        let stalled = (steps >= RUN_STEPS_MAX).then_some(ST_STALLED);
+        if let Some(st) = Self::abort(f, sticks, sample).or(stalled) {
             self.latched = latches(st);
             self.end(axis, st);
             return;
@@ -304,7 +313,8 @@ impl Excite {
                 let v = a * u;
                 self.out = Some((axis, v));
                 self.log = Some(ExcLog { ax: axis, st: ST_RUNNING, val_any: v });
-                self.phase = Phase::Run { axis, elapsed_us: elapsed_us.saturating_add(f.dt_us), flip_us, sticks };
+                let elapsed_us = elapsed_us.saturating_add(f.dt_us);
+                self.phase = Phase::Run { axis, elapsed_us, flip_us, sticks, steps: steps + 1 };
             }
             None => {
                 if self.settings.axis == AXIS_NEXT {
@@ -377,6 +387,7 @@ fn reason_word(st: u8) -> &'static [u8] {
         ST_DEMAND => b"demand refused",
         ST_SWITCH => b"switch off",
         ST_LANDED | ST_REFUSED_AIRBORNE => b"not airborne",
+        ST_STALLED => b"step time stuck",
         ST_REFUSED_OFF => b"EXC_AXIS 0",
         ST_REFUSED_STICKS => b"sticks off centre",
         ST_REFUSED_LEVEL => b"not level",
@@ -409,7 +420,7 @@ pub fn text(ax: u8, st: u8) -> [u8; TEXT_LEN] {
     let t = match st {
         ST_RUNNING => t.put(b"EXC ").put(axis_word(ax)).put(b" started"),
         ST_COMPLETED => t.put(b"EXC ").put(axis_word(ax)).put(b" completed"),
-        ST_STICK..=ST_LANDED => {
+        ST_STICK..=ST_STALLED => {
             let t = t.put(b"EXC ").put(axis_word(ax)).put(b" aborted: ").put(reason_word(st));
             if latches(st) { t.put(b", locked") } else { t }
         }
