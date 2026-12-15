@@ -344,7 +344,10 @@ fn timing_watch(now_us: u64) {
     });
 }
 
+static T_ACC_NS: AtomicU32 = AtomicU32::new(u32::MAX);
+
 fn clock_pvt(pvt: &Pvt, arrival_us: u64) {
+    T_ACC_NS.store(pvt.t_acc, Ordering::Relaxed);
     let resolved = Pvt::VALID_TIME | Pvt::FULLY_RESOLVED;
     CLOCK.lock(|clock| {
         clock.borrow_mut().on_pvt(ClockPvt {
@@ -391,6 +394,7 @@ pub fn clock_record(now_us: u64) -> Option<Clk> {
         tp_tow_ms: tp.map_or(0, |tp| tp.tow_ms),
         q_err_ps: tp.map_or(0, |tp| tp.q_err_ps),
         tp_flags: tp.map_or(0, |tp| tp.flags),
+        t_acc_ns: T_ACC_NS.load(Ordering::Relaxed),
     })
 }
 

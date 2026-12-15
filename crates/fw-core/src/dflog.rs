@@ -179,8 +179,8 @@ pub const HADP: RecordDef = def(ID_HADP, "HADP", "QffHff", "TimeUS,OldN,NewN,New
 pub const CLK: RecordDef = def(
     ID_CLK,
     "CLK",
-    "QBQiiIIIIIIIiB",
-    "TimeUS,St,Top,Rate,Res,Tow,Acc,RjW,RjL,RjA,RjT,TpTow,QErr,TpF",
+    "QBQiiIIIIIIIiBI",
+    "TimeUS,St,Top,Rate,Res,Tow,Acc,RjW,RjL,RjA,RjT,TpTow,QErr,TpF,TA",
 );
 
 pub const EXC: RecordDef = def(ID_EXC, "EXC", "QBBf", "TimeUS,Ax,St,Val");
@@ -817,6 +817,7 @@ pub struct Clk {
     pub tp_tow_ms: u32,
     pub q_err_ps: i32,
     pub tp_flags: u8,
+    pub t_acc_ns: u32,
 }
 
 pub fn encode_clk(out: &mut [u8], time_us: u64, c: &Clk) -> usize {
@@ -841,6 +842,7 @@ pub fn encode_clk(out: &mut [u8], time_us: u64, c: &Clk) -> usize {
     }
     w.i32(c.q_err_ps);
     w.u8(c.tp_flags);
+    w.u32(c.t_acc_ns);
     w.pos
 }
 
@@ -1120,7 +1122,7 @@ mod tests {
 
     #[test]
     fn golden_clk() {
-        let mut b = [0u8; 64];
+        let mut b = [0u8; 68];
         let c = Clk {
             state: 2,
             top_board_ns: 0x0102_0304_0506_0708,
@@ -1135,8 +1137,9 @@ mod tests {
             tp_tow_ms: 345_602_000,
             q_err_ps: -1_234,
             tp_flags: 0x11,
+            t_acc_ns: 1_001,
         };
-        assert_eq!(encode_clk(&mut b, 9, &c), 61);
+        assert_eq!(encode_clk(&mut b, 9, &c), 65);
         assert_eq!(b[..3], [0xA3, 0x95, 163]);
         assert_eq!(b[3..11], 9u64.to_le_bytes());
         assert_eq!(b[11], 2);
@@ -1149,7 +1152,10 @@ mod tests {
         assert_eq!(b[52..56], 345_602_000u32.to_le_bytes());
         assert_eq!(b[56..60], (-1_234i32).to_le_bytes());
         assert_eq!(b[60], 0x11);
-        assert_eq!(encode_clk(&mut [0x55u8; 60], 9, &c), 0);
+        assert_eq!(b[61..65], 1_001u32.to_le_bytes());
+        assert_eq!(CLK.columns.rsplit(',').next(), Some("TA"));
+        assert_eq!(CLK.columns.len(), 64);
+        assert_eq!(encode_clk(&mut [0x55u8; 64], 9, &c), 0);
         assert!(!FLIGHT_TYPES.iter().any(|d| d.type_id == ID_CLK), "not part of the per-step block");
     }
 
@@ -1310,7 +1316,7 @@ mod tests {
                 ("RCL", 44),
                 ("HREF", 31),
                 ("HADP", 29),
-                ("CLK", 61),
+                ("CLK", 65),
                 ("EXC", 17)
             ]
         );
