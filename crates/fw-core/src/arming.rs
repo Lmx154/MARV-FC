@@ -10,6 +10,7 @@ impl Reasons {
     pub const ESC: Reasons = Reasons(1 << 2);
     pub const BUSY: Reasons = Reasons(1 << 3);
     pub const SD: Reasons = Reasons(1 << 4);
+    pub const BARO: Reasons = Reasons(1 << 5);
 
     pub const fn bits(self) -> u8 {
         self.0
@@ -34,6 +35,8 @@ impl Reasons {
             "Arming refused: IMU1 not OK"
         } else if self.contains(Self::ESC) {
             "Arming refused: ESC not OK"
+        } else if self.contains(Self::BARO) {
+            "Arming refused: baro not OK"
         } else if self.contains(Self::SD) {
             "Arming refused: SD not OK"
         } else {
@@ -46,6 +49,7 @@ pub fn reasons(
     uptime_ms: u64,
     imu1: State,
     esc: State,
+    baro: bool,
     sd: bool,
     calibrating: bool,
     book_busy: bool,
@@ -61,6 +65,9 @@ pub fn reasons(
     if esc != State::Ok {
         bits |= Reasons::ESC.0;
     }
+    if baro {
+        bits |= Reasons::BARO.0;
+    }
     if sd {
         bits |= Reasons::SD.0;
     }
@@ -68,6 +75,45 @@ pub fn reasons(
         bits |= Reasons::BUSY.0;
     }
     Reasons(bits)
+}
+
+pub const BARO_STALE_US: u64 = 1_000_000;
+pub const BARO_FREE_MS: u64 = 5_000;
+
+pub fn baro_healthy(state: State, stuck: bool, newest_us_pa: Option<(u64, f32)>, now_us: u64) -> bool {
+    state == State::Ok
+        && !stuck
+        && newest_us_pa.is_some_and(|(t_us, pressure_pa)| {
+            now_us.saturating_sub(t_us) < BARO_STALE_US && pressure_pa.is_finite() && pressure_pa > 0.0
+        })
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BaroCheck {
+    was_armed: bool,
+    free_until_ms: Option<u64>,
+}
+
+impl BaroCheck {
+    pub const fn new() -> Self {
+        Self { was_armed: false, free_until_ms: None }
+    }
+
+    pub fn refuses(&mut self, now_ms: u64, armed: bool, healthy: bool) -> bool {
+        if armed {
+            self.was_armed = true;
+            self.free_until_ms = None;
+            return false;
+        }
+        if self.was_armed {
+            self.was_armed = false;
+            self.free_until_ms = Some(now_ms.saturating_add(BARO_FREE_MS));
+        }
+        if self.free_until_ms.is_some_and(|until| now_ms < until) {
+            return false;
+        }
+        !healthy
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -100,7 +146,7 @@ mod tests {
 
     #[test]
     fn reasons_empty_only_when_all_four_hold() {
-        let ready = |uptime_ms| reasons(uptime_ms, State::Ok, State::Ok, false, false, false, false);
+        let ready = |uptime_ms| reasons(uptime_ms, State::Ok, State::Ok, false, false, false, false, false);
         assert_eq!(ROLL_CALL_END_MS, 9150);
         assert_eq!(ready(9149), Reasons::BOOTING);
         assert_eq!(ready(9149).refusal(), "Arming refused: booting");
@@ -108,10 +154,10 @@ mod tests {
         assert!(ready(0).contains(Reasons::BOOTING));
 
         for state in NOT_OK {
-            let r = reasons(9150, state, State::Ok, false, false, false, false);
+            let r = reasons(9150, state, State::Ok, false, false, false, false, false);
             assert_eq!(r, Reasons::IMU1, "IMU1 {state:?}");
             assert_eq!(r.refusal(), "Arming refused: IMU1 not OK", "IMU1 {state:?}");
-            let r = reasons(9150, State::Ok, state, false, false, false, false);
+            let r = reasons(9150, State::Ok, state, false, false, false, false, false);
             assert_eq!(r, Reasons::ESC, "ESC {state:?}");
             assert_eq!(r.refusal(), "Arming refused: ESC not OK", "ESC {state:?}");
         }
@@ -126,6 +172,7 @@ mod tests {
                 State::Ok,
                 State::Ok,
                 false,
+                false,
                 calibrating,
                 book_busy,
                 test_spin,
@@ -134,9 +181,9 @@ mod tests {
             assert_eq!(r.refusal(), "Arming refused: busy");
         }
 
-        let all = reasons(0, State::Failed, State::Absent, false, true, true, true);
+        let all = reasons(0, State::Failed, State::Absent, false, false, true, true, true);
         assert_eq!(all.bits(), 0b1111);
-        assert_eq!(reasons(0, State::Failed, State::Absent, true, true, true, true).bits(), 0b11111);
+        assert_eq!(reasons(0, State::Failed, State::Absent, false, true, true, true, true).bits(), 0b11111);
         assert_eq!(all.refusal(), "Arming refused: booting");
         assert_eq!(
             Reasons::from_bits(all.bits() & !Reasons::BOOTING.bits()).refusal(),
@@ -146,24 +193,113 @@ mod tests {
     }
 
     #[test]
-    fn the_refusal_names_the_first_reason_in_the_order_booting_imu1_esc_sd_busy() {
-        let all = Reasons::BOOTING.bits() | Reasons::IMU1.bits() | Reasons::ESC.bits() | Reasons::SD.bits() | Reasons::BUSY.bits();
+    fn the_refusal_names_the_first_reason_in_the_order_booting_imu1_esc_baro_sd_busy() {
+        let all = Reasons::BOOTING.bits()
+            | Reasons::IMU1.bits()
+            | Reasons::ESC.bits()
+            | Reasons::BARO.bits()
+            | Reasons::SD.bits()
+            | Reasons::BUSY.bits();
         let without = |gone: &[Reasons]| {
             Reasons::from_bits(gone.iter().fold(all, |bits, r| bits & !r.bits())).refusal()
         };
         assert_eq!(without(&[]), "Arming refused: booting");
         assert_eq!(without(&[Reasons::BOOTING]), "Arming refused: IMU1 not OK");
         assert_eq!(without(&[Reasons::BOOTING, Reasons::IMU1]), "Arming refused: ESC not OK");
-        assert_eq!(without(&[Reasons::BOOTING, Reasons::IMU1, Reasons::ESC]), "Arming refused: SD not OK");
-        assert_eq!(without(&[Reasons::BOOTING, Reasons::IMU1, Reasons::ESC, Reasons::SD]), "Arming refused: busy");
+        assert_eq!(without(&[Reasons::BOOTING, Reasons::IMU1, Reasons::ESC]), "Arming refused: baro not OK");
+        assert_eq!(without(&[Reasons::BOOTING, Reasons::IMU1, Reasons::ESC, Reasons::BARO]), "Arming refused: SD not OK");
+        assert_eq!(
+            without(&[Reasons::BOOTING, Reasons::IMU1, Reasons::ESC, Reasons::BARO, Reasons::SD]),
+            "Arming refused: busy"
+        );
+        let r = reasons(9150, State::Ok, State::Ok, true, false, false, false, false);
+        assert_eq!(r, Reasons::BARO);
+        assert_eq!(Reasons::BARO.bits(), 1 << 5);
+    }
+
+    #[test]
+    fn baro_healthy_needs_ok_not_stuck_a_sample_under_one_second_old_and_a_finite_positive_pressure() {
+        let now = 10_000_000;
+        let fresh = Some((now - 500_000, 101_325.0));
+        assert!(baro_healthy(State::Ok, false, fresh, now));
+        for state in NOT_OK {
+            assert!(!baro_healthy(state, false, fresh, now), "{state:?}");
+        }
+        assert!(!baro_healthy(State::Ok, true, fresh, now));
+        assert!(!baro_healthy(State::Ok, false, None, now));
+        assert!(baro_healthy(State::Ok, false, Some((now - 999_999, 101_325.0)), now));
+        assert!(!baro_healthy(State::Ok, false, Some((now - 1_000_000, 101_325.0)), now));
+        assert!(!baro_healthy(State::Ok, false, Some((now - 1_000_001, 101_325.0)), now));
+        assert!(baro_healthy(State::Ok, false, Some((now + 5, 101_325.0)), now));
+        for bad in [f32::NAN, 0.0, -1.0, -101_325.0, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(!baro_healthy(State::Ok, false, Some((now, bad)), now), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_baro_check_refuses_when_unhealthy_never_while_armed_and_frees_five_seconds_after_disarm() {
+        let mut check = BaroCheck::new();
+        assert!(check.refuses(0, false, false));
+        assert!(!check.refuses(10, false, true));
+        assert!(check.refuses(20, false, false));
+        assert!(!check.refuses(30, true, false));
+        assert!(!check.refuses(40, true, true));
+        assert!(!check.refuses(1_000, false, false));
+        assert!(!check.refuses(1_000 + BARO_FREE_MS - 1, false, false));
+        assert!(check.refuses(1_000 + BARO_FREE_MS, false, false));
+        let mut check = BaroCheck::new();
+        assert!(!check.refuses(100, true, false));
+        assert!(!check.refuses(200, false, false));
+        assert!(!check.refuses(200 + BARO_FREE_MS - 1, false, false));
+        assert!(check.refuses(200 + BARO_FREE_MS, false, false));
+        assert!(check.refuses(200 + BARO_FREE_MS + 1, false, false));
+        assert!(!check.refuses(200 + BARO_FREE_MS + 2, false, true));
+        assert!(check.refuses(200 + BARO_FREE_MS + 3, false, false));
+        assert!(!check.refuses(20_000, true, false));
+        assert!(!check.refuses(20_100, false, false));
+        assert!(!check.refuses(20_100 + BARO_FREE_MS - 1, false, false));
+        assert!(check.refuses(20_100 + BARO_FREE_MS, false, false));
+    }
+
+    #[test]
+    fn a_baro_that_died_on_the_pad_after_being_ok_is_refused_and_a_dead_one_at_power_up_too() {
+        let mut check = BaroCheck::new();
+        for t in 0..5 {
+            assert!(!check.refuses(t * 100, false, true));
+        }
+        for t in 5..100 {
+            assert!(check.refuses(t * 100, false, false));
+        }
+    }
+
+    #[test]
+    fn through_the_real_handshake_a_re_arm_after_the_baro_died_is_allowed_at_4999_ms_and_refused_at_5001_ms() {
+        use crate::handshake::Handshake;
+        for (gap_ms, allowed) in [(4_999u64, true), (5_001, false)] {
+            let mut check = BaroCheck::new();
+            let hs = Handshake::new();
+            let step = |check: &mut BaroCheck, hs: &Handshake, t: u64, healthy: bool| {
+                let r = reasons(9150 + t, State::Ok, State::Ok, check.refuses(9150 + t, hs.armed(), healthy), false, false, false, false);
+                hs.set_permit(r.is_empty());
+            };
+            step(&mut check, &hs, 0, true);
+            assert!(hs.try_arm());
+            step(&mut check, &hs, 10, false);
+            assert!(hs.armed());
+            step(&mut check, &hs, 20, false);
+            hs.disarm();
+            step(&mut check, &hs, 30, false);
+            step(&mut check, &hs, 30 + gap_ms, false);
+            assert_eq!(hs.try_arm(), allowed, "gap {gap_ms}");
+        }
     }
 
     #[test]
     fn the_sd_reason_alone_is_exactly_sd_and_the_sd_flag_false_changes_nothing() {
-        let r = reasons(9150, State::Ok, State::Ok, true, false, false, false);
+        let r = reasons(9150, State::Ok, State::Ok, false, true, false, false, false);
         assert_eq!(r, Reasons::SD);
         assert_eq!(r.refusal(), "Arming refused: SD not OK");
-        assert!(reasons(9150, State::Ok, State::Ok, false, false, false, false).is_empty());
+        assert!(reasons(9150, State::Ok, State::Ok, false, false, false, false, false).is_empty());
     }
 
     const ALL: [State; 6] = [
@@ -226,7 +362,7 @@ mod tests {
     fn the_sd_latch_through_the_real_handshake_refuses_until_the_card_was_ok_once_and_never_again() {
         use crate::handshake::Handshake;
         let step = |check: &mut SdCheck, hs: &Handshake, sd: State| {
-            let r = reasons(9150, State::Ok, State::Ok, check.refuses(true, sd), false, false, false);
+            let r = reasons(9150, State::Ok, State::Ok, false, check.refuses(true, sd), false, false, false);
             hs.set_permit(r.is_empty());
         };
         for len in 0..=4 {

@@ -56,13 +56,14 @@ pub fn wake_saver() {
 
 static PREARM: AtomicU8 = AtomicU8::new(fw_core::arming::Reasons::BOOTING.bits());
 
-pub fn permit(now_ms: u64, imu1: fw_core::health::State, esc: fw_core::health::State, sd: bool) {
+pub fn permit(now_ms: u64, imu1: fw_core::health::State, esc: fw_core::health::State, baro: bool, sd: bool) {
     BOOK.lock(|b| {
         let book_busy = b.borrow_mut().busy(now_ms);
         let reasons = fw_core::arming::reasons(
             now_ms,
             imu1,
             esc,
+            baro,
             sd,
             crate::calibration::calibrating(),
             book_busy,

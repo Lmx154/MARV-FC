@@ -173,6 +173,8 @@ const ESTIMATOR_STATUS_ID: u32 = 230;
 const NAV_INTERVAL_US: i32 = 100_000;
 const GPS_STALE_US: u64 = 3_000_000;
 const STALE_US: u64 = 1_000_000;
+const _: () = assert!(STALE_US == fw_core::arming::BARO_STALE_US);
+const _: () = assert!(fw_core::arming::BARO_FREE_MS * 1_000 >= fw_flight::gate::RESTART_WINDOW_US);
 const TEXT_UP: &str = concat!("MARV V2 fw ", env!("CARGO_PKG_VERSION"), ": flight core up");
 
 #[cfg_attr(
@@ -965,6 +967,15 @@ async fn supervisor() -> ! {
     tagged(&watchdog::RUNNING0, task::SUPERVISOR, supervise()).await
 }
 
+fn baro_healthy(now_us: u64) -> bool {
+    let row = BARO.row();
+    let newest = BARO.latest.try_get().and_then(|sample| match sample.reading {
+        Reading::Baro(BaroReading { pressure_pa, .. }) => Some((sample.t_us, pressure_pa)),
+        _ => None,
+    });
+    fw_core::arming::baro_healthy(row.state, row.stuck, newest, now_us)
+}
+
 async fn supervise() -> ! {
     let mut ticker = Ticker::every(Duration::from_millis(10));
     let mut tick: u32 = 0;
@@ -980,6 +991,7 @@ async fn supervise() -> ! {
     let (mut stalls_begun, mut stalls_ended) = (0, 0);
     let sd_required = store::log_arm_check();
     let mut sd_check = fw_core::arming::SdCheck::new();
+    let mut baro_check = fw_core::arming::BaroCheck::new();
     loop {
         ticker.next().await;
         let now = Instant::now();
@@ -990,6 +1002,7 @@ async fn supervise() -> ! {
             now.as_millis(),
             IMU1.row().state,
             esc::row().state,
+            baro_check.refuses(now.as_millis(), settings::HANDSHAKE.armed(), baro_healthy(now.as_micros())),
             sd_check.refuses(sd_required, device::SD.row().state),
         );
         esc::report();
