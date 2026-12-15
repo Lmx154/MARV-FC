@@ -159,6 +159,7 @@ pub struct RcSample {
     pub switch6: Switch3,
     pub source: RcSource,
     pub mission: bool,
+    pub excite: bool,
     pub t_us: u64,
 }
 

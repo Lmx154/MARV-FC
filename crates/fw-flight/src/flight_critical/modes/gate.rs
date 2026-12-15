@@ -349,6 +349,7 @@ mod tests {
             switch6: Switch3::Low,
             source: fw_core::rc::RcSource::Crsf,
             mission: false,
+            excite: false,
             t_us,
         }
     }
@@ -1040,6 +1041,7 @@ mod tests {
                 switch6: [Switch3::Low, Switch3::Middle, Switch3::High][(rng.next() % 3) as usize],
                 source: if rng.chance(500) { RcSource::Receiver } else { RcSource::Crsf },
                 mission: if i.crsf.is_some_and(|c| c.mission) { !rng.chance(20) } else { rng.chance(100) },
+                excite: false,
                 t_us: t,
             });
             let levels = if rng.chance(2) { None } else { LEVELS };

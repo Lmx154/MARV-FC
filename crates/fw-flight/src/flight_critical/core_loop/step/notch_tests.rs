@@ -28,6 +28,7 @@ fn armed_step(
         switch6: Switch3::Low,
         source: fw_core::rc::RcSource::Crsf,
         mission: false,
+        excite: false,
         t_us: t,
     };
     let mut inputs = input(t, Some(rc));

@@ -71,6 +71,7 @@ impl Rig {
                 switch6,
                 source: self.source,
                 mission,
+                excite: false,
                 t_us,
             }),
             erpm: [None; LINES],

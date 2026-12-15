@@ -1076,6 +1076,7 @@ mod tests {
                     switch6: Switch3::High,
                     source: RcSource::Receiver,
                     mission: false,
+                    excite: false,
                     t_us: T0,
                 }),
                 last_radio_heartbeat_us: Some(T0),
@@ -1137,6 +1138,7 @@ mod tests {
                 switch6,
                 source,
                 mission,
+                excite: false,
                 t_us: t,
             });
             self.at(t)
@@ -2941,6 +2943,7 @@ mod tests {
                 switch6,
                 source: if receiver { RcSource::Receiver } else { RcSource::Crsf },
                 mission: receiver && if i.crsf.is_some_and(|c| c.mission) { !rng.chance(20) } else { rng.chance(100) },
+                excite: false,
                 t_us: now,
             });
         }

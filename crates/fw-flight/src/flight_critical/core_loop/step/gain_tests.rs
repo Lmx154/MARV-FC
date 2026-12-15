@@ -54,6 +54,7 @@ fn script(mut hook: impl FnMut(usize, &mut TestFlight)) -> Vec<Record> {
             switch6: Switch3::Low,
             source: fw_core::rc::RcSource::Crsf,
             mission: false,
+            excite: false,
             t_us: t,
         };
         let o = f.step(&input(t, Some(rc)));

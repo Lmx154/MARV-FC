@@ -31,6 +31,7 @@ fn rc(t: u64, arm: bool, throttle: f32) -> RcSample {
         switch6: Switch3::High,
         source: fw_core::rc::RcSource::Receiver,
         mission: false,
+        excite: false,
         t_us: t,
     }
 }
@@ -169,6 +170,7 @@ fn n_no_command_in_any_state_disarms_or_stops_the_motors() {
                 switch6: Switch3::High,
                 source: fw_core::rc::RcSource::Receiver,
                 mission,
+                excite: false,
                 t_us: t,
             });
             f.set_last_radio_heartbeat_us(Some(t));

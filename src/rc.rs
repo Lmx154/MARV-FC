@@ -84,6 +84,7 @@ pub static FLIGHT_RC: TripleBuffer<RcSample> = TripleBuffer::new(RcSample {
     switch6: fw_core::rc::Switch3::Low,
     source: RcSource::Crsf,
     mission: false,
+    excite: false,
     t_us: 0,
 });
 
@@ -347,6 +348,7 @@ impl Hooks for RcHooks {
                 switch6: mode_switch(ch[5], &map.channels[5]),
                 source,
                 mission: arm_switch(ch[7]),
+                excite: arm_switch(ch[6]),
                 t_us,
             });
         }

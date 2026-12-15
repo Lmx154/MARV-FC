@@ -60,6 +60,7 @@ impl Rig {
             switch6: self.switch6,
             source: self.source,
             mission: self.mission,
+            excite: false,
             t_us: t,
         });
         let mut i = input(t, rc);

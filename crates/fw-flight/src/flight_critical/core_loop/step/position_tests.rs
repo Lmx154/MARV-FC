@@ -44,6 +44,7 @@ fn step_sticks(
             switch6,
             source: fw_core::rc::RcSource::Crsf,
             mission: false,
+            excite: false,
             t_us,
         }),
     ))

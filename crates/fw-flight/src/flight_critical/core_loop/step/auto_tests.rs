@@ -94,7 +94,7 @@ impl Run {
         self.t += DT_US;
         let t = self.t;
         self.f.set_last_radio_heartbeat_us(Some(t));
-        let report = RcSample { sticks: Sticks { roll_norm: 0.0, pitch_norm: 0.0, throttle_norm: throttle, yaw_norm: 0.0 }, arm, switch6: Switch3::High, source: self.source, mission: false, t_us: t };
+        let report = RcSample { sticks: Sticks { roll_norm: 0.0, pitch_norm: 0.0, throttle_norm: throttle, yaw_norm: 0.0 }, arm, switch6: Switch3::High, source: self.source, mission: false, excite: false, t_us: t };
         self.f.step(&input(t, Some(report)))
     }
 
@@ -110,6 +110,7 @@ impl Run {
             switch6: Switch3::High,
             source: self.source,
             mission: true,
+            excite: false,
             t_us: t,
         });
         self.confirm = false;
@@ -735,7 +736,7 @@ fn rd_fresh_sticks_in_return_take_over_and_the_lock_hands_over() {
     assert_eq!(r.state(), State::Return);
     r.t += DT_US;
     let t = r.t;
-    let report = RcSample { sticks: Sticks { roll_norm: 0.0, pitch_norm: 0.0, throttle_norm: 0.5, yaw_norm: 0.0 }, arm: true, switch6: Switch3::Middle, source: r.source, mission: false, t_us: t };
+    let report = RcSample { sticks: Sticks { roll_norm: 0.0, pitch_norm: 0.0, throttle_norm: 0.5, yaw_norm: 0.0 }, arm: true, switch6: Switch3::Middle, source: r.source, mission: false, excite: false, t_us: t };
     assert!(r.f.step(&input(t, Some(report))).armed);
     assert_eq!((r.state(), r.f.legs.phase()), (State::Takeover, LegPhase::Idle));
     assert!(r.rc(true, 0.5).armed);
@@ -994,7 +995,7 @@ fn n19_the_first_report_after_a_stick_loss_in_auto_is_its_own_column() {
         r.t += DT_US;
         let t = r.t;
         r.f.set_last_radio_heartbeat_us(Some(t));
-        let report = RcSample { sticks: Sticks { roll_norm: 0.0, pitch_norm: 0.0, throttle_norm: 0.5, yaw_norm: 0.0 }, arm: true, switch6: Switch3::High, source: r.source, mission, t_us: t };
+        let report = RcSample { sticks: Sticks { roll_norm: 0.0, pitch_norm: 0.0, throttle_norm: 0.5, yaw_norm: 0.0 }, arm: true, switch6: Switch3::High, source: r.source, mission, excite: false, t_us: t };
         assert!(r.f.step(&input(t, Some(report))).armed);
         if mission {
             assert_eq!((r.state(), r.f.leg_active()), (State::Auto, wp));

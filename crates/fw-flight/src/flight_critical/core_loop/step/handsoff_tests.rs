@@ -115,6 +115,7 @@ fn walk_with(seed: u64, steps: usize, source: fw_core::rc::RcSource, setup: impl
             switch6,
             source,
             mission: false,
+            excite: false,
             t_us: t,
         });
         let air = f.airborne;
@@ -280,6 +281,7 @@ impl Fly {
                 switch6,
                 source: self.source,
                 mission,
+                excite: false,
                 t_us: t,
             }),
         ))
@@ -1333,6 +1335,7 @@ fn td_counts_in_every_state_and_clears_the_latch_only_in_the_descent() {
                 switch6: if name == "takeover" { Switch3::Low } else { Switch3::High },
                 source: fly.source,
                 mission: false,
+                excite: false,
                 t_us: fly.t,
             }));
             i.sensors.imu1.reading.accel_mps2 = AT_REST;
@@ -1356,7 +1359,7 @@ fn td_counts_in_every_state_and_clears_the_latch_only_in_the_descent() {
         n.velocity_mps[2] = if n.position_m[2] < 0.0 { LAND_SPEED_MPS } else { 0.0 };
         fly.cell.set(n);
         fly.t += DT_US;
-        let mut i = input(fly.t, Some(RcSample { sticks: Sticks { roll_norm: 1.0, pitch_norm: 1.0, throttle_norm: 1.0, yaw_norm: 1.0 }, arm: true, switch6: Switch3::Low, source: fly.source, mission: false, t_us: fly.t }));
+        let mut i = input(fly.t, Some(RcSample { sticks: Sticks { roll_norm: 1.0, pitch_norm: 1.0, throttle_norm: 1.0, yaw_norm: 1.0 }, arm: true, switch6: Switch3::Low, source: fly.source, mission: false, excite: false, t_us: fly.t }));
         i.sensors.imu1.reading.accel_mps2 = AT_REST;
         let o = fly.f.step(&i);
         if !o.armed {
@@ -1562,6 +1565,7 @@ fn wr3_on_the_real_step() {
             switch6: sw_rc,
             source: fw_core::rc::RcSource::Receiver,
             mission: false,
+            excite: false,
             t_us: t,
         });
         if rc.is_some() {
@@ -1869,7 +1873,7 @@ fn chopped(valid: Valid, f: [f32; 3], rates: [f32; 3], chop_steps: u32) -> Fly {
     for _ in 0..chop_steps {
         fly.t += DT_US;
         let t = fly.t;
-        let mut i = input(t, Some(RcSample { sticks: Sticks { roll_norm: 0.0, pitch_norm: 0.0, throttle_norm: 0.0, yaw_norm: 0.0 }, arm: true, switch6: Switch3::Low, source: fw_core::rc::RcSource::Crsf, mission: false, t_us: t }));
+        let mut i = input(t, Some(RcSample { sticks: Sticks { roll_norm: 0.0, pitch_norm: 0.0, throttle_norm: 0.0, yaw_norm: 0.0 }, arm: true, switch6: Switch3::Low, source: fw_core::rc::RcSource::Crsf, mission: false, excite: false, t_us: t }));
         i.sensors.imu1.reading.accel_mps2 = f;
         let o = fly.f.step(&i);
         assert!(o.armed && fly.state() == State::Pilot);
@@ -2184,6 +2188,7 @@ fn ns_walk(seed: u64, steps: usize, source: fw_core::rc::RcSource) -> [u32; 6] {
             switch6,
             source,
             mission,
+            excite: false,
             t_us: t,
         });
         if rc.is_some() {

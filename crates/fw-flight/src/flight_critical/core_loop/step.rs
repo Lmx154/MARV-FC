@@ -1911,6 +1911,7 @@ mod tests {
             switch6: Switch3::Low,
             source: fw_core::rc::RcSource::Crsf,
             mission: false,
+            excite: false,
             t_us,
         };
         let mut t = 2_000;
@@ -2004,6 +2005,7 @@ mod tests {
                     switch6: Switch3::Low,
                     source: fw_core::rc::RcSource::Crsf,
                     mission: false,
+                    excite: false,
                     t_us,
                 });
                 if slow {
@@ -2110,6 +2112,7 @@ mod tests {
             switch6: Switch3::Low,
             source: fw_core::rc::RcSource::Crsf,
             mission: false,
+            excite: false,
             t_us,
         });
         i.sensors.baro = (n % 16 == 3).then_some(BaroSample {
@@ -2660,6 +2663,7 @@ mod tests {
                 switch6: Switch3::Low,
                 source: fw_core::rc::RcSource::Crsf,
                 mission: false,
+                excite: false,
                 t_us,
             });
             if Some(k) == tilt_at {
@@ -2749,6 +2753,7 @@ mod tests {
                 switch6: Switch3::Middle,
                 source: fw_core::rc::RcSource::Crsf,
                 mission: false,
+                excite: false,
                 t_us,
             });
             if Some(k) == poison_at {
@@ -2874,6 +2879,7 @@ mod tests {
                 switch6: Switch3::High,
                 source: fw_core::rc::RcSource::Crsf,
                 mission: false,
+                excite: false,
                 t_us,
             });
             let out = flight.step(&FlightInputs { sensors, rc, erpm: [None; LINES] });
