@@ -165,7 +165,9 @@ impl Tuning {
     pub const GUIDANCE_ACC_MPS2: f32 = 3.0;
 }
 
-pub const GAIN_COUNT: usize = 14;
+pub const ATC_GAIN_COUNT: usize = 14;
+
+pub const GAIN_COUNT: usize = 21;
 
 pub const GAIN_NAMES: [&str; GAIN_COUNT] = [
     "ATC_ANG_RP_P",
@@ -182,6 +184,13 @@ pub const GAIN_NAMES: [&str; GAIN_COUNT] = [
     "ATC_RAT_PIT_IMAX",
     "ATC_RAT_YAW_IMAX",
     "ATC_RAT_FLTD",
+    "PSC_POSZ_P",
+    "PSC_VELZ_P",
+    "PSC_VELZ_I",
+    "PSC_VELZ_IMAX",
+    "PSC_POSXY_P",
+    "PSC_VELXY_P",
+    "PSC_VELXY_I",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -205,6 +214,13 @@ impl Gains {
         0.0830,
         0.0118,
         6.66,
+        0.333,
+        1.33,
+        0.666,
+        6.02,
+        0.316,
+        0.60,
+        0.133,
     ] };
 
     pub const MAX: Gains = Gains { values_any: [
@@ -222,6 +238,13 @@ impl Gains {
         0.747,
         0.107,
         60.0,
+        3.00,
+        12.0,
+        6.00,
+        29.4,
+        1.80,
+        5.40,
+        1.20,
     ] };
 
     pub const fn of(tuning: &Tuning) -> Gains {
@@ -244,6 +267,13 @@ impl Gains {
             m1,
             m2,
             tuning.atc_rat_fltd_hz,
+            tuning.psc_posz_p_per_s,
+            tuning.psc_velz_p_per_s,
+            tuning.psc_velz_i_per_s2,
+            tuning.psc_velz_imax_mps2,
+            tuning.psc_posxy_p_per_s,
+            tuning.psc_velxy_p_per_s,
+            tuning.psc_velxy_i_per_s2,
         ] }
     }
 
@@ -253,11 +283,25 @@ impl Gains {
             .zip(Self::MIN.values_any.iter().zip(Self::MAX.values_any.iter()))
             .all(|(v, (lo, hi))| (*lo..=*hi).contains(v))
     }
+
+    pub const POS_P_TO_VEL_P_MAX_RATIO: f32 = 0.6;
+
+    pub const VEL_I_TO_VEL_P_MAX_RATIO: f32 = 0.8;
+
+    pub const fn ratios_ok(&self) -> bool {
+        let [.., posz_p, velz_p, velz_i, _, posxy_p, velxy_p, velxy_i] = self.values_any;
+        posz_p <= Self::POS_P_TO_VEL_P_MAX_RATIO * velz_p
+            && velz_i <= Self::VEL_I_TO_VEL_P_MAX_RATIO * velz_p
+            && posxy_p <= Self::POS_P_TO_VEL_P_MAX_RATIO * velxy_p
+            && velxy_i <= Self::VEL_I_TO_VEL_P_MAX_RATIO * velxy_p
+    }
 }
 
 impl Tuning {
     pub fn with_gains(self, gains: Gains) -> Tuning {
-        let Gains { values_any: [rp, yaw, p0, p1, p2, i0, i1, i2, d0, d1, m0, m1, m2, fltd] } = gains;
+        let Gains {
+            values_any: [rp, yaw, p0, p1, p2, i0, i1, i2, d0, d1, m0, m1, m2, fltd, posz_p, velz_p, velz_i, velz_imax, posxy_p, velxy_p, velxy_i],
+        } = gains;
         let [_, _, d2] = self.atc_rat_d_nm_per_rads2;
         Tuning {
             atc_ang_rp_p_per_s: rp,
@@ -267,13 +311,21 @@ impl Tuning {
             atc_rat_d_nm_per_rads2: [d0, d1, d2],
             atc_rat_imax_nm: [m0, m1, m2],
             atc_rat_fltd_hz: fltd,
+            psc_posz_p_per_s: posz_p,
+            psc_velz_p_per_s: velz_p,
+            psc_velz_i_per_s2: velz_i,
+            psc_velz_imax_mps2: velz_imax,
+            psc_posxy_p_per_s: posxy_p,
+            psc_velxy_p_per_s: velxy_p,
+            psc_velxy_i_per_s2: velxy_i,
             ..self
         }
     }
 }
 
-const fn bounds_are_thirds_and_triples(default: &[f32], lower: &[f32], upper: &[f32], first: bool) -> bool {
+const fn bounds_are_thirds_and_triples(default: &[f32], lower: &[f32], upper: &[f32], first: bool, count: usize) -> bool {
     match (default, lower, upper) {
+        _ if count == 0 => true,
         ([d, d_rest @ ..], [lo, lo_rest @ ..], [hi, hi_rest @ ..]) => {
             let lower_ok = *lo <= *d / 3.0 * 1.000_001 && *lo >= *d / 3.0 * 0.99;
             let upper_ok = if first {
@@ -281,16 +333,33 @@ const fn bounds_are_thirds_and_triples(default: &[f32], lower: &[f32], upper: &[
             } else {
                 *hi >= *d * 3.0 * 0.999_999 && *hi <= *d * 3.0 * 1.01
             };
-            lower_ok && upper_ok && bounds_are_thirds_and_triples(d_rest, lo_rest, hi_rest, false)
+            lower_ok && upper_ok && bounds_are_thirds_and_triples(d_rest, lo_rest, hi_rest, false, count - 1)
         }
         _ => true,
     }
 }
 
 const _: () = assert!(
-    bounds_are_thirds_and_triples(&Gains::of(&Tuning::DEFAULT).values_any, &Gains::MIN.values_any, &Gains::MAX.values_any, true),
+    bounds_are_thirds_and_triples(&Gains::of(&Tuning::DEFAULT).values_any, &Gains::MIN.values_any, &Gains::MAX.values_any, true, ATC_GAIN_COUNT),
     "a gain's bounds are default / 3 and default x 3 rounded outward to 3 significant figures (ATC_ANG_RP_P's upper below)"
 );
+
+const fn outer_bounds_enclose_the_defaults(default: &[f32], lower: &[f32], upper: &[f32], skip: usize) -> bool {
+    match (default, lower, upper) {
+        ([_, d_rest @ ..], [_, lo_rest @ ..], [_, hi_rest @ ..]) if skip > 0 => outer_bounds_enclose_the_defaults(d_rest, lo_rest, hi_rest, skip - 1),
+        ([d, d_rest @ ..], [lo, lo_rest @ ..], [hi, hi_rest @ ..]) => {
+            *lo > 0.0 && *lo < *d && *d < *hi && *hi < f32::INFINITY && outer_bounds_enclose_the_defaults(d_rest, lo_rest, hi_rest, 0)
+        }
+        _ => true,
+    }
+}
+
+const _: () = assert!(
+    outer_bounds_enclose_the_defaults(&Gains::of(&Tuning::DEFAULT).values_any, &Gains::MIN.values_any, &Gains::MAX.values_any, ATC_GAIN_COUNT),
+    "each position, velocity and altitude gain has a positive finite lower bound below its default and an upper bound above it"
+);
+
+const _: () = assert!(Gains::of(&Tuning::DEFAULT).ratios_ok(), "the default gains satisfy the ratio rule");
 
 const _: () = {
     let [p0, p1, p2] = Tuning::DEFAULT.atc_rat_p_nm_per_rads;
@@ -338,6 +407,13 @@ mod tests {
             t.atc_rat_imax_nm[1],
             t.atc_rat_imax_nm[2],
             t.atc_rat_fltd_hz,
+            t.psc_posz_p_per_s,
+            t.psc_velz_p_per_s,
+            t.psc_velz_i_per_s2,
+            t.psc_velz_imax_mps2,
+            t.psc_posxy_p_per_s,
+            t.psc_velxy_p_per_s,
+            t.psc_velxy_i_per_s2,
         ]
     }
 
@@ -357,6 +433,13 @@ mod tests {
             "ATC_RAT_PIT_IMAX" => t.atc_rat_imax_nm[1] = v,
             "ATC_RAT_YAW_IMAX" => t.atc_rat_imax_nm[2] = v,
             "ATC_RAT_FLTD" => t.atc_rat_fltd_hz = v,
+            "PSC_POSZ_P" => t.psc_posz_p_per_s = v,
+            "PSC_VELZ_P" => t.psc_velz_p_per_s = v,
+            "PSC_VELZ_I" => t.psc_velz_i_per_s2 = v,
+            "PSC_VELZ_IMAX" => t.psc_velz_imax_mps2 = v,
+            "PSC_POSXY_P" => t.psc_posxy_p_per_s = v,
+            "PSC_VELXY_P" => t.psc_velxy_p_per_s = v,
+            "PSC_VELXY_I" => t.psc_velxy_i_per_s2 = v,
             other => panic!("{other}"),
         }
         t
@@ -364,12 +447,17 @@ mod tests {
 
     #[test]
     fn the_names_are_the_table_and_distinct() {
-        assert_eq!(GAIN_NAMES.len(), 14);
+        assert_eq!(GAIN_NAMES.len(), 21);
+        assert_eq!(ATC_GAIN_COUNT, 14);
         for (i, a) in GAIN_NAMES.iter().enumerate() {
             assert!(GAIN_NAMES[..i].iter().all(|b| a != b), "{a}");
         }
         assert_eq!(GAIN_NAMES[0], "ATC_ANG_RP_P");
         assert_eq!(GAIN_NAMES[13], "ATC_RAT_FLTD");
+        assert_eq!(
+            GAIN_NAMES[14..],
+            ["PSC_POSZ_P", "PSC_VELZ_P", "PSC_VELZ_I", "PSC_VELZ_IMAX", "PSC_POSXY_P", "PSC_VELXY_P", "PSC_VELXY_I"]
+        );
     }
 
     #[test]
@@ -429,6 +517,64 @@ mod tests {
                 assert_eq!(g.in_range(), ok, "{name} = {v}");
             }
         }
+    }
+
+    #[test]
+    fn the_outer_loop_bounds_are_the_approved_table() {
+        assert_eq!(Gains::MIN.values_any[14..], [0.333, 1.33, 0.666, 6.02, 0.316, 0.60, 0.133]);
+        assert_eq!(Gains::MAX.values_any[14..], [3.00, 12.0, 6.00, 29.4, 1.80, 5.40, 1.20]);
+        assert_eq!(Gains::of(&Tuning::DEFAULT).values_any[14..], [1.0, 4.0, 2.0, GRAVITY_MPS2, 0.95, 1.8, 0.4]);
+    }
+
+    fn next_up(v: f32) -> f32 {
+        f32::from_bits(v.to_bits() + 1)
+    }
+
+    fn next_down(v: f32) -> f32 {
+        f32::from_bits(v.to_bits() - 1)
+    }
+
+    #[test]
+    fn the_ratio_rule_holds_at_the_limit_and_fails_just_outside_each() {
+        let d = Gains::of(&Tuning::DEFAULT);
+        assert!(d.ratios_ok());
+        assert!(Gains::MIN.ratios_ok() && Gains::MAX.ratios_ok());
+        assert_eq!((Gains::POS_P_TO_VEL_P_MAX_RATIO, Gains::VEL_I_TO_VEL_P_MAX_RATIO), (0.6, 0.8));
+        let [pos_z, vel_z, i_z, pos_xy, vel_xy, i_xy] = [14, 15, 16, 18, 19, 20];
+        for (dep, parent, ratio) in [
+            (pos_z, vel_z, Gains::POS_P_TO_VEL_P_MAX_RATIO),
+            (i_z, vel_z, Gains::VEL_I_TO_VEL_P_MAX_RATIO),
+            (pos_xy, vel_xy, Gains::POS_P_TO_VEL_P_MAX_RATIO),
+            (i_xy, vel_xy, Gains::VEL_I_TO_VEL_P_MAX_RATIO),
+        ] {
+            let limit = ratio * d.values_any[parent];
+            for (v, ok) in [
+                (next_down(limit), true),
+                (limit, true),
+                (next_up(limit), false),
+                (limit * 1.01, false),
+                (f32::NAN, false),
+                (f32::INFINITY, false),
+            ] {
+                let mut g = d;
+                g.values_any[dep] = v;
+                assert_eq!(g.ratios_ok(), ok, "{} = {v}", GAIN_NAMES[dep]);
+            }
+            let mut g = d;
+            g.values_any[parent] = f32::NAN;
+            assert!(!g.ratios_ok(), "{} NaN", GAIN_NAMES[parent]);
+            let mut g = d;
+            g.values_any[dep] = limit * 1.5;
+            g.values_any[parent] = d.values_any[parent] * 1.6;
+            assert!(g.ratios_ok(), "a larger parent admits a larger {}", GAIN_NAMES[dep]);
+        }
+    }
+
+    #[test]
+    fn in_range_does_not_include_the_ratio_rule() {
+        let mut g = Gains::of(&Tuning::DEFAULT);
+        g.values_any[14] = Gains::MAX.values_any[14];
+        assert!(g.in_range() && !g.ratios_ok());
     }
 
     #[test]

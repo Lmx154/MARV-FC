@@ -456,7 +456,16 @@ impl Controller for CascadedPid {
     }
 
     fn set_gains(&mut self, gains: &Gains) {
-        let Gains { values_any: [rp, yaw, p0, p1, p2, i0, i1, i2, d0, d1, m0, m1, m2, fltd] } = *gains;
+        let Gains {
+            values_any: [rp, yaw, p0, p1, p2, i0, i1, i2, d0, d1, m0, m1, m2, fltd, posz_p, velz_p, velz_i, velz_imax, posxy_p, velxy_p, velxy_i],
+        } = *gains;
+        self.posz_p_per_s = posz_p;
+        self.velz_p_per_s = velz_p;
+        self.velz_i_per_s2 = velz_i;
+        self.velz_imax_mps2 = velz_imax;
+        self.posxy_p_per_s = posxy_p;
+        self.velxy_p_per_s = velxy_p;
+        self.velxy_i_per_s2 = velxy_i;
         self.k_rp_per_s = rp;
         self.k_y_per_s = yaw;
         self.fltd_hz = fltd;
