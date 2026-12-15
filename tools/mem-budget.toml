@@ -70,7 +70,7 @@ max = 205234   # 203186 + 2048 (A1; 196892 + 1984 before)
 
 [class.code_core0]
 # code in .ram_text that only core 0 runs: sram-keep.x (1 896 B) and the linker's thunks
-max = 2796   # 2540 + 256 (A1: the hover_values lock in sram-keep.x; 1936 at I2, 2098 at I1, 19342 under the globs)
+max = 2882   # 2626 + 256 (D2, 2026-12-14, 8161899: the stated allowance restored, default); 2540 + 256 (A1: the hover_values lock in sram-keep.x; 1936 at I2, 2098 at I1, 19342 under the globs)
 
 [class.ram_text_gaps]
 # alignment bytes between the functions of .ram_text
