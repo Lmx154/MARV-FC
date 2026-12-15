@@ -22,6 +22,8 @@ use fw_core::xcore::Kick;
 #[path = "flight_critical/control/alloc.rs"]
 pub mod alloc;
 pub mod esc;
+#[path = "flight_critical/core_loop/excite.rs"]
+pub mod excite;
 #[path = "flight_critical/modes/gate.rs"]
 pub mod gate;
 #[path = "flight_critical/control/gnc.rs"]

@@ -14,6 +14,7 @@ use fw_core::xcore::{
 };
 use fw_flight::alloc::CardAllocator;
 use fw_flight::esc::log_fields;
+use fw_flight::excite::{self, Settings as ExcSettings};
 #[cfg(not(any(feature = "est-mahony", feature = "est-eskf1", feature = "est-eskf2", feature = "est-ekf1", feature = "est-ekf2", feature = "est-ukf2", feature = "est-mahony-baro")))]
 use fw_flight::eskf::{Biases, Eskf, EskfError, NominalState, RING};
 #[cfg(any(feature = "est-eskf1", feature = "est-eskf2"))]
@@ -1127,6 +1128,89 @@ pub fn push_gains(why: &str) {
     );
 }
 
+pub static FLIGHT_EXC: TripleBuffer<ExcSettings> = TripleBuffer::new(ExcSettings::OFF);
+
+pub static EXC_EVENT: [AtomicU32; 3] = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
+
+static EXC_WRITER: Mutex<CriticalSectionRawMutex, RefCell<Option<TripleWriter<'static, ExcSettings>>>> =
+    Mutex::new(RefCell::new(None));
+
+pub fn init_exc() {
+    let Some(writer) = FLIGHT_EXC.take_writer() else {
+        defmt::panic!("[FAIL] EXC_* writer taken twice");
+    };
+    EXC_WRITER.lock(|w| *w.borrow_mut() = Some(writer));
+    push_exc("boot");
+}
+
+pub fn push_exc(why: &str) {
+    let off = ExcSettings::OFF;
+    let value = crate::store::with(|p| {
+        let small = |name, default: u8| match p.get_named(name) {
+            Some(mavlink_device::ParamValue::I32(v)) => u8::try_from(v).unwrap_or(u8::MAX),
+            _ => default,
+        };
+        ExcSettings {
+            axis: small(fw_settings::flight::EXC_AXIS, off.axis),
+            wave: small(fw_settings::flight::EXC_WAVE, off.wave),
+            scale_frac: match p.get_named(fw_settings::flight::EXC_SCALE) {
+                Some(mavlink_device::ParamValue::F32(x)) => x,
+                _ => off.scale_frac,
+            },
+        }
+    })
+    .unwrap_or(off);
+    EXC_WRITER.lock(|w| {
+        if let Some(writer) = w.borrow_mut().as_mut() {
+            writer.write(value);
+        }
+    });
+    defmt::info!(
+        "[INFO] EXC_AXIS {=u8} EXC_WAVE {=u8} EXC_SCALE {=f32} pushed to the flight core ({=str}); in range {=bool}; they take effect at the next arming",
+        value.axis,
+        value.wave,
+        value.scale_frac,
+        why,
+        value.in_range()
+    );
+}
+
+fn exc_event(i: usize, a: u8, b: u8, c: u8) {
+    if let Some(cell) = EXC_EVENT.get(i) {
+        let count = (cell.load(Ordering::Relaxed) >> 24).wrapping_add(1);
+        cell.store(count << 24 | u32::from(a) << 16 | u32::from(b) << 8 | u32::from(c), Ordering::Release);
+    }
+}
+
+pub fn exc_texts(seen: &mut [u32; 3]) {
+    use mavlink_device::dialect::MavSeverity;
+    for (i, (cell, last)) in EXC_EVENT.iter().zip(seen.iter_mut()).enumerate() {
+        let word = cell.load(Ordering::Acquire);
+        if word == *last {
+            continue;
+        }
+        *last = word;
+        let [_, a, b, c] = word.to_be_bytes();
+        let (text, severity) = if i == 0 {
+            let s = ExcSettings { axis: a, wave: b, scale_frac: f32::from(c) / 100.0 };
+            (excite::arming_text(s), MavSeverity::MAV_SEVERITY_NOTICE)
+        } else if b <= excite::ST_COMPLETED {
+            (excite::text(a, b), MavSeverity::MAV_SEVERITY_INFO)
+        } else {
+            (excite::text(a, b), MavSeverity::MAV_SEVERITY_WARNING)
+        };
+        if i == 1 {
+            crate::led::event(true);
+        } else if b >= excite::ST_REFUSED_OFF {
+            crate::led::event(false);
+        }
+        let n = text.iter().position(|&c| c == 0).unwrap_or(text.len());
+        if let Ok(line) = core::str::from_utf8(text.get(..n).unwrap_or_default()) {
+            crate::text(severity, line);
+        }
+    }
+}
+
 pub type GdnSet = GdnTargets;
 
 const GDN_OFF: GdnSet = GdnTargets {
@@ -1394,6 +1478,8 @@ pub struct Stepper {
     gdn: TripleReader<'static, GdnSet>,
     gains: TripleReader<'static, Gains>,
     hover: TripleReader<'static, HoverSettings>,
+    exc: TripleReader<'static, ExcSettings>,
+    exc_running: bool,
     hover_adopted: SeqlockWriter<'static, Option<(u32, Adoption)>>,
     hover_count: u32,
     station: crate::station::Core1,
@@ -1475,6 +1561,8 @@ impl Stepper {
             gdn: FLIGHT_GDN.take_reader()?,
             gains: FLIGHT_GAINS.take_reader()?,
             hover: FLIGHT_HOVER.take_reader()?,
+            exc: FLIGHT_EXC.take_reader()?,
+            exc_running: false,
             hover_adopted: HOVER_ADOPTED.take_writer()?,
             hover_count: 0,
             station: crate::station::Core1::new()?,
@@ -1773,6 +1861,10 @@ impl SampleSink for Stepper {
         if hover_fresh {
             self.flight.set_hover_settings(hover);
         }
+        let (exc, exc_fresh) = self.exc.read();
+        if exc_fresh {
+            self.flight.set_excitation(exc);
+        }
         let esc = crate::esc::ESC.try_read(1);
         let erpm = esc.map_or([None; LINES], |s| s.lines.map(|l| l.erpm));
         let command = crate::station::before_step(&mut self.station, &mut self.flight);
@@ -1915,6 +2007,7 @@ impl SampleSink for Stepper {
             });
         }
         self.log_hover(&out);
+        self.log_exc(&out);
         self.log_nav(&out);
         self.was_armed = out.armed;
         self.refusals(&out);
@@ -1949,6 +2042,23 @@ impl Stepper {
             };
             self.log.push_with(dflog::HADP.length.into(), |b| dflog::encode_hadp(b, out.t_us, &f));
             self.push_msg(out.t_us, &fw_flight::hover_ref::adopt_msg(a.new_n, a.new_level));
+        }
+    }
+
+    fn log_exc(&mut self, out: &StepOut) {
+        if out.armed && !self.was_armed {
+            let s = self.flight.excitation_in_force();
+            if s.axis != excite::AXIS_OFF {
+                exc_event(0, s.axis, s.wave, (s.scale_frac * 100.0 + 0.5) as u8);
+            }
+        }
+        if let Some(l) = self.flight.excitation_log() {
+            self.log.push_with(dflog::EXC.length.into(), |b| dflog::encode_exc(b, out.t_us, l.ax, l.st, l.val_any));
+            let running = l.st == excite::ST_RUNNING;
+            if running != self.exc_running || !running {
+                exc_event(if running { 1 } else { 2 }, l.ax, l.st, 0);
+            }
+            self.exc_running = running;
         }
     }
 

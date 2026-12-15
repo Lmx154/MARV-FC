@@ -3,6 +3,7 @@ use crate::alloc::CardAllocator;
 use crate::gate::{ArmNote, FallNote, Gate, MotorCommand};
 use crate::hands_off::{self, Demand, HandsOff, LandLaw, MissionFacts, State, Tier};
 use crate::eskf::ned_from_geo_m;
+use crate::excite::{self, Excite};
 use crate::guidance::{self, LegGuidance, LegPhase};
 use crate::gnc::{
     Allocation, Allocator, Controller, Estimator, GeoPoint, Mode, NavState, RateLog, Refused, Saturation,
@@ -440,6 +441,8 @@ pub struct Flight<E: Estimator, C: Controller, A: Allocator> {
     notch: i32,
     gains_pending: Gains,
     gains: Gains,
+    exc_pending: excite::Settings,
+    exc: Excite,
     notch_hold_us: u64,
     hands_off: HandsOff,
     rc_newest: Option<RcSample>,
@@ -570,6 +573,8 @@ impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
             notch: NOTCH_POLES_DEFAULT,
             gains_pending: Gains::of(tuning),
             gains: Gains::of(tuning),
+            exc_pending: excite::Settings::OFF,
+            exc: Excite::new(),
             notch_hold_us: tuning.notch_hold_us,
             hands_off: HandsOff::new(tuning),
             rc_newest: None,
@@ -661,6 +666,22 @@ impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
             self.gains_pending = gains;
         }
         ok
+    }
+
+    pub fn set_excitation(&mut self, settings: excite::Settings) -> bool {
+        let ok = settings.in_range();
+        if ok {
+            self.exc_pending = settings;
+        }
+        ok
+    }
+
+    pub fn excitation_in_force(&self) -> excite::Settings {
+        self.exc.settings()
+    }
+
+    pub fn excitation_log(&self) -> Option<excite::ExcLog> {
+        self.exc.log()
     }
 
     pub fn set_hover_settings(&mut self, settings: hover_ref::Settings) -> bool {
@@ -804,6 +825,7 @@ impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
             self.notch = self.notch_pending;
             self.gains = self.gains_pending;
             self.controller.set_gains(&self.gains);
+            self.exc.latch(self.exc_pending);
             if let Some(s) = self.hover_ref.apply() {
                 let w = s.weight_ref_n();
                 self.weight_ref_n = w;
@@ -1098,7 +1120,27 @@ impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
         } else {
             [0.0; 4]
         };
-        let allocation = demand.ok().map(|d| self.allocator.allocate(&d));
+        let [qw, qx, qy, qz] = nav.attitude_quat;
+        let cos_part = 1.0 - 2.0 * (qx * qx + qy * qy);
+        let sat = self.limited;
+        self.exc.step(&excite::Facts {
+            armed: self.gate.armed(),
+            dt_us,
+            rc,
+            sticks: self.shaper.sticks,
+            airborne: self.airborne && sure_lifted_in,
+            angle: selected == Mode::Angle && mode == Mode::Angle,
+            pilot: ho.state == State::Pilot,
+            level: cos_part > 0.0
+                && libm::fabsf(2.0 * (qw * qx + qy * qz)) < HOVER_TAN_ROLL_MAX * cos_part
+                && libm::fabsf(2.0 * (qw * qy - qx * qz)) < HOVER_SIN_PITCH_MAX,
+            attitude_quat: nav.attitude_quat,
+            nav_ok: nav.valid.tilt && nav.valid.rates,
+            saturated: sat.roll || sat.pitch || sat.yaw || sat.thrust_low || sat.thrust_high,
+            battery_critical,
+            demand_ok: demand.is_ok(),
+        });
+        let allocation = demand.ok().map(|d| self.allocator.allocate(&self.exc.apply(d)));
         if let Some(a) = allocation {
             self.limited = a.saturation;
         }
@@ -2976,3 +3018,7 @@ mod restart_tests;
 #[cfg(test)]
 #[path = "step/ref_tests.rs"]
 mod ref_tests;
+
+#[cfg(test)]
+#[path = "step/exc_tests.rs"]
+mod exc_tests;

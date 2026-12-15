@@ -90,6 +90,7 @@ pub const ID_RCL: u8 = 158;
 pub const ID_HREF: u8 = 161;
 pub const ID_HADP: u8 = 162;
 pub const ID_CLK: u8 = 163;
+pub const ID_EXC: u8 = 164;
 
 pub const FMT: RecordDef = def(ID_FMT, "FMT", "BBnNZ", "Type,Length,Name,Format,Columns");
 pub const PARM: RecordDef = def(ID_PARM, "PARM", "QNff", "TimeUS,Name,Value,Default");
@@ -182,6 +183,8 @@ pub const CLK: RecordDef = def(
     "TimeUS,St,Top,Rate,Res,Tow,Acc,RjW,RjL,RjA,RjT,TpTow,QErr,TpF",
 );
 
+pub const EXC: RecordDef = def(ID_EXC, "EXC", "QBBf", "TimeUS,Ax,St,Val");
+
 pub const NKF1: RecordDef = def(
     ID_NKF1,
     "NKF1",
@@ -204,9 +207,9 @@ pub const SPN: RecordDef = def(
     "TimeUS,PN,PE,PD,VN,VE,VD,Hdg",
 );
 
-pub const TYPES: [RecordDef; 33] = [
+pub const TYPES: [RecordDef; 34] = [
     FMT, PARM, MSG, IMU, BARO, MAG, GPS, BAT, RCIN, DEV, DSF, NAV, SETP, DMD, MOT, ESC, RCS, FDS,
-    GPA, GPV, NKF1, NKF2, NKI, MODE, SPN, PPS, PIDT, NTCH, BFS, RCL, HREF, HADP, CLK,
+    GPA, GPV, NKF1, NKF2, NKI, MODE, SPN, PPS, PIDT, NTCH, BFS, RCL, HREF, HADP, CLK, EXC,
 ];
 
 pub const HEADER_SEQUENCE_LEN: usize = TYPES.len() * FMT.length as usize;
@@ -217,6 +220,12 @@ const _: () = {
     let mut rest = TYPES.as_slice();
     while let [def, tail @ ..] = rest {
         assert!(def.type_id != 156);
+        let mut others = tail;
+        while let [other, more @ ..] = others {
+            assert!(other.type_id != def.type_id, "a record id used twice");
+            assert!(!other.name.eq_ignore_ascii_case(def.name), "a record name used twice");
+            others = more;
+        }
         rest = tail;
     }
 };
@@ -835,6 +844,17 @@ pub fn encode_clk(out: &mut [u8], time_us: u64, c: &Clk) -> usize {
     w.pos
 }
 
+pub fn encode_exc(out: &mut [u8], time_us: u64, ax: u8, st: u8, val_any: f32) -> usize {
+    let Some(mut w) = Writer::start(out, &EXC) else {
+        return 0;
+    };
+    w.u64(time_us);
+    w.u8(ax);
+    w.u8(st);
+    w.f32(val_any);
+    w.pos
+}
+
 pub fn encode_pps(out: &mut [u8], time_us: u64, edge_us: u64, latency_us: i32, pulses: u32, unpaired: u32) -> usize {
     let Some(mut w) = Writer::start(out, &PPS) else {
         return 0;
@@ -1093,6 +1113,8 @@ mod tests {
         out.push((ID_HADP, b[..n].to_vec()));
         let n = encode_clk(&mut b, 1, &Clk { state: 2, ..Clk::default() });
         out.push((ID_CLK, b[..n].to_vec()));
+        let n = encode_exc(&mut b, 1, 1, 1, 0.16);
+        out.push((ID_EXC, b[..n].to_vec()));
         out
     }
 
@@ -1188,12 +1210,12 @@ mod tests {
     }
 
     #[test]
-    fn header_sequence_is_33_fmt_records() {
-        assert_eq!(TYPES.len(), 33);
-        assert_eq!(HEADER_SEQUENCE_LEN, 2937);
-        let mut buf = [0u8; 2947];
-        assert_eq!(write_header(&mut buf), 2937);
-        assert_eq!(write_header(&mut [0u8; 2936]), 0);
+    fn header_sequence_is_34_fmt_records() {
+        assert_eq!(TYPES.len(), 34);
+        assert_eq!(HEADER_SEQUENCE_LEN, 3026);
+        let mut buf = [0u8; 3036];
+        assert_eq!(write_header(&mut buf), 3026);
+        assert_eq!(write_header(&mut [0u8; 3025]), 0);
         for (i, def) in TYPES.iter().enumerate() {
             let rec = &buf[i * 89..(i + 1) * 89];
             assert_eq!(rec[..3], [0xA3, 0x95, 0x80]);
@@ -1243,6 +1265,11 @@ mod tests {
         assert_eq!(ntch[9..25], *b"QfffffffB       ");
         assert_eq!(ntch[25..55], *b"TimeUS,GX,GY,GZ,F0,F1,F2,F3,On");
         assert!(ntch[55..].iter().all(|&c| c == 0));
+        let exc = &buf[33 * 89..34 * 89];
+        assert_eq!(exc[3..9], [0xA4, 17, b'E', b'X', b'C', 0]);
+        assert_eq!(exc[9..25], *b"QBBf\0\0\0\0\0\0\0\0\0\0\0\0");
+        assert_eq!(exc[25..42], *b"TimeUS,Ax,St,Val\0");
+        assert!(exc[42..].iter().all(|&c| c == 0));
     }
 
     #[test]
@@ -1283,9 +1310,26 @@ mod tests {
                 ("RCL", 44),
                 ("HREF", 31),
                 ("HADP", 29),
-                ("CLK", 61)
+                ("CLK", 61),
+                ("EXC", 17)
             ]
         );
+    }
+
+    #[test]
+    fn golden_exc() {
+        let mut b = [0u8; 20];
+        assert_eq!(encode_exc(&mut b, 0x0102_0304_0506_0708, 3, 11, -0.031), 17);
+        let want = cat(&[
+            &[0xA3, 0x95, 164],
+            &[0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01],
+            &[3, 11],
+            &(-0.031f32).to_le_bytes(),
+        ]);
+        assert_eq!(b[..17], *want);
+        assert_eq!(b[17..], [0; 3]);
+        assert_eq!(encode_exc(&mut [0u8; 16], 1, 1, 1, 1.0), 0);
+        assert!(!FLIGHT_TYPES.iter().any(|d| d.type_id == ID_EXC), "not part of the per-step block");
     }
 
     #[test]

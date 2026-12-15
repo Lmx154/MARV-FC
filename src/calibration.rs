@@ -98,6 +98,9 @@ pub fn raise_push(mask: u32) {
         crate::flight::push_gains("parameters changed");
     }
     if mask & 1 != 0 {
+        crate::flight::push_exc("parameters changed");
+    }
+    if mask & 1 != 0 {
         crate::flight::push_hover("parameters changed");
     }
 }
