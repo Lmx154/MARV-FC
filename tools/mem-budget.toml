@@ -86,7 +86,7 @@ max = 48007   # 47751 + 256 (Phase 1 of the tuning loop, 2026-12-15, 1357173, es
 
 [class.data]
 # .data: flash routines, qmi-psram, flight::LOG (16 440 B), the statics with a non-zero start value
-max = 30280   # 30024 + 256 (D2, 2026-12-14, 8161899: the stated allowance restored, est-eskf1 and est-eskf2); 30016 + 8 (SD pre-arm check LOG_ARM_CHECK: est-eskf1 and est-eskf2 measured 30024 B); 30016 = 29824 + 192 (S3: est-eskf1 and est-eskf2 measured 30016 B, default 30008 B; owner approved limit changes 2026-12-10)
+max = 30472   # 30216 + 256 (Phase 1 of the tuning loop, 2026-12-15, 1357173, est-eskf1 and est-eskf2); 30024 + 256 (D2, 2026-12-14, 8161899: the stated allowance restored, est-eskf1 and est-eskf2); 30016 + 8 (SD pre-arm check LOG_ARM_CHECK: est-eskf1 and est-eskf2 measured 30024 B); 30016 = 29824 + 192 (S3: est-eskf1 and est-eskf2 measured 30016 B, default 30008 B; owner approved limit changes 2026-12-10)
 
 [class.bss_pools]
 # the task pools, `<task>::POOL` (99 816 B exactly; the reference ledger's ~97 000 leaves out those under 1 KB)
