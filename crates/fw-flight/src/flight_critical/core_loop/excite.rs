@@ -83,7 +83,8 @@ pub struct Facts<'a> {
     pub attitude_quat: [f32; 4],
     pub nav_ok: bool,
     pub saturated: bool,
-    pub battery_critical: bool,
+    pub battery_known: bool,
+    pub battery_low: bool,
     pub demand_ok: bool,
 }
 
@@ -234,7 +235,7 @@ impl Excite {
             Some(ST_REFUSED_LEVEL)
         } else if f.saturated {
             Some(ST_REFUSED_SATURATED)
-        } else if f.battery_critical {
+        } else if !f.battery_known || f.battery_low {
             Some(ST_REFUSED_BATTERY)
         } else {
             None
@@ -266,7 +267,7 @@ impl Excite {
             Some(ST_TILT)
         } else if f.saturated {
             Some(ST_SATURATED)
-        } else if f.battery_critical {
+        } else if f.battery_low {
             Some(ST_BATTERY)
         } else if !f.demand_ok {
             Some(ST_DEMAND)
@@ -370,7 +371,8 @@ fn reason_word(st: u8) -> &'static [u8] {
         ST_SATURATED | ST_REFUSED_SATURATED => b"motor limit",
         ST_MODE | ST_REFUSED_MODE => b"not Angle mode",
         ST_HANDS_OFF | ST_REFUSED_HANDS_OFF => b"hands-off or RC",
-        ST_BATTERY | ST_REFUSED_BATTERY => b"battery critical",
+        ST_BATTERY => b"battery low",
+        ST_REFUSED_BATTERY => b"battery low or unknown",
         ST_NAV | ST_REFUSED_NAV => b"attitude invalid",
         ST_DEMAND => b"demand refused",
         ST_SWITCH => b"switch off",

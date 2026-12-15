@@ -1137,7 +1137,8 @@ impl<E: Estimator, C: Controller, A: Allocator> Flight<E, C, A> {
             attitude_quat: nav.attitude_quat,
             nav_ok: nav.valid.tilt && nav.valid.rates,
             saturated: sat.roll || sat.pitch || sat.yaw || sat.thrust_low || sat.thrust_high,
-            battery_critical,
+            battery_known: battery_ok,
+            battery_low: self.battery_low || battery_critical,
             demand_ok: demand.is_ok(),
         });
         let allocation = demand.ok().map(|d| self.allocator.allocate(&self.exc.apply(d)));

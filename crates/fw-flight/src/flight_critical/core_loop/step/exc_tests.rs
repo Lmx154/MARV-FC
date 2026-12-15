@@ -27,7 +27,8 @@ fn facts(rc: Option<&RcSample>) -> Facts<'_> {
         attitude_quat: [1.0, 0.0, 0.0, 0.0],
         nav_ok: true,
         saturated: false,
-        battery_critical: false,
+        battery_known: true,
+        battery_low: false,
         demand_ok: true,
     }
 }
@@ -131,7 +132,7 @@ fn each_refusal_at_the_edge_and_in_the_delay_with_its_code_and_no_injection() {
     };
     let sticks = |r: f32, p: f32| Sticks { roll_norm: r, pitch_norm: p, ..CENTRE };
     let base = facts(None);
-    let cases: [(u8, Facts<'_>, Facts<'_>); 8] = [
+    let cases: [(u8, Facts<'_>, Facts<'_>); 9] = [
         (ST_REFUSED_AIRBORNE, Facts { airborne: false, ..base }, base),
         (ST_REFUSED_MODE, Facts { angle: false, ..base }, base),
         (ST_REFUSED_HANDS_OFF, Facts { pilot: false, ..base }, base),
@@ -139,7 +140,8 @@ fn each_refusal_at_the_edge_and_in_the_delay_with_its_code_and_no_injection() {
         (ST_REFUSED_LEVEL, Facts { level: false, ..base }, Facts { attitude_quat: tilt(9.9), ..base }),
         (ST_REFUSED_NAV, Facts { nav_ok: false, ..base }, base),
         (ST_REFUSED_SATURATED, Facts { saturated: true, ..base }, base),
-        (ST_REFUSED_BATTERY, Facts { battery_critical: true, ..base }, base),
+        (ST_REFUSED_BATTERY, Facts { battery_low: true, ..base }, base),
+        (ST_REFUSED_BATTERY, Facts { battery_known: false, ..base }, base),
     ];
     for (st, bad, good) in cases {
         let mut e = on(AXIS_ROLL, WAVE_DOUBLET, 1.0);
@@ -192,7 +194,7 @@ fn each_abort_just_inside_and_outside_its_threshold() {
         (ST_SATURATED, Facts { saturated: true, ..base }, base),
         (ST_MODE, Facts { angle: false, ..base }, base),
         (ST_HANDS_OFF, Facts { pilot: false, ..base }, base),
-        (ST_BATTERY, Facts { battery_critical: true, ..base }, base),
+        (ST_BATTERY, Facts { battery_low: true, ..base }, base),
         (ST_NAV, Facts { nav_ok: false, ..base }, base),
         (ST_DEMAND, Facts { demand_ok: false, ..base }, base),
         (ST_SWITCH, Facts { rc: Some(&low), ..base }, base),
@@ -359,7 +361,9 @@ impl Rig<'_> {
 fn rig(cell: &Cell<NavState>) -> Rig<'_> {
     let h: &'static Handshake = std::boxed::Box::leak(std::boxed::Box::new(Handshake::new()));
     h.set_permit(true);
-    Rig { f: flight(cell, h, &Tuning::DEFAULT), t: 1_000_000 }
+    let mut f = flight(cell, h, &Tuning::DEFAULT);
+    f.set_battery_cell(fw_core::battery::CELL_KNOWN_OK);
+    Rig { f, t: 1_000_000 }
 }
 
 fn block(out: &StepOut) -> Vec<u8> {
@@ -487,5 +491,49 @@ fn level_permission_follows_the_hover_gate() {
         cell.set(NavState { attitude_quat: [libm::cosf(h), libm::sinf(h), 0.0, 0.0], ..nav_at(0.0, ANGLE) });
         r.step(true, true, CENTRE);
         assert_eq!(r.f.excitation_log().map(|l| l.st), st, "{deg} deg");
+    }
+}
+
+#[test]
+fn battery_low_critical_or_unknown_refuses_at_the_edge_and_in_the_delay_and_low_or_critical_latch_in_the_run() {
+    use fw_core::battery::{CELL_KNOWN_OK, Level};
+    let low = Level::Low as u8 | CELL_KNOWN_OK;
+    let critical = Level::Critical as u8;
+    for bad in [low, critical, 0u8] {
+        for at in [0usize, DELAY_STEPS / 2, DELAY_STEPS + 100] {
+            let cell = Cell::new(nav_at(0.0, ANGLE));
+            let mut r = rig(&cell);
+            assert!(r.f.set_excitation(Settings { axis: AXIS_ROLL, wave: WAVE_CHIRP, scale_frac: 1.0 }));
+            r.take_off(false);
+            let mut logs = Vec::new();
+            for k in 0..=at {
+                if k == at {
+                    r.f.set_battery_cell(bad);
+                }
+                r.step(true, true, CENTRE);
+                logs.extend(r.f.excitation_log());
+            }
+            let last = *logs.last().expect("a record");
+            let want = match (at > DELAY_STEPS, bad) {
+                (true, 0) => ST_RUNNING,
+                (true, _) => ST_BATTERY,
+                (false, _) => ST_REFUSED_BATTERY,
+            };
+            assert_eq!((last.ax, last.st), (AXIS_ROLL, want), "cell {bad} at step {at}");
+            if want != ST_RUNNING {
+                assert_eq!(last.val_any, 0.0);
+                assert_eq!(logs.iter().filter(|l| l.st != ST_RUNNING).count(), 1, "one record");
+            }
+            r.f.set_battery_cell(CELL_KNOWN_OK);
+            r.step(true, false, CENTRE);
+            let ended = r.f.excitation_log().map(|l| l.st);
+            r.step(true, true, CENTRE);
+            let again = r.f.excitation_log().map(|l| l.st);
+            match want {
+                ST_BATTERY => assert_eq!((ended, again), (None, Some(ST_REFUSED_LATCHED)), "low and critical latch"),
+                ST_RUNNING => assert_eq!((ended, again), (Some(ST_SWITCH), None), "unknown in a run does not abort"),
+                _ => assert_eq!((ended, again), (None, None), "a refusal latches nothing"),
+            }
+        }
     }
 }
